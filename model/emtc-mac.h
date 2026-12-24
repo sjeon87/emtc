@@ -1,0 +1,372 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#ifndef EMTC_MAC_H
+#define EMTC_MAC_H
+
+#include "emtc-common.h"
+#include "emtc-control-messages.h"
+#include "emtc-enb-phy.h"
+#include "emtc-harq.h"
+#include "emtc-rlc.h"
+#include "emtc-scheduler.h"
+#include "emtc-ue-phy.h"
+
+#include "ns3/callback.h"
+#include "ns3/event-id.h"
+#include "ns3/object.h"
+#include "ns3/random-variable-stream.h"
+#include "ns3/traced-callback.h"
+
+#include <cstdint>
+#include <map>
+#include <vector>
+
+namespace ns3
+{
+
+/**
+ * @ingroup emtc
+ * @brief eNB MAC layer for 3GPP (e)MTC and Rel-17 eMTC NTN.
+ *
+ * Manages:
+ * - 4-step CE-level RACH procedure (Msg1 reception -> Msg2 RAR -> Msg3 -> Msg4)
+ * - Per-UE DL/UL HARQ entities (1..32 processes, Rel-17 HARQ feedback disabling)
+ * - Integration with pluggable EmtcScheduler (RR, PF, CE-Aware)
+ * - BSR / CQI reception, link adaptation, and TA command scheduling (with K_mac)
+ * - Paging delivery for IDLE / eDRX UEs
+ */
+class EmtcEnbMac : public Object
+{
+  public:
+    /// Callback invoked when a UE completes 4-step RACH: (imsi, rnti, ceLevel, ceMode, cat, duplex)
+    using RachCompleteCallback =
+        Callback<void, uint64_t, uint16_t, EmtcCeLevel, EmtcCeMode, EmtcUeCategory, EmtcDuplexMode>;
+
+    /**
+     * @brief Get the TypeId.
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId();
+
+    EmtcEnbMac();
+    ~EmtcEnbMac() override;
+
+    void DoDispose() override;
+
+    void SetPhy(Ptr<EmtcEnbPhy> phy);
+    Ptr<EmtcEnbPhy> GetPhy() const;
+
+    void SetScheduler(Ptr<EmtcScheduler> scheduler);
+    Ptr<EmtcScheduler> GetScheduler() const;
+
+    /**
+     * @brief Configure default HARQ parameters for newly admitted UEs.
+     * @param numProcesses Number of HARQ processes (1..32).
+     * @param maxRetx Max HARQ retransmissions.
+     * @param feedbackEnabled Default HARQ feedback enabled flag.
+     */
+    void ConfigureHarqDefaults(uint8_t numProcesses, uint8_t maxRetx, bool feedbackEnabled);
+
+    /**
+     * @brief Configure RACH CE0..CE3 levels at eNB MAC and PHY.
+     * @param configs Vector of 4 EmtcRachCeLevelConfig entries.
+     */
+    void SetRachCeConfigs(const std::vector<EmtcRachCeLevelConfig>& configs);
+
+    /**
+     * @brief Register a UE directly (connected mode attach or after RACH completion).
+     * @param rnti Assigned C-RNTI.
+     * @param imsi UE IMSI.
+     * @param cat UE category (Cat-M1 / Cat-M2).
+     * @param duplex Duplex mode (HD-FDD / FD-FDD).
+     * @param ceMode CE Mode A or B.
+     * @param ceLevel RACH CE level.
+     * @param dlRlc Per-UE DL RLC entity.
+     * @param ulRlc Per-UE UL RLC entity.
+     */
+    void RegisterUe(uint16_t rnti,
+                    uint64_t imsi,
+                    EmtcUeCategory cat,
+                    EmtcDuplexMode duplex,
+                    EmtcCeMode ceMode,
+                    EmtcCeLevel ceLevel,
+                    Ptr<EmtcRlc> dlRlc,
+                    Ptr<EmtcRlc> ulRlc);
+
+    /**
+     * @brief Update UE reachability (for PSM/eDRX DL buffering & paging).
+     * @param rnti UE C-RNTI.
+     * @param reachableForDl True if UE can receive DL.
+     */
+    void SetUeDlReachability(uint16_t rnti, bool reachableForDl);
+
+    /**
+     * @brief Update UE UL synchronization state (T430 / elevation visibility).
+     * @param rnti UE C-RNTI.
+     * @param ulSynced True if UL synchronized.
+     */
+    void SetUeUlSyncStatus(uint16_t rnti, bool ulSynced);
+
+    /**
+     * @brief Override per-UE HARQ feedback enabled/disabled (Rel-17 IoT-NTN).
+     * @param rnti UE C-RNTI.
+     * @param enabled True to enable HARQ-ACK/NACK, false to disable.
+     */
+    void SetUeHarqFeedbackEnabled(uint16_t rnti, bool enabled);
+
+    /**
+     * @brief Override per-UE MCS and/or repetition factor (for deterministic sweeps).
+     * @param rnti UE C-RNTI.
+     * @param fixedMcs Optional fixed MCS.
+     * @param fixedReps Optional fixed repetitions.
+     */
+    void SetUeLinkAdaptationOverride(uint16_t rnti,
+                                     std::optional<uint8_t> fixedMcs,
+                                     std::optional<uint16_t> fixedReps);
+
+    /**
+     * @brief Configure UE-specific K_offset addition (ms) on top of SIB31 K_cell_offset.
+     * @param rnti UE C-RNTI.
+     * @param kUeOffsetMs UE-specific K_offset (ms).
+     */
+    void SetUeKOffsetMs(uint16_t rnti, uint16_t kUeOffsetMs);
+
+    /**
+     * @brief Configure frequency hopping parameters for a UE.
+     * @param rnti UE C-RNTI.
+     * @param enabled True to enable narrowband frequency hopping.
+     * @param intervalSf Hopping interval in subframes.
+     * @param offsetNbs Hopping offset in narrowbands.
+     */
+    void SetUeFrequencyHopping(uint16_t rnti, bool enabled, uint16_t intervalSf, uint8_t offsetNbs);
+
+    /**
+     * @brief Send a Timing Advance MAC CE to a UE with Rel-17 K_mac activation offset.
+     * @param rnti Target UE C-RNTI.
+     * @param taAdjustmentUs TA adjustment in microseconds.
+     */
+    void SendTaCommand(uint16_t rnti, double taAdjustmentUs);
+
+    /**
+     * @brief Send a Paging message to wake an IDLE / eDRX UE.
+     * @param imsi Target UE IMSI.
+     * @param rnti Target UE RNTI.
+     */
+    void SendPaging(uint64_t imsi, uint16_t rnti);
+
+    /**
+     * @brief Set callback invoked when a UE completes 4-step RACH.
+     * @param cb RachCompleteCallback.
+     */
+    void SetRachCompleteCallback(RachCompleteCallback cb);
+
+    /**
+     * @brief Allocate next available C-RNTI.
+     * @return Unique non-zero C-RNTI.
+     */
+    uint16_t AllocateRnti();
+
+    /**
+     * @brief Inspect DL HARQ statistics for a UE.
+     * @param rnti UE C-RNTI.
+     * @return EmtcHarqStats.
+     */
+    EmtcHarqStats GetUeDlHarqStats(uint16_t rnti) const;
+
+    /**
+     * @brief Inspect UL HARQ statistics for a UE.
+     * @param rnti UE C-RNTI.
+     * @return EmtcHarqStats.
+     */
+    EmtcHarqStats GetUeUlHarqStats(uint16_t rnti) const;
+
+    uint64_t GetTotalDlGrants() const;
+    uint64_t GetTotalUlGrants() const;
+    uint64_t GetRachSuccessCount() const;
+
+  private:
+    struct PendingRachUe
+    {
+        uint64_t imsi{0};
+        uint16_t tempCRnti{0};
+        EmtcCeLevel ceLevel{EmtcCeLevel::CE_LEVEL_0};
+        EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
+        EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
+        EmtcDuplexMode duplexMode{EmtcDuplexMode::HD_FDD};
+    };
+
+    void OnSubframeIndication(uint64_t absSf);
+    void OnUlDataRx(uint16_t rnti,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> burst,
+                    double combinedSinrDb,
+                    double bler,
+                    uint16_t repetitions);
+    void OnUlCtrlRx(Ptr<EmtcControlMessage> msg, double combinedSinrDb);
+    void HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combinedSinrDb);
+    void HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double combinedSinrDb);
+
+    Ptr<EmtcEnbPhy> m_phy;
+    Ptr<EmtcScheduler> m_scheduler;
+    uint16_t m_nextRnti{1};
+
+    uint8_t m_defaultHarqProcesses{8};
+    uint8_t m_defaultHarqMaxRetx{3};
+    bool m_defaultHarqFeedbackEnabled{true};
+
+    std::vector<EmtcRachCeLevelConfig> m_rachCeConfigs;
+    std::map<uint16_t, PendingRachUe> m_pendingRachUes; ///< tempCRnti -> pending RACH UE
+
+    std::map<uint16_t, EmtcSchedulerUeInfo> m_ueSchedMap; ///< RNTI -> scheduler info
+    std::map<uint16_t, Ptr<EmtcRlc>> m_ueDlRlcMap;        ///< RNTI -> DL RLC
+    std::map<uint16_t, Ptr<EmtcRlc>> m_ueUlRlcMap;        ///< RNTI -> UL RLC
+    std::map<uint16_t, uint64_t> m_rntiToImsi;            ///< RNTI -> IMSI
+    std::map<uint16_t, uint16_t> m_ueKOffsetOverride;     ///< RNTI -> UE-specific K_offset addition
+
+    RachCompleteCallback m_rachCompleteCb;
+
+    uint64_t m_totalDlGrants{0};
+    uint64_t m_totalUlGrants{0};
+    uint64_t m_rachSuccessCount{0};
+
+    /// Scheduling trace: (absSf, rnti, isUplink, mcs, tbsBytes, repetitions, harqProcId)
+    TracedCallback<uint64_t, uint16_t, bool, uint8_t, uint16_t, uint16_t, uint8_t>
+        m_schedulingTrace;
+};
+
+/**
+ * @ingroup emtc
+ * @brief UE MAC layer for 3GPP (e)MTC and Rel-17 eMTC NTN.
+ *
+ * Implements:
+ * - 4-step CE-level RACH procedure with RSRP-based CE0..CE3 selection, automatic CE escalation,
+ *   preamble repetition, and NTN-scaled RAR & contention resolution timers
+ * - MPDCCH DCI processing, DL PDSCH HARQ-ACK/NACK feedback (respecting Rel-17 feedback disabling)
+ * - UL PUSCH transmission from UL RLC + UL HARQ retransmission buffering + periodic/piggybacked BSR
+ * - Periodic CQI/RSRP reporting and K_mac-delayed TA command application
+ */
+class EmtcUeMac : public Object
+{
+  public:
+    /// RACH completion callback: (success, rnti, ceLevel, ceMode, attempts, accessDelay)
+    using UeRachResultCallback =
+        Callback<void, bool, uint16_t, EmtcCeLevel, EmtcCeMode, uint32_t, Time>;
+    /// Paging received callback
+    using PagingRxCallback = Callback<void>;
+
+    /**
+     * @brief Get the TypeId.
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId();
+
+    EmtcUeMac();
+    ~EmtcUeMac() override;
+
+    void DoDispose() override;
+
+    void SetPhy(Ptr<EmtcUePhy> phy);
+    Ptr<EmtcUePhy> GetPhy() const;
+
+    void SetRlcs(Ptr<EmtcRlc> dlRlc, Ptr<EmtcRlc> ulRlc);
+    void SetDlHarqEntity(Ptr<EmtcHarqEntity> harq);
+
+    void SetImsi(uint64_t imsi);
+    void SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel);
+    void SetIdle();
+
+    /**
+     * @brief Initiate 4-step random access using RSRP-based CE level selection (CE0..CE3).
+     * @param forcedCeLevel Optional explicit CE level override (std::nullopt = select by RSRP).
+     */
+    void StartRandomAccess(std::optional<EmtcCeLevel> forcedCeLevel = std::nullopt);
+
+    /**
+     * @brief Trigger a BSR / Scheduling Request when UL RLC receives new upper-layer data.
+     */
+    void NotifyUlDataQueued();
+
+    /**
+     * @brief Assign random stream for RACH preamble selection and backoff.
+     * @param stream Starting stream number.
+     * @return Number of streams consumed.
+     */
+    int64_t AssignStreams(int64_t stream);
+
+    void SetRachResultCallback(UeRachResultCallback cb);
+    void SetPagingRxCallback(PagingRxCallback cb);
+
+    uint32_t GetRachAttempts() const;
+    EmtcCeLevel GetCurrentCeLevel() const;
+    EmtcCeMode GetCurrentCeMode() const;
+    uint64_t GetAppliedTaCommands() const;
+
+  private:
+    enum class RachState : uint8_t
+    {
+        IDLE = 0,
+        WAIT_RAR = 1,
+        WAIT_MSG4 = 2,
+        CONNECTED = 3
+    };
+
+    void OnDlDataRx(uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> burst,
+                    double combinedSinrDb,
+                    double bler,
+                    uint16_t repetitions);
+    void OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb);
+
+    void SendNextRachPreamble();
+    void OnRarWindowTimeout();
+    void OnContentionResolutionTimeout();
+    void SendPeriodicBsrAndCqi();
+    void ApplyDeferredTaCommand(double taAdjustmentUs);
+
+    Ptr<EmtcUePhy> m_phy;
+    Ptr<EmtcRlc> m_dlRlc;
+    Ptr<EmtcRlc> m_ulRlc;
+    Ptr<EmtcHarqEntity> m_dlHarq;
+
+    uint64_t m_imsi{0};
+    uint16_t m_rnti{0};
+    uint16_t m_tempCRnti{0};
+
+    // RACH state
+    RachState m_rachState{RachState::IDLE};
+    std::vector<EmtcRachCeLevelConfig> m_rachCeConfigs;
+    EmtcCeLevel m_ceLevel{EmtcCeLevel::CE_LEVEL_0};
+    EmtcCeMode m_ceMode{EmtcCeMode::CE_MODE_A};
+    uint8_t m_pendingPreambleId{0};
+    uint8_t m_attemptsAtCurrentCe{0};
+    uint32_t m_totalRachAttempts{0};
+    Time m_rachStartTime{Seconds(0.0)};
+    EventId m_rarTimeoutEvent;
+    EventId m_contentionTimeoutEvent;
+    EventId m_rachRetryEvent;
+
+    // Active DL grant expectations keyed by harqProcessId (to know feedback settings & timing)
+    std::map<uint8_t, EmtcSchedulingGrant> m_activeDlGrants;
+
+    // UL HARQ retransmission buffers keyed by harqProcessId: (ndi, PacketBurst)
+    std::map<uint8_t, std::pair<bool, Ptr<PacketBurst>>> m_ulHarqBuffers;
+
+    // Periodic BSR / CQI reporting
+    Time m_bsrPeriod{MilliSeconds(20)};
+    EventId m_bsrEvent;
+    uint64_t m_appliedTaCommands{0};
+
+    Ptr<UniformRandomVariable> m_rng;
+    UeRachResultCallback m_rachResultCb;
+    PagingRxCallback m_pagingRxCb;
+};
+
+} // namespace ns3
+
+#endif // EMTC_MAC_H

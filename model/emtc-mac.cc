@@ -1,0 +1,1339 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "emtc-mac.h"
+
+#include "ns3/log.h"
+#include "ns3/simulator.h"
+#include "ns3/uinteger.h"
+
+#include <algorithm>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("EmtcMac");
+
+NS_OBJECT_ENSURE_REGISTERED(EmtcEnbMac);
+NS_OBJECT_ENSURE_REGISTERED(EmtcUeMac);
+
+// =========================================================================
+// EmtcEnbMac
+// =========================================================================
+
+TypeId
+EmtcEnbMac::GetTypeId()
+{
+    static TypeId tid =
+        TypeId("ns3::EmtcEnbMac")
+            .SetParent<Object>()
+            .SetGroupName("Emtc")
+            .AddConstructor<EmtcEnbMac>()
+            .AddAttribute("DefaultHarqProcesses",
+                          "Default HARQ process count per UE (1..32; up to 32 in Rel-17 NTN)",
+                          UintegerValue(8),
+                          MakeUintegerAccessor(&EmtcEnbMac::m_defaultHarqProcesses),
+                          MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))
+            .AddAttribute("DefaultHarqMaxRetx",
+                          "Default maximum HARQ retransmissions",
+                          UintegerValue(3),
+                          MakeUintegerAccessor(&EmtcEnbMac::m_defaultHarqMaxRetx),
+                          MakeUintegerChecker<uint8_t>(0, 16))
+            .AddTraceSource(
+                "Scheduling",
+                "Fired on every DL/UL grant (absSf, rnti, isUl, mcs, tbsBytes, reps, harqId)",
+                MakeTraceSourceAccessor(&EmtcEnbMac::m_schedulingTrace),
+                "ns3::TracedCallback::Uint64Uint16BoolUint8Uint16Uint16Uint8");
+    return tid;
+}
+
+EmtcEnbMac::EmtcEnbMac()
+    : m_scheduler(CreateObject<EmtcRrScheduler>())
+{
+    NS_LOG_FUNCTION(this);
+    m_rachCeConfigs = EmtcCommon::GetDefaultRachCeConfigs(false);
+}
+
+EmtcEnbMac::~EmtcEnbMac()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+EmtcEnbMac::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    m_phy = nullptr;
+    m_scheduler = nullptr;
+    m_ueSchedMap.clear();
+    m_ueDlRlcMap.clear();
+    m_ueUlRlcMap.clear();
+    m_pendingRachUes.clear();
+    m_rachCompleteCb.Nullify();
+    Object::DoDispose();
+}
+
+void
+EmtcEnbMac::SetPhy(Ptr<EmtcEnbPhy> phy)
+{
+    m_phy = phy;
+    if (m_phy)
+    {
+        m_phy->SetSubframeIndicationCallback(MakeCallback(&EmtcEnbMac::OnSubframeIndication, this));
+        m_phy->SetUlDataRxCallback(MakeCallback(&EmtcEnbMac::OnUlDataRx, this));
+        m_phy->SetUlCtrlRxCallback(MakeCallback(&EmtcEnbMac::OnUlCtrlRx, this));
+        m_phy->SetRachCeConfigs(m_rachCeConfigs);
+        if (m_scheduler)
+        {
+            const auto& sib31 = m_phy->GetSib31Config();
+            m_scheduler->ConfigureCell(m_phy->GetSystemPrbs(),
+                                       sib31.maxUlContTxDurationMs,
+                                       sib31.ulResyncGapMs);
+        }
+    }
+}
+
+Ptr<EmtcEnbPhy>
+EmtcEnbMac::GetPhy() const
+{
+    return m_phy;
+}
+
+void
+EmtcEnbMac::SetScheduler(Ptr<EmtcScheduler> scheduler)
+{
+    m_scheduler = scheduler;
+    if (m_scheduler && m_phy)
+    {
+        const auto& sib31 = m_phy->GetSib31Config();
+        m_scheduler->ConfigureCell(m_phy->GetSystemPrbs(),
+                                   sib31.maxUlContTxDurationMs,
+                                   sib31.ulResyncGapMs);
+    }
+}
+
+Ptr<EmtcScheduler>
+EmtcEnbMac::GetScheduler() const
+{
+    return m_scheduler;
+}
+
+void
+EmtcEnbMac::ConfigureHarqDefaults(uint8_t numProcesses, uint8_t maxRetx, bool feedbackEnabled)
+{
+    m_defaultHarqProcesses = std::clamp<uint8_t>(numProcesses, 1, EMTC_MAX_HARQ_PROCESSES);
+    m_defaultHarqMaxRetx = maxRetx;
+    m_defaultHarqFeedbackEnabled = feedbackEnabled;
+}
+
+void
+EmtcEnbMac::SetRachCeConfigs(const std::vector<EmtcRachCeLevelConfig>& configs)
+{
+    if (!configs.empty())
+    {
+        m_rachCeConfigs = configs;
+        if (m_phy)
+        {
+            m_phy->SetRachCeConfigs(m_rachCeConfigs);
+        }
+    }
+}
+
+uint16_t
+EmtcEnbMac::AllocateRnti()
+{
+    return m_nextRnti++;
+}
+
+void
+EmtcEnbMac::RegisterUe(uint16_t rnti,
+                       uint64_t imsi,
+                       EmtcUeCategory cat,
+                       EmtcDuplexMode duplex,
+                       EmtcCeMode ceMode,
+                       EmtcCeLevel ceLevel,
+                       Ptr<EmtcRlc> dlRlc,
+                       Ptr<EmtcRlc> ulRlc)
+{
+    NS_LOG_FUNCTION(this << rnti << imsi);
+
+    EmtcSchedulerUeInfo info;
+    info.rnti = rnti;
+    info.ueCategory = cat;
+    info.duplexMode = duplex;
+    info.ceMode = ceMode;
+    info.ceLevel = ceLevel;
+    info.dlSinrDb = (ceMode == EmtcCeMode::CE_MODE_B) ? -8.0 : 12.0;
+    info.ulSinrDb = (ceMode == EmtcCeMode::CE_MODE_B) ? -8.0 : 12.0;
+
+    uint8_t numHarq = m_defaultHarqProcesses;
+    bool fbEnabled = m_defaultHarqFeedbackEnabled;
+    if (m_phy && m_phy->GetSib31Config().ntnEnabled)
+    {
+        const auto& sib31 = m_phy->GetSib31Config();
+        info.kOffsetMs = sib31.kCellOffsetMs;
+        numHarq = std::max(numHarq, sib31.numHarqProcesses);
+        fbEnabled = sib31.defaultHarqFeedbackEnabled;
+    }
+
+    auto dlHarq = CreateObject<EmtcHarqEntity>();
+    dlHarq->Configure(numHarq, m_defaultHarqMaxRetx, fbEnabled);
+    auto ulHarq = CreateObject<EmtcHarqEntity>();
+    ulHarq->Configure(numHarq, m_defaultHarqMaxRetx, fbEnabled);
+
+    info.dlHarq = dlHarq;
+    info.ulHarq = ulHarq;
+
+    m_ueSchedMap[rnti] = std::move(info);
+    m_ueDlRlcMap[rnti] = dlRlc;
+    m_ueUlRlcMap[rnti] = ulRlc;
+    m_rntiToImsi[rnti] = imsi;
+
+    if (m_phy)
+    {
+        m_phy->RegisterUeUlHarq(rnti, ulHarq);
+    }
+}
+
+void
+EmtcEnbMac::SetUeDlReachability(uint16_t rnti, bool reachableForDl)
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end())
+    {
+        bool wasUnreachable = !it->second.isReachableForDl;
+        it->second.isReachableForDl = reachableForDl;
+        // If UE just became reachable (e.g., entered eDRX PTW or woke from PSM) and DL data waits,
+        // send Paging immediately.
+        if (wasUnreachable && reachableForDl && m_ueDlRlcMap[rnti] &&
+            m_ueDlRlcMap[rnti]->GetBufferBytes() > 0)
+        {
+            SendPaging(m_rntiToImsi[rnti], rnti);
+        }
+    }
+}
+
+void
+EmtcEnbMac::SetUeUlSyncStatus(uint16_t rnti, bool ulSynced)
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end())
+    {
+        it->second.isUlSynced = ulSynced;
+    }
+}
+
+void
+EmtcEnbMac::SetUeHarqFeedbackEnabled(uint16_t rnti, bool enabled)
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end())
+    {
+        if (it->second.dlHarq)
+        {
+            it->second.dlHarq->SetAllFeedbackEnabled(enabled);
+        }
+        if (it->second.ulHarq)
+        {
+            it->second.ulHarq->SetAllFeedbackEnabled(enabled);
+        }
+    }
+}
+
+void
+EmtcEnbMac::SetUeLinkAdaptationOverride(uint16_t rnti,
+                                        std::optional<uint8_t> fixedMcs,
+                                        std::optional<uint16_t> fixedReps)
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end())
+    {
+        it->second.fixedMcs = fixedMcs;
+        it->second.fixedReps = fixedReps;
+    }
+}
+
+void
+EmtcEnbMac::SetUeKOffsetMs(uint16_t rnti, uint16_t kUeOffsetMs)
+{
+    m_ueKOffsetOverride[rnti] = kUeOffsetMs;
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end() && m_phy)
+    {
+        it->second.kOffsetMs =
+            static_cast<uint16_t>(m_phy->GetSib31Config().kCellOffsetMs + kUeOffsetMs);
+    }
+}
+
+void
+EmtcEnbMac::SetUeFrequencyHopping(uint16_t rnti,
+                                  bool enabled,
+                                  uint16_t intervalSf,
+                                  uint8_t offsetNbs)
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end())
+    {
+        it->second.freqHoppingEnabled = enabled;
+        it->second.hopIntervalSubframes = std::max<uint16_t>(1, intervalSf);
+        it->second.hopOffsetNbs = std::max<uint8_t>(1, offsetNbs);
+    }
+}
+
+void
+EmtcEnbMac::SendTaCommand(uint16_t rnti, double taAdjustmentUs)
+{
+    if (!m_phy)
+    {
+        return;
+    }
+    auto taMsg = Create<EmtcTaCommandMessage>();
+    taMsg->rnti = rnti;
+    taMsg->taAdjustmentUs = taAdjustmentUs;
+    uint16_t kMac = m_phy->GetSib31Config().ntnEnabled ? m_phy->GetSib31Config().kMacMs : 0;
+    taMsg->activationAbsSf = m_phy->GetCurrentAbsSubframe() + 6 + kMac;
+    m_phy->SendDlControl(rnti, taMsg, 1);
+}
+
+void
+EmtcEnbMac::SendPaging(uint64_t imsi, uint16_t rnti)
+{
+    if (!m_phy)
+    {
+        return;
+    }
+    auto paging = Create<EmtcPagingMessage>();
+    paging->imsi = imsi;
+    paging->rnti = rnti;
+    m_phy->SendDlControl(0, paging, 1);
+}
+
+void
+EmtcEnbMac::SetRachCompleteCallback(RachCompleteCallback cb)
+{
+    m_rachCompleteCb = cb;
+}
+
+EmtcHarqStats
+EmtcEnbMac::GetUeDlHarqStats(uint16_t rnti) const
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end() && it->second.dlHarq)
+    {
+        return it->second.dlHarq->GetStats();
+    }
+    return EmtcHarqStats();
+}
+
+EmtcHarqStats
+EmtcEnbMac::GetUeUlHarqStats(uint16_t rnti) const
+{
+    auto it = m_ueSchedMap.find(rnti);
+    if (it != m_ueSchedMap.end() && it->second.ulHarq)
+    {
+        return it->second.ulHarq->GetStats();
+    }
+    return EmtcHarqStats();
+}
+
+uint64_t
+EmtcEnbMac::GetTotalDlGrants() const
+{
+    return m_totalDlGrants;
+}
+
+uint64_t
+EmtcEnbMac::GetTotalUlGrants() const
+{
+    return m_totalUlGrants;
+}
+
+uint64_t
+EmtcEnbMac::GetRachSuccessCount() const
+{
+    return m_rachSuccessCount;
+}
+
+void
+EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
+{
+    if (!m_phy || !m_scheduler)
+    {
+        return;
+    }
+
+    const auto& sib31 = m_phy->GetSib31Config();
+
+    // Update HARQ timers, refresh DL RLC buffer status, and sync NTN K_offset from SIB31.
+    for (auto& kv : m_ueSchedMap)
+    {
+        uint16_t rnti = kv.first;
+        auto& ue = kv.second;
+
+        if (ue.dlHarq)
+        {
+            ue.dlHarq->UpdateSubframe(absSf);
+        }
+        if (ue.ulHarq)
+        {
+            ue.ulHarq->UpdateSubframe(absSf);
+        }
+
+        auto rlcIt = m_ueDlRlcMap.find(rnti);
+        ue.dlBufferBytes =
+            (rlcIt != m_ueDlRlcMap.end() && rlcIt->second) ? rlcIt->second->GetBufferBytes() : 0;
+
+        if (sib31.ntnEnabled)
+        {
+            uint16_t ueExtra = 0;
+            auto kIt = m_ueKOffsetOverride.find(rnti);
+            if (kIt != m_ueKOffsetOverride.end())
+            {
+                ueExtra = kIt->second;
+            }
+            ue.kOffsetMs = static_cast<uint16_t>(sib31.kCellOffsetMs + ueExtra);
+        }
+        else
+        {
+            ue.kOffsetMs = 0;
+        }
+    }
+
+    std::vector<EmtcSchedulingGrant> dlGrants;
+    std::vector<EmtcSchedulingGrant> ulGrants;
+    m_scheduler->ScheduleSubframe(absSf, m_ueSchedMap, dlGrants, ulGrants);
+
+    // Dispatch DL assignments: MPDCCH DCI + PDSCH data bundle.
+    for (const auto& grant : dlGrants)
+    {
+        auto ueIt = m_ueSchedMap.find(grant.rnti);
+        if (ueIt == m_ueSchedMap.end())
+        {
+            continue;
+        }
+        auto& ue = ueIt->second;
+        bool isRetx =
+            (ue.dlHarq->GetTxProcess(grant.harqProcessId).state == EmtcHarqTxState::RETX_REQUIRED);
+
+        Ptr<PacketBurst> burst;
+        if (isRetx)
+        {
+            burst = ue.dlHarq->StartRetransmission(grant.harqProcessId, grant);
+        }
+        else
+        {
+            auto rlcIt = m_ueDlRlcMap.find(grant.rnti);
+            if (rlcIt != m_ueDlRlcMap.end() && rlcIt->second)
+            {
+                burst = rlcIt->second->BuildTransportBlock(grant.tbsBytes);
+            }
+            if (!burst)
+            {
+                continue;
+            }
+            ue.dlHarq->StartNewTransmission(grant.harqProcessId, grant, burst);
+        }
+
+        // Sync grant NDI with HARQ process state after StartNewTransmission/StartRetransmission.
+        EmtcSchedulingGrant finalGrant = grant;
+        finalGrant.ndi = ue.dlHarq->GetTxProcess(grant.harqProcessId).ndi;
+
+        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+        dci->grant = finalGrant;
+        m_phy->SendMpdcchDci(dci);
+        m_phy->SendDlData(finalGrant, burst);
+
+        ++m_totalDlGrants;
+        m_schedulingTrace(absSf,
+                          finalGrant.rnti,
+                          false,
+                          finalGrant.mcs,
+                          finalGrant.tbsBytes,
+                          finalGrant.dataRepetitions,
+                          finalGrant.harqProcessId);
+    }
+
+    // Dispatch UL grants via MPDCCH DCI.
+    for (const auto& grant : ulGrants)
+    {
+        auto ueIt = m_ueSchedMap.find(grant.rnti);
+        if (ueIt == m_ueSchedMap.end())
+        {
+            continue;
+        }
+        auto& ue = ueIt->second;
+        bool isRetx =
+            (ue.ulHarq->GetTxProcess(grant.harqProcessId).state == EmtcHarqTxState::RETX_REQUIRED);
+
+        // Mark eNB UL HARQ tracker as transmitting (payload lives at UE side).
+        if (isRetx)
+        {
+            ue.ulHarq->StartRetransmission(grant.harqProcessId, grant);
+        }
+        else
+        {
+            // Store a tiny placeholder burst so HARQ retx tracking knows a TB is in flight.
+            Ptr<PacketBurst> placeholder = CreateObject<PacketBurst>();
+            placeholder->AddPacket(Create<Packet>(1));
+            ue.ulHarq->StartNewTransmission(grant.harqProcessId, grant, placeholder);
+
+            // Optimistically decrement estimated UL buffer bytes by granted TBS.
+            ue.ulBufferBytes =
+                (ue.ulBufferBytes > grant.tbsBytes) ? (ue.ulBufferBytes - grant.tbsBytes) : 0;
+        }
+
+        EmtcSchedulingGrant finalGrant = grant;
+        finalGrant.ndi = ue.ulHarq->GetTxProcess(grant.harqProcessId).ndi;
+
+        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::UPLINK);
+        dci->grant = finalGrant;
+        m_phy->SendMpdcchDci(dci);
+
+        ++m_totalUlGrants;
+        m_schedulingTrace(absSf,
+                          finalGrant.rnti,
+                          true,
+                          finalGrant.mcs,
+                          finalGrant.tbsBytes,
+                          finalGrant.dataRepetitions,
+                          finalGrant.harqProcessId);
+    }
+}
+
+void
+EmtcEnbMac::OnUlDataRx(uint16_t rnti,
+                       uint8_t harqProcId,
+                       bool decodedOk,
+                       Ptr<PacketBurst> burst,
+                       double combinedSinrDb,
+                       double bler,
+                       uint16_t repetitions)
+{
+    (void)bler;
+    auto ueIt = m_ueSchedMap.find(rnti);
+    if (ueIt == m_ueSchedMap.end())
+    {
+        return;
+    }
+
+    // Estimate per-subframe UL SINR from repetition-combined SINR for adaptive MCS/reps.
+    double perSfSinrDb =
+        combinedSinrDb - EmtcCommon::LinearToDb(static_cast<double>(std::max<uint16_t>(1, repetitions)));
+    ueIt->second.ulSinrDb = 0.7 * ueIt->second.ulSinrDb + 0.3 * perSfSinrDb;
+
+    if (ueIt->second.ulHarq && harqProcId < ueIt->second.ulHarq->GetNumProcesses())
+    {
+        if (ueIt->second.ulHarq->IsProcessFeedbackEnabled(harqProcId))
+        {
+            ueIt->second.ulHarq->ReceiveFeedback(harqProcId, decodedOk);
+        }
+    }
+
+    if (decodedOk && burst)
+    {
+        auto rlcIt = m_ueUlRlcMap.find(rnti);
+        if (rlcIt != m_ueUlRlcMap.end() && rlcIt->second)
+        {
+            rlcIt->second->ReceiveTransportBlock(burst);
+        }
+    }
+}
+
+void
+EmtcEnbMac::OnUlCtrlRx(Ptr<EmtcControlMessage> msg, double combinedSinrDb)
+{
+    if (!msg)
+    {
+        return;
+    }
+
+    switch (msg->GetMessageType())
+    {
+    case EmtcControlMessage::MessageType::RACH_PREAMBLE: {
+        auto prach = DynamicCast<EmtcRachPreambleMessage>(msg);
+        if (prach)
+        {
+            HandleRachPreamble(prach, combinedSinrDb);
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::RRC_CONN_REQUEST: {
+        auto req = DynamicCast<EmtcRrcConnRequestMessage>(msg);
+        if (req)
+        {
+            HandleMsg3RrcRequest(req, combinedSinrDb);
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::HARQ_FEEDBACK: {
+        auto fb = DynamicCast<EmtcHarqFeedbackMessage>(msg);
+        if (fb)
+        {
+            auto it = m_ueSchedMap.find(fb->rnti);
+            if (it != m_ueSchedMap.end() && it->second.dlHarq)
+            {
+                it->second.dlHarq->ReceiveFeedback(fb->harqProcessId, fb->ack);
+            }
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::BSR: {
+        auto bsr = DynamicCast<EmtcBsrMessage>(msg);
+        if (bsr)
+        {
+            auto it = m_ueSchedMap.find(bsr->rnti);
+            if (it != m_ueSchedMap.end())
+            {
+                it->second.ulBufferBytes = bsr->bufferBytes;
+            }
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::CQI_REPORT: {
+        auto cqi = DynamicCast<EmtcCqiReportMessage>(msg);
+        if (cqi)
+        {
+            auto it = m_ueSchedMap.find(cqi->rnti);
+            if (it != m_ueSchedMap.end())
+            {
+                it->second.dlSinrDb = cqi->sinrDb;
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+void
+EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combinedSinrDb)
+{
+    (void)combinedSinrDb;
+    if (!m_phy)
+    {
+        return;
+    }
+
+    uint16_t tempRnti = AllocateRnti();
+    uint8_t ceIdx = std::min<uint8_t>(static_cast<uint8_t>(msg->ceLevel),
+                                      static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+    const auto& ceCfg = m_rachCeConfigs[ceIdx];
+
+    PendingRachUe pending;
+    pending.imsi = msg->imsi;
+    pending.tempCRnti = tempRnti;
+    pending.ceLevel = msg->ceLevel;
+    pending.ceMode = ceCfg.ceMode;
+    pending.ueCategory = msg->ueCategory;
+    pending.duplexMode = msg->duplexMode;
+    m_pendingRachUes[tempRnti] = pending;
+
+    uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
+    uint16_t kOffset = m_phy->GetSib31Config().ntnEnabled ? m_phy->GetSib31Config().kCellOffsetMs : 0;
+
+    // Schedule Msg2 RAR PDSCH starting 2 ms from now.
+    EmtcSchedulingGrant rarGrant;
+    rarGrant.rnti = tempRnti;
+    rarGrant.direction = EmtcDirection::DOWNLINK;
+    rarGrant.ceMode = ceCfg.ceMode;
+    rarGrant.isRar = true;
+    rarGrant.startNarrowband = 0;
+    rarGrant.numNarrowbands = 1;
+    rarGrant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+    rarGrant.mcs = 0;
+    rarGrant.tbsBytes = 19;
+    rarGrant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
+    rarGrant.dataStartAbsSf = nowSf + 2;
+    rarGrant.dataEndAbsSf = rarGrant.dataStartAbsSf + rarGrant.dataRepetitions - 1;
+    rarGrant.kOffsetMs = kOffset;
+    rarGrant.harqFeedbackEnabled = false;
+
+    // Msg3 UL grant starts at rarEnd + 6 + K_offset (TS 36.213 Sec. 6.1.1 with Rel-17 NTN offset).
+    EmtcSchedulingGrant msg3Grant;
+    msg3Grant.rnti = tempRnti;
+    msg3Grant.direction = EmtcDirection::UPLINK;
+    msg3Grant.ceMode = ceCfg.ceMode;
+    msg3Grant.isMsg3 = true;
+    msg3Grant.startNarrowband = 0;
+    msg3Grant.numNarrowbands = 1;
+    msg3Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+    msg3Grant.mcs = 0;
+    msg3Grant.tbsBytes = 19;
+    msg3Grant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg3Repetitions);
+    msg3Grant.dataStartAbsSf = rarGrant.dataEndAbsSf + 6 + kOffset;
+    msg3Grant.dataEndAbsSf = msg3Grant.dataStartAbsSf + msg3Grant.dataRepetitions - 1;
+    msg3Grant.kOffsetMs = kOffset;
+    msg3Grant.harqFeedbackEnabled = false;
+
+    auto rarMsg = Create<EmtcRachRarMessage>();
+    rarMsg->preambleId = msg->preambleId;
+    rarMsg->targetImsi = msg->imsi;
+    rarMsg->tempCRnti = tempRnti;
+    rarMsg->ceLevel = msg->ceLevel;
+    rarMsg->timingAdvanceUs = 0.0;
+    rarMsg->msg3Grant = msg3Grant;
+
+    if (m_scheduler)
+    {
+        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
+                                        0,
+                                        1,
+                                        rarGrant.dataStartAbsSf,
+                                        rarGrant.dataEndAbsSf);
+        m_scheduler->ReserveNarrowbands(EmtcDirection::UPLINK,
+                                        0,
+                                        1,
+                                        msg3Grant.dataStartAbsSf,
+                                        msg3Grant.dataEndAbsSf);
+    }
+
+    m_phy->SendDlData(rarGrant, nullptr, {rarMsg});
+}
+
+void
+EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double combinedSinrDb)
+{
+    (void)combinedSinrDb;
+    if (!m_phy)
+    {
+        return;
+    }
+
+    auto it = m_pendingRachUes.find(msg->tempCRnti);
+    if (it == m_pendingRachUes.end())
+    {
+        return;
+    }
+    PendingRachUe ue = it->second;
+    m_pendingRachUes.erase(it);
+
+    uint8_t ceIdx = std::min<uint8_t>(static_cast<uint8_t>(ue.ceLevel),
+                                      static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+    const auto& ceCfg = m_rachCeConfigs[ceIdx];
+
+    uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
+    const auto& sib31 = m_phy->GetSib31Config();
+
+    EmtcSchedulingGrant msg4Grant;
+    msg4Grant.rnti = ue.tempCRnti;
+    msg4Grant.direction = EmtcDirection::DOWNLINK;
+    msg4Grant.ceMode = ue.ceMode;
+    msg4Grant.isMsg4 = true;
+    msg4Grant.startNarrowband = 0;
+    msg4Grant.numNarrowbands = 1;
+    msg4Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+    msg4Grant.mcs = 0;
+    msg4Grant.tbsBytes = 32;
+    msg4Grant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
+    msg4Grant.dataStartAbsSf = nowSf + 2;
+    msg4Grant.dataEndAbsSf = msg4Grant.dataStartAbsSf + msg4Grant.dataRepetitions - 1;
+    msg4Grant.harqFeedbackEnabled = false;
+
+    auto msg4 = Create<EmtcRrcConnSetupMessage>();
+    msg4->imsi = msg->imsi;
+    msg4->rnti = ue.tempCRnti;
+    msg4->ceMode = ue.ceMode;
+    msg4->numHarqProcesses =
+        sib31.ntnEnabled ? std::max(m_defaultHarqProcesses, sib31.numHarqProcesses)
+                         : m_defaultHarqProcesses;
+    msg4->harqFeedbackEnabled =
+        sib31.ntnEnabled ? sib31.defaultHarqFeedbackEnabled : m_defaultHarqFeedbackEnabled;
+    msg4->kUeOffsetMs = 0;
+
+    m_phy->SendDlData(msg4Grant, nullptr, {msg4});
+
+    ++m_rachSuccessCount;
+    if (!m_rachCompleteCb.IsNull())
+    {
+        m_rachCompleteCb(msg->imsi,
+                         ue.tempCRnti,
+                         ue.ceLevel,
+                         ue.ceMode,
+                         ue.ueCategory,
+                         ue.duplexMode);
+    }
+
+    // Seed initial DL SINR from Msg3 report if UE was registered by callback.
+    auto schedIt = m_ueSchedMap.find(ue.tempCRnti);
+    if (schedIt != m_ueSchedMap.end())
+    {
+        schedIt->second.dlSinrDb = msg->measuredSinrDb;
+    }
+}
+
+// =========================================================================
+// EmtcUeMac
+// =========================================================================
+
+TypeId
+EmtcUeMac::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcUeMac")
+                            .SetParent<Object>()
+                            .SetGroupName("Emtc")
+                            .AddConstructor<EmtcUeMac>()
+                            .AddAttribute("BsrReportPeriod",
+                                          "Periodicity for BSR and CQI control reports",
+                                          TimeValue(MilliSeconds(20)),
+                                          MakeTimeAccessor(&EmtcUeMac::m_bsrPeriod),
+                                          MakeTimeChecker(MilliSeconds(5)));
+    return tid;
+}
+
+EmtcUeMac::EmtcUeMac()
+    : m_rng(CreateObject<UniformRandomVariable>())
+{
+    NS_LOG_FUNCTION(this);
+    m_rachCeConfigs = EmtcCommon::GetDefaultRachCeConfigs(false);
+}
+
+EmtcUeMac::~EmtcUeMac()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+EmtcUeMac::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    m_rarTimeoutEvent.Cancel();
+    m_contentionTimeoutEvent.Cancel();
+    m_rachRetryEvent.Cancel();
+    m_bsrEvent.Cancel();
+    m_phy = nullptr;
+    m_dlRlc = nullptr;
+    m_ulRlc = nullptr;
+    m_dlHarq = nullptr;
+    m_activeDlGrants.clear();
+    m_ulHarqBuffers.clear();
+    m_rachResultCb.Nullify();
+    m_pagingRxCb.Nullify();
+    Object::DoDispose();
+}
+
+void
+EmtcUeMac::SetPhy(Ptr<EmtcUePhy> phy)
+{
+    m_phy = phy;
+    if (m_phy)
+    {
+        m_phy->SetDlDataRxCallback(MakeCallback(&EmtcUeMac::OnDlDataRx, this));
+        m_phy->SetDlCtrlRxCallback(MakeCallback(&EmtcUeMac::OnDlCtrlRx, this));
+    }
+}
+
+Ptr<EmtcUePhy>
+EmtcUeMac::GetPhy() const
+{
+    return m_phy;
+}
+
+void
+EmtcUeMac::SetRlcs(Ptr<EmtcRlc> dlRlc, Ptr<EmtcRlc> ulRlc)
+{
+    m_dlRlc = dlRlc;
+    m_ulRlc = ulRlc;
+}
+
+void
+EmtcUeMac::SetDlHarqEntity(Ptr<EmtcHarqEntity> harq)
+{
+    m_dlHarq = harq;
+    if (m_phy)
+    {
+        m_phy->SetDlHarqEntity(harq);
+    }
+}
+
+void
+EmtcUeMac::SetImsi(uint64_t imsi)
+{
+    m_imsi = imsi;
+}
+
+void
+EmtcUeMac::SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel)
+{
+    m_rnti = rnti;
+    m_ceMode = ceMode;
+    m_ceLevel = ceLevel;
+    m_rachState = RachState::CONNECTED;
+    if (m_phy)
+    {
+        m_phy->SetRnti(rnti);
+    }
+    if (!m_bsrEvent.IsPending())
+    {
+        m_bsrEvent = Simulator::Schedule(m_bsrPeriod, &EmtcUeMac::SendPeriodicBsrAndCqi, this);
+    }
+}
+
+void
+EmtcUeMac::SetIdle()
+{
+    m_bsrEvent.Cancel();
+    if (m_rachState == RachState::CONNECTED)
+    {
+        m_rachState = RachState::IDLE;
+    }
+}
+
+void
+EmtcUeMac::StartRandomAccess(std::optional<EmtcCeLevel> forcedCeLevel)
+{
+    NS_LOG_FUNCTION(this);
+    if (!m_phy || m_rachState == RachState::WAIT_RAR || m_rachState == RachState::WAIT_MSG4)
+    {
+        return;
+    }
+
+    m_rachStartTime = Simulator::Now();
+    m_totalRachAttempts = 0;
+    m_attemptsAtCurrentCe = 0;
+
+    if (forcedCeLevel.has_value())
+    {
+        m_ceLevel = *forcedCeLevel;
+    }
+    else
+    {
+        // Select CE level from measured DL RSRP thresholds (CE0..CE3).
+        double rsrpDbm = m_phy->GetLastRsrpDbm();
+        m_ceLevel = EmtcCeLevel::CE_LEVEL_3;
+        for (const auto& cfg : m_rachCeConfigs)
+        {
+            if (rsrpDbm >= cfg.rsrpThresholdDbm)
+            {
+                m_ceLevel = cfg.ceLevel;
+                break;
+            }
+        }
+    }
+
+    uint8_t idx = std::min<uint8_t>(static_cast<uint8_t>(m_ceLevel),
+                                    static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+    m_ceMode = m_rachCeConfigs[idx].ceMode;
+    SendNextRachPreamble();
+}
+
+void
+EmtcUeMac::SendNextRachPreamble()
+{
+    if (!m_phy)
+    {
+        return;
+    }
+
+    uint8_t idx = std::min<uint8_t>(static_cast<uint8_t>(m_ceLevel),
+                                    static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+    const auto& cfg = m_rachCeConfigs[idx];
+    m_ceMode = cfg.ceMode;
+
+    ++m_attemptsAtCurrentCe;
+    ++m_totalRachAttempts;
+
+    uint32_t offset = m_rng->GetInteger(0, std::max<uint32_t>(1, cfg.numPreambles) - 1);
+    m_pendingPreambleId = static_cast<uint8_t>(cfg.firstPreambleId + offset);
+
+    auto msg1 = Create<EmtcRachPreambleMessage>();
+    msg1->imsi = m_imsi;
+    msg1->preambleId = m_pendingPreambleId;
+    msg1->ceLevel = m_ceLevel;
+    msg1->ueCategory = m_phy->GetUeCategory();
+    msg1->duplexMode = m_phy->GetDuplexMode();
+    msg1->startAbsSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
+    msg1->repetitions = cfg.preambleRepetitions;
+
+    m_rachState = RachState::WAIT_RAR;
+    m_phy->SendPrachPreamble(msg1, 0);
+
+    // RAR timeout must accommodate preamble repetitions + NTN RTT + RAR repetitions + base window.
+    const auto& sib31 = m_phy->GetSib31Config();
+    uint32_t ntnExtraMs = sib31.ntnEnabled ? (sib31.kCellOffsetMs + 20) : 0;
+    uint32_t rarTimeoutMs =
+        cfg.preambleRepetitions + cfg.rarWindowSubframes + cfg.msg4Repetitions + ntnExtraMs + 15;
+
+    m_rarTimeoutEvent.Cancel();
+    m_rarTimeoutEvent =
+        Simulator::Schedule(MilliSeconds(rarTimeoutMs), &EmtcUeMac::OnRarWindowTimeout, this);
+}
+
+void
+EmtcUeMac::OnRarWindowTimeout()
+{
+    if (m_rachState != RachState::WAIT_RAR)
+    {
+        return;
+    }
+
+    uint8_t idx = std::min<uint8_t>(static_cast<uint8_t>(m_ceLevel),
+                                    static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+    const auto& cfg = m_rachCeConfigs[idx];
+
+    if (m_attemptsAtCurrentCe >= cfg.maxPreambleAttempts)
+    {
+        if (idx + 1 < m_rachCeConfigs.size())
+        {
+            // Escalate to next deeper CE level (e.g., CE0 -> CE1 -> CE2 -> CE3).
+            m_ceLevel = static_cast<EmtcCeLevel>(idx + 1);
+            m_attemptsAtCurrentCe = 0;
+            NS_LOG_INFO("UE IMSI=" << m_imsi << " escalating RACH CE level to CE"
+                                   << static_cast<uint32_t>(m_ceLevel));
+        }
+        else
+        {
+            // Exhausted max attempts at CE3 -> RACH failure.
+            m_rachState = RachState::IDLE;
+            if (!m_rachResultCb.IsNull())
+            {
+                m_rachResultCb(false,
+                               0,
+                               m_ceLevel,
+                               m_ceMode,
+                               m_totalRachAttempts,
+                               Simulator::Now() - m_rachStartTime);
+            }
+            return;
+        }
+    }
+
+    // Random backoff before re-attempting preamble.
+    uint32_t backoffMs = m_rng->GetInteger(5, 25);
+    m_rachRetryEvent =
+        Simulator::Schedule(MilliSeconds(backoffMs), &EmtcUeMac::SendNextRachPreamble, this);
+}
+
+void
+EmtcUeMac::OnContentionResolutionTimeout()
+{
+    if (m_rachState != RachState::WAIT_MSG4)
+    {
+        return;
+    }
+    m_rachState = RachState::WAIT_RAR;
+    OnRarWindowTimeout();
+}
+
+void
+EmtcUeMac::NotifyUlDataQueued()
+{
+    if (!m_phy || m_rachState != RachState::CONNECTED || !m_ulRlc)
+    {
+        return;
+    }
+    uint32_t bufBytes = m_ulRlc->GetBufferBytes();
+    if (bufBytes > 0)
+    {
+        auto bsr = Create<EmtcBsrMessage>();
+        bsr->rnti = m_rnti;
+        bsr->bufferBytes = bufBytes;
+        m_phy->SendUlControl(bsr, 0, (m_ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1, m_ceMode);
+    }
+}
+
+void
+EmtcUeMac::SendPeriodicBsrAndCqi()
+{
+    if (!m_phy || m_rachState != RachState::CONNECTED)
+    {
+        return;
+    }
+
+    if (m_ulRlc && m_ulRlc->GetBufferBytes() > 0)
+    {
+        auto bsr = Create<EmtcBsrMessage>();
+        bsr->rnti = m_rnti;
+        bsr->bufferBytes = m_ulRlc->GetBufferBytes();
+        m_phy->SendUlControl(bsr, 0, (m_ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1, m_ceMode);
+    }
+    else
+    {
+        // Only send standalone CQI when not transmitting BSR to reduce HD-FDD UL control load.
+        auto cqi = Create<EmtcCqiReportMessage>();
+        cqi->rnti = m_rnti;
+        cqi->rsrpDbm = m_phy->GetLastRsrpDbm();
+        cqi->sinrDb = m_phy->GetLastSinrDb();
+        EmtcCommon::SelectMcsAndRepetitions(cqi->sinrDb,
+                                            m_phy->GetUeCategory(),
+                                            m_ceMode,
+                                            cqi->recommendedMcs,
+                                            cqi->recommendedReps);
+        m_phy->SendUlControl(cqi, 0, 1, m_ceMode);
+    }
+
+    Time nextPeriod = m_bsrPeriod;
+    if (m_phy->GetSib31Config().ntnEnabled)
+    {
+        // Rel-17 NTN retxBSR-Timer extension: scale periodic BSR with K_offset to prevent
+        // duplicate BSR over-granting during long LEO/GEO RTT.
+        nextPeriod = std::max(m_bsrPeriod,
+                              MilliSeconds(m_phy->GetSib31Config().kCellOffsetMs + 20));
+    }
+    m_bsrEvent = Simulator::Schedule(nextPeriod, &EmtcUeMac::SendPeriodicBsrAndCqi, this);
+}
+
+void
+EmtcUeMac::ApplyDeferredTaCommand(double taAdjustmentUs)
+{
+    if (m_phy)
+    {
+        m_phy->ApplyClosedLoopTaAdjustment(taAdjustmentUs);
+        ++m_appliedTaCommands;
+    }
+}
+
+void
+EmtcUeMac::OnDlDataRx(uint8_t harqProcId,
+                      bool decodedOk,
+                      Ptr<PacketBurst> burst,
+                      double combinedSinrDb,
+                      double bler,
+                      uint16_t repetitions)
+{
+    (void)bler;
+    (void)repetitions;
+
+    if (decodedOk && burst && m_dlRlc)
+    {
+        m_dlRlc->ReceiveTransportBlock(burst);
+    }
+
+    // Send PUCCH HARQ-ACK/NACK if expected grant has HARQ feedback enabled (Rel-17 configurable).
+    auto it = m_activeDlGrants.find(harqProcId);
+    if (it != m_activeDlGrants.end())
+    {
+        EmtcSchedulingGrant grant = it->second;
+        m_activeDlGrants.erase(it);
+
+        if (grant.harqFeedbackEnabled && m_phy && m_rachState == RachState::CONNECTED)
+        {
+            auto fb = Create<EmtcHarqFeedbackMessage>();
+            fb->rnti = m_rnti;
+            fb->harqProcessId = harqProcId;
+            fb->ack = decodedOk;
+            fb->measuredSinrDb = combinedSinrDb;
+            m_phy->SendUlControl(fb, grant.harqFeedbackAbsSf, grant.pucchRepetitions, grant.ceMode);
+        }
+    }
+}
+
+void
+EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb)
+{
+    if (!msg || !m_phy)
+    {
+        return;
+    }
+
+    switch (msg->GetMessageType())
+    {
+    case EmtcControlMessage::MessageType::SIB1_BR: {
+        auto sib1 = DynamicCast<EmtcSib1BrMessage>(msg);
+        if (sib1 && !sib1->rachCeLevels.empty())
+        {
+            m_rachCeConfigs = sib1->rachCeLevels;
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::MPDCCH_DL_DCI: {
+        auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+        if (dci && dci->grant.rnti == m_rnti)
+        {
+            m_activeDlGrants[dci->grant.harqProcessId] = dci->grant;
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::MPDCCH_UL_DCI: {
+        auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+        if (!dci || dci->grant.rnti != m_rnti)
+        {
+            return;
+        }
+        const auto& grant = dci->grant;
+        Ptr<PacketBurst> burst;
+
+        auto bufIt = m_ulHarqBuffers.find(grant.harqProcessId);
+        if (bufIt != m_ulHarqBuffers.end() && bufIt->second.first == grant.ndi &&
+            bufIt->second.second)
+        {
+            // HARQ retransmission of previously buffered TB.
+            burst = bufIt->second.second->Copy();
+        }
+        else if (m_ulRlc)
+        {
+            burst = m_ulRlc->BuildTransportBlock(grant.tbsBytes);
+            if (burst)
+            {
+                m_ulHarqBuffers[grant.harqProcessId] = {grant.ndi, burst->Copy()};
+            }
+        }
+
+        if (burst)
+        {
+            // Piggyback updated remaining BSR on UL PUSCH carrying real data.
+            std::list<Ptr<EmtcControlMessage>> piggyback;
+            if (m_ulRlc)
+            {
+                auto bsr = Create<EmtcBsrMessage>();
+                bsr->rnti = m_rnti;
+                bsr->bufferBytes = m_ulRlc->GetBufferBytes();
+                piggyback.push_back(bsr);
+            }
+            m_phy->SendUlData(grant, burst, piggyback);
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::RACH_RAR: {
+        if (m_rachState != RachState::WAIT_RAR)
+        {
+            return;
+        }
+        auto rar = DynamicCast<EmtcRachRarMessage>(msg);
+        if (!rar || rar->preambleId != m_pendingPreambleId)
+        {
+            return;
+        }
+        m_rarTimeoutEvent.Cancel();
+        m_tempCRnti = rar->tempCRnti;
+        m_phy->SetRnti(m_tempCRnti);
+        m_phy->ApplyClosedLoopTaAdjustment(rar->timingAdvanceUs);
+
+        // Transmit Msg3 RRCConnectionRequest on granted PUSCH resource.
+        auto msg3 = Create<EmtcRrcConnRequestMessage>();
+        msg3->imsi = m_imsi;
+        msg3->tempCRnti = m_tempCRnti;
+        msg3->ueCategory = m_phy->GetUeCategory();
+        msg3->duplexMode = m_phy->GetDuplexMode();
+        msg3->ceLevel = m_ceLevel;
+        msg3->measuredRsrpDbm = rsrpDbm;
+        msg3->measuredSinrDb = sinrDb;
+
+        m_rachState = RachState::WAIT_MSG4;
+        m_phy->SendUlData(rar->msg3Grant, nullptr, {msg3});
+
+        uint8_t idx = std::min<uint8_t>(static_cast<uint8_t>(m_ceLevel),
+                                        static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+        const auto& cfg = m_rachCeConfigs[idx];
+        const auto& sib31 = m_phy->GetSib31Config();
+        uint32_t contMs = cfg.contentionResolutionTimerMs + cfg.msg3Repetitions +
+                          cfg.msg4Repetitions + (sib31.ntnEnabled ? (2 * sib31.kCellOffsetMs + 30) : 20);
+        m_contentionTimeoutEvent.Cancel();
+        m_contentionTimeoutEvent =
+            Simulator::Schedule(MilliSeconds(contMs),
+                                &EmtcUeMac::OnContentionResolutionTimeout,
+                                this);
+        break;
+    }
+    case EmtcControlMessage::MessageType::RRC_CONN_SETUP: {
+        if (m_rachState != RachState::WAIT_MSG4)
+        {
+            return;
+        }
+        auto msg4 = DynamicCast<EmtcRrcConnSetupMessage>(msg);
+        if (!msg4 || msg4->imsi != m_imsi)
+        {
+            return;
+        }
+        m_contentionTimeoutEvent.Cancel();
+        m_rnti = msg4->rnti;
+        m_ceMode = msg4->ceMode;
+        m_rachState = RachState::CONNECTED;
+        m_phy->SetRnti(m_rnti);
+
+        if (m_dlHarq)
+        {
+            m_dlHarq->Configure(msg4->numHarqProcesses, 3, msg4->harqFeedbackEnabled);
+        }
+        if (!m_bsrEvent.IsPending())
+        {
+            m_bsrEvent = Simulator::Schedule(m_bsrPeriod, &EmtcUeMac::SendPeriodicBsrAndCqi, this);
+        }
+
+        if (!m_rachResultCb.IsNull())
+        {
+            m_rachResultCb(true,
+                           m_rnti,
+                           m_ceLevel,
+                           m_ceMode,
+                           m_totalRachAttempts,
+                           Simulator::Now() - m_rachStartTime);
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::TA_COMMAND: {
+        auto ta = DynamicCast<EmtcTaCommandMessage>(msg);
+        if (ta && ta->rnti == m_rnti)
+        {
+            uint64_t nowSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
+            uint64_t delaySf = (ta->activationAbsSf > nowSf) ? (ta->activationAbsSf - nowSf) : 0;
+            Simulator::Schedule(MilliSeconds(delaySf),
+                                &EmtcUeMac::ApplyDeferredTaCommand,
+                                this,
+                                ta->taAdjustmentUs);
+        }
+        break;
+    }
+    case EmtcControlMessage::MessageType::PAGING: {
+        auto paging = DynamicCast<EmtcPagingMessage>(msg);
+        if (paging && (paging->imsi == m_imsi || (m_rnti != 0 && paging->rnti == m_rnti)))
+        {
+            if (!m_pagingRxCb.IsNull())
+            {
+                m_pagingRxCb();
+            }
+        }
+        break;
+    }
+    default:
+        break;
+    }
+}
+
+int64_t
+EmtcUeMac::AssignStreams(int64_t stream)
+{
+    m_rng->SetStream(stream);
+    return 1;
+}
+
+void
+EmtcUeMac::SetRachResultCallback(UeRachResultCallback cb)
+{
+    m_rachResultCb = cb;
+}
+
+void
+EmtcUeMac::SetPagingRxCallback(PagingRxCallback cb)
+{
+    m_pagingRxCb = cb;
+}
+
+uint32_t
+EmtcUeMac::GetRachAttempts() const
+{
+    return m_totalRachAttempts;
+}
+
+EmtcCeLevel
+EmtcUeMac::GetCurrentCeLevel() const
+{
+    return m_ceLevel;
+}
+
+EmtcCeMode
+EmtcUeMac::GetCurrentCeMode() const
+{
+    return m_ceMode;
+}
+
+uint64_t
+EmtcUeMac::GetAppliedTaCommands() const
+{
+    return m_appliedTaCommands;
+}
+
+} // namespace ns3

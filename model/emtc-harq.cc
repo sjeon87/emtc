@@ -1,0 +1,308 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "emtc-harq.h"
+
+#include "ns3/abort.h"
+#include "ns3/log.h"
+#include "ns3/uinteger.h"
+
+#include <algorithm>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("EmtcHarqEntity");
+
+NS_OBJECT_ENSURE_REGISTERED(EmtcHarqEntity);
+
+TypeId
+EmtcHarqEntity::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcHarqEntity")
+                            .SetParent<Object>()
+                            .SetGroupName("Emtc")
+                            .AddConstructor<EmtcHarqEntity>()
+                            .AddAttribute("NumProcesses",
+                                          "Number of HARQ processes (1..32; up to 32 for Rel-17 NTN)",
+                                          UintegerValue(8),
+                                          MakeUintegerAccessor(&EmtcHarqEntity::m_numProcesses),
+                                          MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))
+                            .AddAttribute("MaxRetx",
+                                          "Maximum HARQ retransmissions before dropping TB",
+                                          UintegerValue(3),
+                                          MakeUintegerAccessor(&EmtcHarqEntity::m_maxRetx),
+                                          MakeUintegerChecker<uint8_t>(0, 16));
+    return tid;
+}
+
+EmtcHarqEntity::EmtcHarqEntity()
+{
+    NS_LOG_FUNCTION(this);
+    Configure(m_numProcesses, m_maxRetx, true);
+}
+
+EmtcHarqEntity::~EmtcHarqEntity()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+EmtcHarqEntity::Configure(uint8_t numProcesses, uint8_t maxRetx, bool defaultFeedbackEnabled)
+{
+    NS_LOG_FUNCTION(this << static_cast<uint32_t>(numProcesses) << static_cast<uint32_t>(maxRetx)
+                         << defaultFeedbackEnabled);
+    m_numProcesses = std::clamp<uint8_t>(numProcesses, 1, EMTC_MAX_HARQ_PROCESSES);
+    m_maxRetx = maxRetx;
+    m_nextAllocCursor = 0;
+
+    m_txProcesses.clear();
+    m_rxProcesses.clear();
+    m_txProcesses.resize(m_numProcesses);
+    m_rxProcesses.resize(m_numProcesses);
+
+    for (uint8_t i = 0; i < m_numProcesses; ++i)
+    {
+        m_txProcesses[i].processId = i;
+        m_txProcesses[i].state = EmtcHarqTxState::IDLE;
+        m_txProcesses[i].feedbackEnabled = defaultFeedbackEnabled;
+        m_txProcesses[i].maxRetx = m_maxRetx;
+        m_rxProcesses[i].processId = i;
+    }
+}
+
+void
+EmtcHarqEntity::SetProcessFeedbackEnabled(uint8_t processId, bool enabled)
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    m_txProcesses[processId].feedbackEnabled = enabled;
+}
+
+void
+EmtcHarqEntity::SetAllFeedbackEnabled(bool enabled)
+{
+    for (auto& proc : m_txProcesses)
+    {
+        proc.feedbackEnabled = enabled;
+    }
+}
+
+uint8_t
+EmtcHarqEntity::GetNumProcesses() const
+{
+    return m_numProcesses;
+}
+
+bool
+EmtcHarqEntity::IsProcessFeedbackEnabled(uint8_t processId) const
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    return m_txProcesses[processId].feedbackEnabled;
+}
+
+void
+EmtcHarqEntity::UpdateSubframe(uint64_t currentAbsSf)
+{
+    for (auto& proc : m_txProcesses)
+    {
+        if (proc.state == EmtcHarqTxState::TRANSMITTING && currentAbsSf > proc.txEndAbsSf)
+        {
+            if (!proc.feedbackEnabled)
+            {
+                // Rel-17 HARQ feedback disabled: immediately release process once TX completes.
+                proc.state = EmtcHarqTxState::IDLE;
+                proc.payloadBurst = nullptr;
+                proc.retxCount = 0;
+            }
+            else
+            {
+                proc.state = EmtcHarqTxState::AWAITING_FEEDBACK;
+            }
+        }
+        else if (proc.state == EmtcHarqTxState::AWAITING_FEEDBACK &&
+                 currentAbsSf > proc.feedbackDueAbsSf + 4)
+        {
+            // Feedback missing / lost (e.g., PUCCH error or MPDCCH loss): treat as NACK.
+            NS_LOG_LOGIC("HARQ proc " << static_cast<uint32_t>(proc.processId)
+                                      << " feedback timeout at sf=" << currentAbsSf);
+            ReceiveFeedback(proc.processId, false);
+        }
+    }
+}
+
+std::optional<uint8_t>
+EmtcHarqEntity::GetPendingRetxProcess() const
+{
+    for (const auto& proc : m_txProcesses)
+    {
+        if (proc.state == EmtcHarqTxState::RETX_REQUIRED)
+        {
+            return proc.processId;
+        }
+    }
+    return std::nullopt;
+}
+
+std::optional<uint8_t>
+EmtcHarqEntity::AllocateIdleProcess()
+{
+    for (uint8_t offset = 0; offset < m_numProcesses; ++offset)
+    {
+        uint8_t idx = static_cast<uint8_t>((m_nextAllocCursor + offset) % m_numProcesses);
+        if (m_txProcesses[idx].state == EmtcHarqTxState::IDLE)
+        {
+            m_nextAllocCursor = static_cast<uint8_t>((idx + 1) % m_numProcesses);
+            return idx;
+        }
+    }
+    return std::nullopt;
+}
+
+void
+EmtcHarqEntity::StartNewTransmission(uint8_t processId,
+                                     const EmtcSchedulingGrant& grant,
+                                     Ptr<PacketBurst> burst)
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    auto& proc = m_txProcesses[processId];
+    proc.state = EmtcHarqTxState::TRANSMITTING;
+    proc.ndi = !proc.ndi;
+    proc.retxCount = 0;
+    proc.txEndAbsSf = grant.dataEndAbsSf;
+    proc.feedbackDueAbsSf = grant.harqFeedbackAbsSf;
+    proc.feedbackEnabled = grant.harqFeedbackEnabled;
+    proc.lastGrant = grant;
+    proc.payloadBurst = burst ? burst->Copy() : nullptr;
+
+    ++m_stats.newTxCount;
+    if (!proc.feedbackEnabled)
+    {
+        ++m_stats.feedbackDisabledTxCount;
+    }
+}
+
+Ptr<PacketBurst>
+EmtcHarqEntity::StartRetransmission(uint8_t processId, const EmtcSchedulingGrant& grant)
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    auto& proc = m_txProcesses[processId];
+    NS_ABORT_MSG_IF(proc.state != EmtcHarqTxState::RETX_REQUIRED,
+                    "HARQ process not in RETX_REQUIRED state");
+
+    proc.state = EmtcHarqTxState::TRANSMITTING;
+    ++proc.retxCount;
+    proc.txEndAbsSf = grant.dataEndAbsSf;
+    proc.feedbackDueAbsSf = grant.harqFeedbackAbsSf;
+    proc.lastGrant = grant;
+
+    ++m_stats.retxCount;
+    return proc.payloadBurst ? proc.payloadBurst->Copy() : nullptr;
+}
+
+void
+EmtcHarqEntity::ReceiveFeedback(uint8_t processId, bool ack)
+{
+    if (processId >= m_numProcesses)
+    {
+        return;
+    }
+    auto& proc = m_txProcesses[processId];
+    if (proc.state == EmtcHarqTxState::IDLE)
+    {
+        return;
+    }
+
+    if (ack)
+    {
+        ++m_stats.ackCount;
+        proc.state = EmtcHarqTxState::IDLE;
+        proc.payloadBurst = nullptr;
+        proc.retxCount = 0;
+    }
+    else
+    {
+        ++m_stats.nackCount;
+        if (proc.retxCount >= proc.maxRetx || !proc.payloadBurst)
+        {
+            ++m_stats.maxRetxDrops;
+            proc.state = EmtcHarqTxState::IDLE;
+            proc.payloadBurst = nullptr;
+            proc.retxCount = 0;
+        }
+        else
+        {
+            proc.state = EmtcHarqTxState::RETX_REQUIRED;
+        }
+    }
+}
+
+bool
+EmtcHarqEntity::IsStalled() const
+{
+    for (const auto& proc : m_txProcesses)
+    {
+        if (proc.state == EmtcHarqTxState::IDLE || proc.state == EmtcHarqTxState::RETX_REQUIRED)
+        {
+            return false;
+        }
+    }
+    return true;
+}
+
+void
+EmtcHarqEntity::RecordStallSubframe()
+{
+    ++m_stats.stallSubframes;
+}
+
+const EmtcHarqTxProcess&
+EmtcHarqEntity::GetTxProcess(uint8_t processId) const
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    return m_txProcesses[processId];
+}
+
+std::pair<double, uint8_t>
+EmtcHarqEntity::UpdateRxSoftBuffer(uint8_t processId, bool ndi, double bundleSinrLinear)
+{
+    NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
+    auto& rx = m_rxProcesses[processId];
+
+    if (!rx.hasPendingSoftBuffer || rx.lastNdi != ndi)
+    {
+        rx.combinedSinrLinear = std::max(0.0, bundleSinrLinear);
+        rx.retxCount = 0;
+        rx.lastNdi = ndi;
+        rx.hasPendingSoftBuffer = true;
+    }
+    else
+    {
+        rx.combinedSinrLinear += std::max(0.0, bundleSinrLinear);
+        ++rx.retxCount;
+    }
+
+    return {rx.combinedSinrLinear, rx.retxCount};
+}
+
+void
+EmtcHarqEntity::ClearRxSoftBuffer(uint8_t processId)
+{
+    if (processId >= m_numProcesses)
+    {
+        return;
+    }
+    m_rxProcesses[processId].combinedSinrLinear = 0.0;
+    m_rxProcesses[processId].retxCount = 0;
+    m_rxProcesses[processId].hasPendingSoftBuffer = false;
+}
+
+EmtcHarqStats
+EmtcHarqEntity::GetStats() const
+{
+    return m_stats;
+}
+
+} // namespace ns3

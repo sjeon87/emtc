@@ -1,0 +1,212 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#ifndef EMTC_SCHEDULER_H
+#define EMTC_SCHEDULER_H
+
+#include "emtc-common.h"
+#include "emtc-harq.h"
+
+#include "ns3/object.h"
+
+#include <cstdint>
+#include <map>
+#include <optional>
+#include <set>
+#include <vector>
+
+namespace ns3
+{
+
+/**
+ * @ingroup emtc
+ * @brief Per-UE scheduling state visible to eMTC schedulers.
+ */
+struct EmtcSchedulerUeInfo
+{
+    uint16_t rnti{0};
+    EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
+    EmtcDuplexMode duplexMode{EmtcDuplexMode::HD_FDD};
+    EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
+    EmtcCeLevel ceLevel{EmtcCeLevel::CE_LEVEL_0};
+    uint32_t dlBufferBytes{0};
+    uint32_t ulBufferBytes{0};
+    double dlSinrDb{10.0};
+    double ulSinrDb{10.0};
+    double avgDlThroughputBps{1000.0};
+    double avgUlThroughputBps{1000.0};
+    Ptr<EmtcHarqEntity> dlHarq;
+    Ptr<EmtcHarqEntity> ulHarq;
+    uint16_t kOffsetMs{0};              ///< Effective NTN K_offset for this UE (ms)
+    bool isReachableForDl{true};        ///< False during PSM / eDRX deep sleep
+    bool isUlSynced{true};              ///< False during T430 re-acq or out-of-coverage
+    bool freqHoppingEnabled{true};      ///< Enable eMTC narrowband hopping
+    uint16_t hopIntervalSubframes{2};   ///< N_ch hopping interval (subframes)
+    uint8_t hopOffsetNbs{1};            ///< f_NB_hop offset in narrowbands
+    std::optional<uint8_t> fixedMcs;    ///< Optional fixed MCS override (for controlled experiments)
+    std::optional<uint16_t> fixedReps;  ///< Optional fixed repetition override
+};
+
+/**
+ * @ingroup emtc
+ * @brief Base class for narrowband, repetition-aware, HD-FDD and NTN-aware eMTC MAC schedulers.
+ *
+ * Manages:
+ * - Multi-subframe narrowband occupation grids for DL (MPDCCH + PDSCH) and UL (PUSCH + PUCCH)
+ * - Cross-subframe scheduling delays:
+ *   - DL: MPDCCH ends at n -> PDSCH starts at n + 2 -> HARQ-ACK at n_end + 4 + K_offset
+ *   - UL: MPDCCH ends at n -> PUSCH starts at n + 4 + K_offset (plus Rel-17 256 ms UL re-sync gaps)
+ * - HD-FDD UE conflict avoidance (enforcing 1 ms TX/RX switching guard on UE local timeline)
+ * - Cat-M1 (1 narrowband / 6 PRBs) and Cat-M2 (up to 4 narrowbands / 24 PRBs) allocation
+ * - Rel-17 HARQ up to 32 processes and per-process HARQ feedback disabling
+ */
+class EmtcScheduler : public Object
+{
+  public:
+    /**
+     * @brief Get the TypeId.
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId();
+
+    EmtcScheduler();
+    ~EmtcScheduler() override;
+
+    /**
+     * @brief Configure cell bandwidth and NTN re-sync segmentation parameters.
+     * @param systemPrbs System bandwidth in PRBs (6, 15, 25, 50, 75, 100).
+     * @param maxUlContTxMs Rel-17 max continuous UL tx duration before re-sync gap (ms).
+     * @param ulResyncGapMs Rel-17 UL re-sync gap duration (ms).
+     */
+    void ConfigureCell(uint16_t systemPrbs, uint16_t maxUlContTxMs = 256, uint16_t ulResyncGapMs = 8);
+
+    /**
+     * @brief Run scheduling for the current eNB subframe.
+     * @param currentAbsSf Current absolute subframe index (1 ms TTI).
+     * @param ues Map of RNTI -> EmtcSchedulerUeInfo for all connected UEs.
+     * @param outDlGrants Output list of newly scheduled DL assignments.
+     * @param outUlGrants Output list of newly scheduled UL grants.
+     */
+    void ScheduleSubframe(uint64_t currentAbsSf,
+                          std::map<uint16_t, EmtcSchedulerUeInfo>& ues,
+                          std::vector<EmtcSchedulingGrant>& outDlGrants,
+                          std::vector<EmtcSchedulingGrant>& outUlGrants);
+
+    /**
+     * @brief Reserve DL or UL narrowbands externally (e.g., for RACH Msg2 RAR / Msg3 / Msg4).
+     * @param dir Downlink or Uplink.
+     * @param startNb Starting narrowband.
+     * @param numNbs Number of narrowbands.
+     * @param startSf First subframe (inclusive).
+     * @param endSf Last subframe (inclusive).
+     */
+    void ReserveNarrowbands(EmtcDirection dir,
+                            uint8_t startNb,
+                            uint8_t numNbs,
+                            uint64_t startSf,
+                            uint64_t endSf);
+
+  protected:
+    /**
+     * @brief Order candidate UEs for scheduling priority (overridden by RR, PF, CE-Aware subclasses).
+     * @param dir Downlink or Uplink.
+     * @param ues Active UE map.
+     * @return Ordered list of RNTIs to attempt scheduling.
+     */
+    virtual std::vector<uint16_t> RankUes(EmtcDirection dir,
+                                          const std::map<uint16_t, EmtcSchedulerUeInfo>& ues) = 0;
+
+    uint16_t m_systemPrbs{25};
+    uint8_t m_numNarrowbands{4};
+    uint16_t m_maxUlContTxMs{256};
+    uint16_t m_ulResyncGapMs{8};
+    uint32_t m_rrCursorDl{0};
+    uint32_t m_rrCursorUl{0};
+
+  private:
+    bool AreNarrowbandsFree(EmtcDirection dir,
+                            uint8_t startNb,
+                            uint8_t numNbs,
+                            uint64_t startSf,
+                            uint64_t endSf,
+                            bool hoppingEnabled,
+                            uint16_t hopInterval,
+                            uint8_t hopOffset) const;
+    void MarkNarrowbandsBusy(EmtcDirection dir,
+                             uint8_t startNb,
+                             uint8_t numNbs,
+                             uint64_t startSf,
+                             uint64_t endSf,
+                             bool hoppingEnabled,
+                             uint16_t hopInterval,
+                             uint8_t hopOffset);
+    bool IsUeFreeForWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf) const;
+    void MarkUeBusyWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf, bool addGuard);
+    void PruneOldReservations(uint64_t currentAbsSf);
+
+    std::optional<EmtcSchedulingGrant> TryScheduleDlUe(uint64_t currentAbsSf,
+                                                       EmtcSchedulerUeInfo& ue);
+    std::optional<EmtcSchedulingGrant> TryScheduleUlUe(uint64_t currentAbsSf,
+                                                       EmtcSchedulerUeInfo& ue);
+
+    std::map<uint64_t, uint32_t> m_dlNbBitmap; ///< absSf -> occupied DL narrowband bitmask
+    std::map<uint64_t, uint32_t> m_ulNbBitmap; ///< absSf -> occupied UL narrowband bitmask
+    std::map<uint16_t, std::set<uint64_t>> m_ueLocalBusySf; ///< RNTI -> UE local busy subframes
+};
+
+/**
+ * @ingroup emtc
+ * @brief Round-Robin eMTC scheduler.
+ */
+class EmtcRrScheduler : public EmtcScheduler
+{
+  public:
+    static TypeId GetTypeId();
+    EmtcRrScheduler() = default;
+    ~EmtcRrScheduler() override = default;
+
+  protected:
+    std::vector<uint16_t> RankUes(EmtcDirection dir,
+                                  const std::map<uint16_t, EmtcSchedulerUeInfo>& ues) override;
+};
+
+/**
+ * @ingroup emtc
+ * @brief Proportional Fair (PF) eMTC scheduler balancing instantaneous spectral efficiency
+ *        (accounting for repetition overhead) against historical throughput.
+ */
+class EmtcPfScheduler : public EmtcScheduler
+{
+  public:
+    static TypeId GetTypeId();
+    EmtcPfScheduler() = default;
+    ~EmtcPfScheduler() override = default;
+
+  protected:
+    std::vector<uint16_t> RankUes(EmtcDirection dir,
+                                  const std::map<uint16_t, EmtcSchedulerUeInfo>& ues) override;
+};
+
+/**
+ * @ingroup emtc
+ * @brief CE-level and NTN-aware eMTC scheduler that prioritizes HARQ retransmissions,
+ *        prevents CE Mode B starvation, and balances short/long repetition bundles.
+ */
+class EmtcCeAwareScheduler : public EmtcScheduler
+{
+  public:
+    static TypeId GetTypeId();
+    EmtcCeAwareScheduler() = default;
+    ~EmtcCeAwareScheduler() override = default;
+
+  protected:
+    std::vector<uint16_t> RankUes(EmtcDirection dir,
+                                  const std::map<uint16_t, EmtcSchedulerUeInfo>& ues) override;
+};
+
+} // namespace ns3
+
+#endif // EMTC_SCHEDULER_H

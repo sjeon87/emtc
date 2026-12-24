@@ -1,0 +1,908 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "emtc-ue-phy.h"
+
+#include "emtc-spectrum-value-helper.h"
+
+#include "ns3/enum.h"
+#include "ns3/log.h"
+#include "ns3/simulator.h"
+
+#include <algorithm>
+#include <numeric>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("EmtcUePhy");
+
+NS_OBJECT_ENSURE_REGISTERED(EmtcUePhy);
+
+TypeId
+EmtcUePhy::GetTypeId()
+{
+    static TypeId tid =
+        TypeId("ns3::EmtcUePhy")
+            .SetParent<EmtcPhy>()
+            .SetGroupName("Emtc")
+            .AddConstructor<EmtcUePhy>()
+            .AddAttribute("UeCategory",
+                          "eMTC UE category (CatM1 or CatM2)",
+                          EnumValue(EmtcUeCategory::CAT_M1),
+                          MakeEnumAccessor<EmtcUeCategory>(&EmtcUePhy::SetUeCategory,
+                                                           &EmtcUePhy::GetUeCategory),
+                          MakeEnumChecker(EmtcUeCategory::CAT_M1,
+                                          "CatM1",
+                                          EmtcUeCategory::CAT_M2,
+                                          "CatM2"))
+            .AddAttribute("DuplexMode",
+                          "Duplex mode (HdFdd or FdFdd)",
+                          EnumValue(EmtcDuplexMode::HD_FDD),
+                          MakeEnumAccessor<EmtcDuplexMode>(&EmtcUePhy::SetDuplexMode,
+                                                           &EmtcUePhy::GetDuplexMode),
+                          MakeEnumChecker(EmtcDuplexMode::HD_FDD,
+                                          "HdFdd",
+                                          EmtcDuplexMode::FD_FDD,
+                                          "FdFdd"))
+            .AddAttribute("HdFddSwitchGuard",
+                          "HD-FDD Type B TX/RX switching guard time",
+                          TimeValue(MilliSeconds(1)),
+                          MakeTimeAccessor(&EmtcUePhy::m_hdFddSwitchGuard),
+                          MakeTimeChecker(Seconds(0.0)))
+            .AddAttribute("Sib31ReacqDuration",
+                          "Duration required to re-acquire SIB31 after T430 expiry",
+                          TimeValue(MilliSeconds(80)),
+                          MakeTimeAccessor(&EmtcUePhy::m_sib31ReacqDuration),
+                          MakeTimeChecker(MilliSeconds(10)))
+            .AddTraceSource(
+                "DlPhyRx",
+                "DL PDSCH decoding result (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)",
+                MakeTraceSourceAccessor(&EmtcUePhy::m_dlPhyRxTrace),
+                "ns3::TracedCallback::Uint16Uint16Uint8Uint16DoubleDoubleBool");
+    return tid;
+}
+
+EmtcUePhy::EmtcUePhy()
+{
+    NS_LOG_FUNCTION(this);
+    m_txPowerDbm = 23.0; // Power Class 3 (23 dBm) standard for eMTC UE
+    m_noiseFigureDb = 7.0;
+}
+
+EmtcUePhy::~EmtcUePhy()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+EmtcUePhy::DoInitialize()
+{
+    NS_LOG_FUNCTION(this);
+    if (m_dlSpectrumPhy)
+    {
+        m_dlSpectrumPhy->SetRxEndCallback(MakeCallback(&EmtcUePhy::HandleDlSpectrumRxEnd, this));
+    }
+    ConfigureCarrier(m_dlCarrierFreqHz, m_ulCarrierFreqHz, m_systemPrbs);
+    EmtcPhy::DoInitialize();
+}
+
+void
+EmtcUePhy::DoDispose()
+{
+    NS_LOG_FUNCTION(this);
+    m_sib31ReacqEvent.Cancel();
+    m_dlAccumulators.clear();
+    m_servingEnbMobility = nullptr;
+    m_dlHarqEntity = nullptr;
+    m_powerModel = nullptr;
+    m_dlDataRxCb.Nullify();
+    m_dlCtrlRxCb.Nullify();
+    m_ntnSyncStatusCb.Nullify();
+    EmtcPhy::DoDispose();
+}
+
+void
+EmtcUePhy::SetImsi(uint64_t imsi)
+{
+    m_imsi = imsi;
+}
+
+uint64_t
+EmtcUePhy::GetImsi() const
+{
+    return m_imsi;
+}
+
+void
+EmtcUePhy::SetRnti(uint16_t rnti)
+{
+    m_rnti = rnti;
+}
+
+uint16_t
+EmtcUePhy::GetRnti() const
+{
+    return m_rnti;
+}
+
+void
+EmtcUePhy::SetUeCategory(EmtcUeCategory cat)
+{
+    m_ueCategory = cat;
+}
+
+EmtcUeCategory
+EmtcUePhy::GetUeCategory() const
+{
+    return m_ueCategory;
+}
+
+void
+EmtcUePhy::SetDuplexMode(EmtcDuplexMode mode)
+{
+    m_duplexMode = mode;
+}
+
+EmtcDuplexMode
+EmtcUePhy::GetDuplexMode() const
+{
+    return m_duplexMode;
+}
+
+void
+EmtcUePhy::SetServingEnbMobility(Ptr<MobilityModel> enbMobility)
+{
+    m_servingEnbMobility = enbMobility;
+}
+
+void
+EmtcUePhy::SetDlHarqEntity(Ptr<EmtcHarqEntity> harqEntity)
+{
+    m_dlHarqEntity = harqEntity;
+}
+
+void
+EmtcUePhy::SetPowerSavingModel(Ptr<EmtcPowerSavingModel> powerModel)
+{
+    m_powerModel = powerModel;
+}
+
+void
+EmtcUePhy::ApplySib31Config(const EmtcNtnSib31Config& sib31)
+{
+    m_sib31 = sib31;
+    m_lastSib31SyncTime = Simulator::Now();
+    if (m_reacquiringSib31)
+    {
+        m_reacquiringSib31 = false;
+        m_sib31ReacqEvent.Cancel();
+        if (!m_ntnSyncStatusCb.IsNull())
+        {
+            m_ntnSyncStatusCb(m_lastVisible, true);
+        }
+    }
+}
+
+const EmtcNtnSib31Config&
+EmtcUePhy::GetSib31Config() const
+{
+    return m_sib31;
+}
+
+void
+EmtcUePhy::ApplyClosedLoopTaAdjustment(double deltaTaUs)
+{
+    m_closedLoopTaUs += deltaTaUs;
+}
+
+EmtcNtnLinkState
+EmtcUePhy::GetCurrentNtnLinkState() const
+{
+    if (!m_ntnModel || !m_servingEnbMobility || !m_ulSpectrumPhy || !m_ulSpectrumPhy->GetMobility())
+    {
+        return EmtcNtnLinkState();
+    }
+    return m_ntnModel->ComputeLinkState(m_servingEnbMobility,
+                                        m_ulSpectrumPhy->GetMobility(),
+                                        m_ulCarrierFreqHz);
+}
+
+EmtcNtnPrecompResult
+EmtcUePhy::GetLastPrecompResult() const
+{
+    return m_lastPrecomp;
+}
+
+bool
+EmtcUePhy::IsUlSynchronized() const
+{
+    if (!m_sib31.ntnEnabled)
+    {
+        return true;
+    }
+    if (m_reacquiringSib31)
+    {
+        return false;
+    }
+    EmtcNtnLinkState link = GetCurrentNtnLinkState();
+    if (!link.isVisible)
+    {
+        return false;
+    }
+    Time elapsed = Simulator::Now() - m_lastSib31SyncTime;
+    return elapsed <= m_sib31.ulSyncValidityDuration;
+}
+
+double
+EmtcUePhy::GetLastRsrpDbm() const
+{
+    return m_lastRsrpDbm;
+}
+
+double
+EmtcUePhy::GetLastSinrDb() const
+{
+    return m_lastSinrDb;
+}
+
+uint64_t
+EmtcUePhy::GetNonCausalDropCount() const
+{
+    return m_nonCausalDrops;
+}
+
+uint64_t
+EmtcUePhy::GetHdFddConflictDropCount() const
+{
+    return m_hdFddConflictDrops;
+}
+
+uint64_t
+EmtcUePhy::GetT430ReacqCount() const
+{
+    return m_t430ReacqCount;
+}
+
+uint64_t
+EmtcUePhy::GetUlResyncGapCount() const
+{
+    return m_ulResyncGapCount;
+}
+
+void
+EmtcUePhy::SetDlDataRxCallback(DlDataRxCallback cb)
+{
+    m_dlDataRxCb = cb;
+}
+
+void
+EmtcUePhy::SetDlCtrlRxCallback(DlCtrlRxCallback cb)
+{
+    m_dlCtrlRxCb = cb;
+}
+
+void
+EmtcUePhy::SetNtnSyncStatusCallback(NtnSyncStatusCallback cb)
+{
+    m_ntnSyncStatusCb = cb;
+}
+
+bool
+EmtcUePhy::CheckT430AndVisibility(EmtcNtnLinkState& outLinkState)
+{
+    outLinkState = GetCurrentNtnLinkState();
+    if (!m_sib31.ntnEnabled)
+    {
+        return true;
+    }
+
+    if (!outLinkState.isVisible)
+    {
+        if (m_lastVisible)
+        {
+            m_lastVisible = false;
+            if (!m_ntnSyncStatusCb.IsNull())
+            {
+                m_ntnSyncStatusCb(false, false);
+            }
+        }
+        return false;
+    }
+
+    if (!m_lastVisible)
+    {
+        m_lastVisible = true;
+        if (!m_ntnSyncStatusCb.IsNull())
+        {
+            m_ntnSyncStatusCb(true, !m_reacquiringSib31);
+        }
+    }
+
+    if (m_reacquiringSib31)
+    {
+        return false;
+    }
+
+    Time elapsed = Simulator::Now() - m_lastSib31SyncTime;
+    if (elapsed > m_sib31.ulSyncValidityDuration)
+    {
+        // T430 expired: pause UL transmissions and re-acquire SIB31 ephemeris.
+        m_reacquiringSib31 = true;
+        ++m_t430ReacqCount;
+        NS_LOG_INFO("UE IMSI=" << m_imsi << " T430 expired at t=" << Simulator::Now().GetSeconds()
+                               << "s; re-acquiring SIB31 for "
+                               << m_sib31ReacqDuration.GetMilliSeconds() << " ms");
+        if (!m_ntnSyncStatusCb.IsNull())
+        {
+            m_ntnSyncStatusCb(true, false);
+        }
+        m_sib31ReacqEvent = Simulator::Schedule(m_sib31ReacqDuration,
+                                                &EmtcUePhy::CompleteSib31Reacquisition,
+                                                this);
+        return false;
+    }
+
+    return true;
+}
+
+void
+EmtcUePhy::CompleteSib31Reacquisition()
+{
+    m_reacquiringSib31 = false;
+    m_lastSib31SyncTime = Simulator::Now();
+    if (!m_ntnSyncStatusCb.IsNull())
+    {
+        m_ntnSyncStatusCb(m_lastVisible, true);
+    }
+}
+
+void
+EmtcUePhy::TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params)
+{
+    if (!m_ulSpectrumPhy || !params)
+    {
+        return;
+    }
+    Time now = Simulator::Now();
+    m_txBusyUntil = std::max(m_txBusyUntil, now + params->duration);
+    if (m_powerModel)
+    {
+        // Background periodic CQI/BSR on PUCCH does not reset user-plane RRC inactivity timer.
+        bool isUserData = (params->signalType != EmtcSignalType::UL_PUCCH);
+        m_powerModel->NotifyRadioActivity(true, params->duration, isUserData);
+    }
+    m_ulSpectrumPhy->StartTx(params);
+}
+
+void
+EmtcUePhy::SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t narrowbandIndex)
+{
+    if (!m_ulSpectrumPhy || !preambleMsg)
+    {
+        return;
+    }
+
+    EmtcNtnLinkState linkState;
+    if (!CheckT430AndVisibility(linkState))
+    {
+        return;
+    }
+
+    double elapsedSinceSyncSec = (Simulator::Now() - m_lastSib31SyncTime).GetSeconds();
+    EmtcNtnPrecompResult precomp;
+    if (m_ntnModel && m_sib31.ntnEnabled)
+    {
+        precomp = m_ntnModel->ComputeUePrecompensation(linkState,
+                                                       m_sib31,
+                                                       m_ulCarrierFreqHz,
+                                                       elapsedSinceSyncSec,
+                                                       0.0);
+        m_lastPrecomp = precomp;
+    }
+
+    uint16_t reps = std::max<uint16_t>(1, preambleMsg->repetitions);
+    std::vector<uint16_t> prbs =
+        EmtcCommon::GetAllocatedPrbs(narrowbandIndex, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
+
+    for (uint16_t r = 0; r < reps; ++r)
+    {
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = EmtcSignalType::UL_PRACH;
+        sig->cellId = m_cellId;
+        sig->rnti = 0;
+        sig->imsi = m_imsi;
+        sig->narrowbandIndex = narrowbandIndex;
+        sig->activePrbs = prbs;
+        sig->repetitionIndex = r;
+        sig->totalRepetitions = reps;
+        sig->logicalSubframe = preambleMsg->startAbsSf;
+        sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
+        sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
+        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
+                                                                         m_systemPrbs,
+                                                                         m_txPowerDbm,
+                                                                         prbs);
+        sig->ctrlMsgList.push_back(preambleMsg);
+
+        if (r == 0)
+        {
+            TransmitOnUlChannel(sig);
+        }
+        else
+        {
+            Simulator::Schedule(MilliSeconds(r), &EmtcUePhy::TransmitOnUlChannel, this, sig);
+        }
+    }
+}
+
+bool
+EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
+                      Ptr<PacketBurst> burst,
+                      const std::list<Ptr<EmtcControlMessage>>& ctrlMsgs)
+{
+    if (!m_ulSpectrumPhy)
+    {
+        return false;
+    }
+
+    EmtcNtnLinkState linkState;
+    if (!CheckT430AndVisibility(linkState))
+    {
+        return false;
+    }
+
+    Time now = Simulator::Now();
+    // Causal TA-compensated UL transmission start time:
+    // To arrive at eNB at targetEnbTime = grant.dataStartAbsSf * 1 ms, UE transmits
+    // one-way propagation delay earlier (equivalent to applying TA = 2 * T_oneWay relative to DL).
+    Time targetEnbTime = MilliSeconds(grant.dataStartAbsSf);
+    Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
+
+    Time txStartTime = targetEnbTime - oneWayDelay;
+    if (txStartTime < now)
+    {
+        // Allow small sub-millisecond timing jitter in TN, but reject non-causal NTN K_offset!
+        if (m_sib31.ntnEnabled && (now - txStartTime) > MilliSeconds(1))
+        {
+            ++m_nonCausalDrops;
+            NS_LOG_WARN("UE RNTI=" << m_rnti << " non-causal UL grant (K_offset="
+                                   << grant.kOffsetMs << " ms < RTT="
+                                   << linkState.totalRtt.GetMilliSeconds()
+                                   << " ms); dropping PUSCH");
+            return false;
+        }
+        txStartTime = now;
+    }
+
+    // HD-FDD guard check: ensure at least m_hdFddSwitchGuard after last RX if HD-FDD.
+    if (m_duplexMode == EmtcDuplexMode::HD_FDD && txStartTime < m_rxBusyUntil + m_hdFddSwitchGuard)
+    {
+        txStartTime = m_rxBusyUntil + m_hdFddSwitchGuard;
+    }
+
+    uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
+    uint8_t numSystemNbs = GetNumNarrowbands();
+    uint8_t maxAllowedNbs = (m_ueCategory == EmtcUeCategory::CAT_M2) ? 4 : 1;
+    uint8_t allocNbs = std::min<uint8_t>(grant.numNarrowbands, maxAllowedNbs);
+    uint8_t allocPrbs = std::min<uint8_t>(grant.numPrbs, allocNbs * EMTC_PRBS_PER_NARROWBAND);
+
+    uint16_t maxContMs = (m_sib31.ntnEnabled && m_sib31.maxUlContTxDurationMs > 0)
+                             ? m_sib31.maxUlContTxDurationMs
+                             : 65535;
+    uint16_t resyncGapMs = m_sib31.ntnEnabled ? m_sib31.ulResyncGapMs : 0;
+
+    uint8_t prevNb = grant.startNarrowband;
+    uint32_t cumulativeGapMs = 0;
+    double elapsedSinceSyncSec = (now - m_lastSib31SyncTime).GetSeconds();
+
+    for (uint16_t r = 0; r < reps; ++r)
+    {
+        // Rel-17 IoT-NTN: insert re-synchronization gap after every maxUlContTxDurationMs
+        // continuous UL subframes to prevent Doppler/LO drift from breaking orthogonality.
+        if (m_sib31.ntnEnabled && r > 0 && (r % maxContMs == 0))
+        {
+            cumulativeGapMs += resyncGapMs;
+            ++m_ulResyncGapCount;
+        }
+
+        double contSec = static_cast<double>(r % maxContMs) * 1e-3;
+        EmtcNtnPrecompResult precomp;
+        if (m_ntnModel && m_sib31.ntnEnabled)
+        {
+            precomp = m_ntnModel->ComputeUePrecompensation(linkState,
+                                                           m_sib31,
+                                                           m_ulCarrierFreqHz,
+                                                           elapsedSinceSyncSec,
+                                                           contSec);
+            if (r == reps - 1)
+            {
+                m_lastPrecomp = precomp;
+            }
+        }
+
+        uint8_t nb = EmtcCommon::ComputeHoppedNarrowband(grant.startNarrowband,
+                                                         r,
+                                                         numSystemNbs,
+                                                         grant.hopIntervalSubframes,
+                                                         grant.hopOffsetNbs,
+                                                         grant.freqHoppingEnabled);
+        bool hopped = (r > 0 && nb != prevNb);
+        prevNb = nb;
+
+        std::vector<uint16_t> prbs =
+            EmtcCommon::GetAllocatedPrbs(nb, allocNbs, allocPrbs, m_systemPrbs);
+
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = EmtcSignalType::UL_PUSCH;
+        sig->cellId = m_cellId;
+        sig->rnti = grant.rnti;
+        sig->imsi = m_imsi;
+        sig->narrowbandIndex = nb;
+        sig->activePrbs = prbs;
+        sig->harqProcessId = grant.harqProcessId;
+        sig->ndi = grant.ndi;
+        sig->mcs = grant.mcs;
+        sig->tbsBytes = grant.tbsBytes;
+        sig->repetitionIndex = r;
+        sig->totalRepetitions = reps;
+        sig->isHopSubframe = hopped;
+        sig->ceMode = grant.ceMode;
+        sig->ueCategory = m_ueCategory;
+        sig->logicalSubframe = grant.dataStartAbsSf;
+        sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
+        sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
+        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
+                                                                         m_systemPrbs,
+                                                                         m_txPowerDbm,
+                                                                         prbs);
+        if (r == reps - 1)
+        {
+            if (burst)
+            {
+                sig->packetBurst = burst->Copy();
+            }
+            sig->ctrlMsgList = ctrlMsgs;
+        }
+
+        Time delay = (txStartTime - now) + MilliSeconds(r + cumulativeGapMs);
+        if (delay.IsStrictlyPositive())
+        {
+            Simulator::Schedule(delay, &EmtcUePhy::TransmitOnUlChannel, this, sig);
+        }
+        else
+        {
+            TransmitOnUlChannel(sig);
+        }
+    }
+
+    return true;
+}
+
+bool
+EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
+                         uint64_t targetEnbAbsSf,
+                         uint16_t repetitions,
+                         EmtcCeMode ceMode)
+{
+    if (!m_ulSpectrumPhy || !msg)
+    {
+        return false;
+    }
+
+    EmtcNtnLinkState linkState;
+    if (!CheckT430AndVisibility(linkState))
+    {
+        return false;
+    }
+
+    Time now = Simulator::Now();
+    Time txStartTime = now;
+    if (targetEnbAbsSf > 0)
+    {
+        Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
+        Time desired = MilliSeconds(targetEnbAbsSf) - oneWayDelay;
+        if (desired > now)
+        {
+            txStartTime = desired;
+        }
+    }
+    else if (m_duplexMode == EmtcDuplexMode::HD_FDD)
+    {
+        // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
+        if (!m_dlAccumulators.empty() || now < m_rxBusyUntil + m_hdFddSwitchGuard)
+        {
+            return false;
+        }
+    }
+
+    EmtcNtnPrecompResult precomp;
+    if (m_ntnModel && m_sib31.ntnEnabled)
+    {
+        double elapsedSinceSyncSec = (now - m_lastSib31SyncTime).GetSeconds();
+        precomp = m_ntnModel->ComputeUePrecompensation(linkState,
+                                                       m_sib31,
+                                                       m_ulCarrierFreqHz,
+                                                       elapsedSinceSyncSec,
+                                                       0.0);
+        m_lastPrecomp = precomp;
+    }
+
+    uint16_t reps = std::max<uint16_t>(1, repetitions);
+    std::vector<uint16_t> prbs = EmtcCommon::GetAllocatedPrbs(0, 1, 1, m_systemPrbs);
+
+    for (uint16_t r = 0; r < reps; ++r)
+    {
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = EmtcSignalType::UL_PUCCH;
+        sig->cellId = m_cellId;
+        sig->rnti = m_rnti;
+        sig->imsi = m_imsi;
+        sig->narrowbandIndex = 0;
+        sig->activePrbs = prbs;
+        sig->repetitionIndex = r;
+        sig->totalRepetitions = reps;
+        sig->ceMode = ceMode;
+        sig->ueCategory = m_ueCategory;
+        sig->logicalSubframe =
+            (targetEnbAbsSf > 0) ? targetEnbAbsSf : static_cast<uint64_t>(now.GetMilliSeconds());
+        sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
+        sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
+        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
+                                                                         m_systemPrbs,
+                                                                         m_txPowerDbm,
+                                                                         prbs);
+        if (r == reps - 1)
+        {
+            sig->ctrlMsgList.push_back(msg);
+        }
+
+        Time delay = (txStartTime - now) + MilliSeconds(r);
+        if (delay.IsStrictlyPositive())
+        {
+            Simulator::Schedule(delay, &EmtcUePhy::TransmitOnUlChannel, this, sig);
+        }
+        else
+        {
+            TransmitOnUlChannel(sig);
+        }
+    }
+
+    return true;
+}
+
+void
+EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
+                                 double rawSinrLinear,
+                                 double rxPowerDbm)
+{
+    if (!params || params->cellId != m_cellId)
+    {
+        return;
+    }
+
+    // Filter unicast signals destined for other UEs.
+    bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST) || (params->rnti == 0);
+    if (!isBroadcast && m_rnti != 0 && params->rnti != m_rnti)
+    {
+        return;
+    }
+
+    // If UE is in PSM or eDRX deep sleep, DL signals are not received.
+    if (m_powerModel && !m_powerModel->IsReachableForDl())
+    {
+        return;
+    }
+
+    // NTN elevation visibility check on DL.
+    double dlResidualCfoHz = params->residualFreqOffsetHz;
+    if (m_ntnModel && m_sib31.ntnEnabled && m_servingEnbMobility && m_dlSpectrumPhy->GetMobility())
+    {
+        EmtcNtnLinkState dlLink = m_ntnModel->ComputeLinkState(m_servingEnbMobility,
+                                                               m_dlSpectrumPhy->GetMobility(),
+                                                               m_dlCarrierFreqHz);
+        if (!dlLink.isVisible)
+        {
+            if (m_lastVisible)
+            {
+                m_lastVisible = false;
+                if (!m_ntnSyncStatusCb.IsNull())
+                {
+                    m_ntnSyncStatusCb(false, false);
+                }
+            }
+            return;
+        }
+        if (!m_ntnModel->IsPreCompensationEnabled())
+        {
+            // Uncompensated DL Doppler affects OFDM reception severely in LEO.
+            dlResidualCfoHz += dlLink.dopplerShiftHz;
+        }
+        else
+        {
+            // Residual DL tracking error after AFC/pre-compensation is modest (~50-100 Hz).
+            dlResidualCfoHz += 0.002 * dlLink.dopplerShiftHz;
+        }
+    }
+
+    Time now = Simulator::Now();
+
+    // HD-FDD collision check: if UE is actively transmitting or within TX->RX guard time,
+    // DL unicast reception collides with UL TX (broadcasts are exempt when idle).
+    if (m_duplexMode == EmtcDuplexMode::HD_FDD && !isBroadcast &&
+        now < m_txBusyUntil + m_hdFddSwitchGuard)
+    {
+        ++m_hdFddConflictDrops;
+        NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at t=" << now.GetMilliSeconds()
+                                << " ms");
+        return;
+    }
+
+    m_rxBusyUntil = std::max(m_rxBusyUntil, now);
+    if (m_powerModel && !isBroadcast)
+    {
+        bool isUserData = (params->signalType == EmtcSignalType::DL_PDSCH);
+        m_powerModel->NotifyRadioActivity(false, params->duration, isUserData);
+    }
+
+    // Detect narrowband retuning between consecutive RX subframes.
+    bool retuned = params->isHopSubframe;
+    if (m_hasLastRxNb && m_lastRxNarrowband != params->narrowbandIndex)
+    {
+        retuned = true;
+    }
+    m_lastRxNarrowband = params->narrowbandIndex;
+    m_hasLastRxNb = true;
+
+    double effSinrLinear =
+        m_errorModel->ComputeSubframeEffectiveSinr(rawSinrLinear,
+                                                   retuned,
+                                                   dlResidualCfoHz,
+                                                   params->residualTimingOffsetUs);
+
+    // Update DL RSRP / SINR measurements.
+    m_lastRsrpDbm = rxPowerDbm;
+    m_lastSinrDb = EmtcCommon::LinearToDb(effSinrLinear);
+
+    // Case 1: Broadcast SIB1-BR / SIB31.
+    if (params->signalType == EmtcSignalType::DL_BROADCAST)
+    {
+        for (const auto& msg : params->ctrlMsgList)
+        {
+            if (msg && msg->GetMessageType() == EmtcControlMessage::MessageType::SIB31_NTN)
+            {
+                auto sib31Msg = DynamicCast<EmtcSib31NtnMessage>(msg);
+                if (sib31Msg)
+                {
+                    ApplySib31Config(sib31Msg->ntnInfo);
+                }
+            }
+            if (!m_dlCtrlRxCb.IsNull())
+            {
+                m_dlCtrlRxCb(msg, rxPowerDbm, m_lastSinrDb);
+            }
+        }
+        return;
+    }
+
+    // Case 2: DL MPDCCH or DL PDSCH repetition accumulation.
+    DlAccKey key{static_cast<uint8_t>(params->signalType),
+                 params->harqProcessId,
+                 params->logicalSubframe};
+
+    auto& acc = m_dlAccumulators[key];
+    acc.harqProcessId = params->harqProcessId;
+    acc.ndi = params->ndi;
+    acc.mcs = params->mcs;
+    acc.tbsBytes = params->tbsBytes;
+    acc.totalRepetitions = params->totalRepetitions;
+    acc.ceMode = params->ceMode;
+    acc.ueCategory = params->ueCategory;
+    acc.subframeSinrs.push_back(effSinrLinear);
+    acc.rxPowerDbmSamples.push_back(rxPowerDbm);
+
+    if (params->packetBurst)
+    {
+        acc.packetBurst = params->packetBurst->Copy();
+    }
+    if (!params->ctrlMsgList.empty())
+    {
+        acc.ctrlMsgs = params->ctrlMsgList;
+    }
+
+    if (params->repetitionIndex + 1 < params->totalRepetitions)
+    {
+        return;
+    }
+
+    DlRepAccumulator completed = std::move(acc);
+    m_dlAccumulators.erase(key);
+
+    double avgRsrpDbm = completed.rxPowerDbmSamples.empty()
+                            ? m_lastRsrpDbm
+                            : (std::accumulate(completed.rxPowerDbmSamples.begin(),
+                                               completed.rxPowerDbmSamples.end(),
+                                               0.0) /
+                               static_cast<double>(completed.rxPowerDbmSamples.size()));
+
+    if (params->signalType == EmtcSignalType::DL_MPDCCH)
+    {
+        double combinedSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
+        double bler = m_errorModel->ComputeControlBler(combinedSinr, completed.ceMode);
+        bool ok = m_errorModel->IsDecodedSuccessfully(bler);
+        if (ok && !m_dlCtrlRxCb.IsNull())
+        {
+            double combDb = EmtcCommon::LinearToDb(combinedSinr);
+            for (const auto& msg : completed.ctrlMsgs)
+            {
+                m_dlCtrlRxCb(msg, avgRsrpDbm, combDb);
+            }
+        }
+        return;
+    }
+
+    // DL PDSCH decoding (with HARQ soft combining).
+    double bundleSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
+    double totalCombinedSinr = bundleSinr;
+    uint8_t retxCount = 0;
+
+    if (m_dlHarqEntity && completed.harqProcessId < m_dlHarqEntity->GetNumProcesses())
+    {
+        auto [comb, rc] = m_dlHarqEntity->UpdateRxSoftBuffer(completed.harqProcessId,
+                                                             completed.ndi,
+                                                             bundleSinr);
+        totalCombinedSinr = comb;
+        retxCount = rc;
+        totalCombinedSinr = m_errorModel->CombineRepetitionSinr({}, totalCombinedSinr, retxCount);
+    }
+
+    double bler = m_errorModel->ComputeDataBler(totalCombinedSinr,
+                                                completed.mcs,
+                                                completed.tbsBytes,
+                                                completed.ceMode,
+                                                completed.ueCategory);
+    bool decodedOk = m_errorModel->IsDecodedSuccessfully(bler);
+    double combinedSinrDb = EmtcCommon::LinearToDb(totalCombinedSinr);
+
+    if (decodedOk && m_dlHarqEntity)
+    {
+        m_dlHarqEntity->ClearRxSoftBuffer(completed.harqProcessId);
+    }
+
+    m_dlPhyRxTrace(m_cellId,
+                   m_rnti,
+                   completed.mcs,
+                   completed.totalRepetitions,
+                   combinedSinrDb,
+                   bler,
+                   decodedOk);
+
+    if (decodedOk && !completed.ctrlMsgs.empty() && !m_dlCtrlRxCb.IsNull())
+    {
+        for (const auto& msg : completed.ctrlMsgs)
+        {
+            m_dlCtrlRxCb(msg, avgRsrpDbm, combinedSinrDb);
+        }
+    }
+
+    if (!m_dlDataRxCb.IsNull())
+    {
+        m_dlDataRxCb(completed.harqProcessId,
+                     decodedOk,
+                     decodedOk ? completed.packetBurst : nullptr,
+                     combinedSinrDb,
+                     bler,
+                     completed.totalRepetitions);
+    }
+}
+
+} // namespace ns3

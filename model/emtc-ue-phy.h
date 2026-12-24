@@ -1,0 +1,263 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#ifndef EMTC_UE_PHY_H
+#define EMTC_UE_PHY_H
+
+#include "emtc-control-messages.h"
+#include "emtc-harq.h"
+#include "emtc-phy.h"
+#include "emtc-power-saving.h"
+
+#include "ns3/callback.h"
+#include "ns3/event-id.h"
+#include "ns3/mobility-model.h"
+#include "ns3/packet-burst.h"
+#include "ns3/traced-callback.h"
+
+#include <cstdint>
+#include <list>
+#include <map>
+#include <tuple>
+#include <vector>
+
+namespace ns3
+{
+
+/**
+ * @ingroup emtc
+ * @brief UE physical layer for 3GPP (e)MTC (Cat-M1/Cat-M2, HD-FDD/FD-FDD, CE Mode A/B)
+ *        and Rel-17 eMTC NTN.
+ *
+ * Implements:
+ * - Single-narrowband (Cat-M1: 6 PRB) and wideband (Cat-M2: 24 PRB) RX/TX with RF retuning penalty
+ * - Half-Duplex FDD (HD-FDD Type B) TX/RX guard enforcement (1 ms switching time)
+ * - MPDCCH/PDSCH repetition accumulation and HARQ soft combining
+ * - SIB1-BR and Rel-17 SIB31 reception and DL RSRP/SINR measurement
+ * - NTN GNSS-assisted TA and Doppler pre-compensation with configurable residual errors
+ * - Rel-17 T430 UL synchronization validity timer & SIB31 re-acquisition
+ * - Rel-17 256 ms maximum continuous UL transmission segmentation with re-sync gaps
+ * - Elevation angle visibility check & radio link failure notification
+ */
+class EmtcUePhy : public EmtcPhy
+{
+  public:
+    /// Callback invoked on decoded DL PDSCH TB:
+    /// (harqProcId, decodedOk, burst, combinedSinrDb, bler, repetitions)
+    using DlDataRxCallback =
+        Callback<void, uint8_t, bool, Ptr<PacketBurst>, double, double, uint16_t>;
+    /// Callback invoked on decoded DL control messages (SIB1-BR, SIB31, MPDCCH DCI, RAR, Msg4, TA, Paging)
+    using DlCtrlRxCallback = Callback<void, Ptr<EmtcControlMessage>, double, double>;
+    /// Callback invoked when NTN elevation visibility or T430 sync status changes: (isVisible, isUlSynced)
+    using NtnSyncStatusCallback = Callback<void, bool, bool>;
+
+    /**
+     * @brief Get the TypeId.
+     * @return The object TypeId.
+     */
+    static TypeId GetTypeId();
+
+    EmtcUePhy();
+    ~EmtcUePhy() override;
+
+    void DoInitialize() override;
+    void DoDispose() override;
+
+    // UE identity & capabilities
+    void SetImsi(uint64_t imsi);
+    uint64_t GetImsi() const;
+
+    void SetRnti(uint16_t rnti);
+    uint16_t GetRnti() const;
+
+    void SetUeCategory(EmtcUeCategory cat);
+    EmtcUeCategory GetUeCategory() const;
+
+    void SetDuplexMode(EmtcDuplexMode mode);
+    EmtcDuplexMode GetDuplexMode() const;
+
+    /**
+     * @brief Provide serving eNB mobility model so UE can compute NTN geometry/Doppler/TA.
+     * @param enbMobility MobilityModel of the serving eNB (or satellite).
+     */
+    void SetServingEnbMobility(Ptr<MobilityModel> enbMobility);
+
+    /**
+     * @brief Attach DL RX HARQ entity for soft-combining across DL retransmissions.
+     * @param harqEntity Pointer to DL EmtcHarqEntity.
+     */
+    void SetDlHarqEntity(Ptr<EmtcHarqEntity> harqEntity);
+
+    /**
+     * @brief Attach power-saving model so TX/RX bursts update UE energy consumption.
+     * @param powerModel Pointer to EmtcPowerSavingModel.
+     */
+    void SetPowerSavingModel(Ptr<EmtcPowerSavingModel> powerModel);
+
+    /**
+     * @brief Update cached SIB31 NTN parameters (e.g., on SIB31 reception or initial attach).
+     * @param sib31 Rel-17 SIB31 NTN config.
+     */
+    void ApplySib31Config(const EmtcNtnSib31Config& sib31);
+
+    /**
+     * @brief Get last received SIB31 configuration.
+     * @return Const reference to EmtcNtnSib31Config.
+     */
+    const EmtcNtnSib31Config& GetSib31Config() const;
+
+    /**
+     * @brief Apply closed-loop Timing Advance adjustment (from RAR or TA Command MAC CE).
+     * @param deltaTaUs Timing advance adjustment in microseconds.
+     */
+    void ApplyClosedLoopTaAdjustment(double deltaTaUs);
+
+    /**
+     * @brief Transmit a Msg1 PRACH preamble repetition bundle on the UL channel.
+     * @param preambleMsg PRACH preamble message.
+     * @param narrowbandIndex Narrowband used for PRACH.
+     */
+    void SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t narrowbandIndex = 0);
+
+    /**
+     * @brief Transmit an UL PUSCH repetition bundle per scheduling grant (supports 256 ms NTN
+     *        segmentation, frequency hopping, TA/Doppler pre-compensation, and HD-FDD tracking).
+     * @param grant UL scheduling grant (in eNB reference timeline).
+     * @param burst Data packet burst (may be null for Msg3-only PUSCH).
+     * @param ctrlMsgs Optional control messages carried on PUSCH (e.g., Msg3, BSR).
+     * @return True if scheduled causally, false if dropped due to visibility/T430/non-causal K_offset.
+     */
+    bool SendUlData(const EmtcSchedulingGrant& grant,
+                    Ptr<PacketBurst> burst,
+                    const std::list<Ptr<EmtcControlMessage>>& ctrlMsgs = {});
+
+    /**
+     * @brief Transmit an UL PUCCH control bundle (HARQ-ACK/NACK, BSR, CQI).
+     * @param msg Control message.
+     * @param targetEnbAbsSf Scheduled eNB arrival subframe (0 to transmit immediately).
+     * @param repetitions PUCCH repetition count.
+     * @param ceMode Active CE mode.
+     * @return True if scheduled, false if dropped.
+     */
+    bool SendUlControl(Ptr<EmtcControlMessage> msg,
+                       uint64_t targetEnbAbsSf,
+                       uint16_t repetitions = 1,
+                       EmtcCeMode ceMode = EmtcCeMode::CE_MODE_A);
+
+    /**
+     * @brief Compute current NTN link state (if NTN enabled).
+     * @return EmtcNtnLinkState snapshot.
+     */
+    EmtcNtnLinkState GetCurrentNtnLinkState() const;
+
+    /**
+     * @brief Get last computed GNSS pre-compensation result.
+     * @return EmtcNtnPrecompResult snapshot.
+     */
+    EmtcNtnPrecompResult GetLastPrecompResult() const;
+
+    /**
+     * @brief Check if UE currently has valid UL synchronization (T430 not expired and satellite visible).
+     * @return True if UL synchronized.
+     */
+    bool IsUlSynchronized() const;
+
+    /**
+     * @brief Get last measured DL RSRP in dBm.
+     * @return RSRP in dBm.
+     */
+    double GetLastRsrpDbm() const;
+
+    /**
+     * @brief Get last measured per-subframe DL SINR in dB.
+     * @return SINR in dB.
+     */
+    double GetLastSinrDb() const;
+
+    // Diagnostic counters
+    uint64_t GetNonCausalDropCount() const;
+    uint64_t GetHdFddConflictDropCount() const;
+    uint64_t GetT430ReacqCount() const;
+    uint64_t GetUlResyncGapCount() const;
+
+    // Upper-layer callback setters
+    void SetDlDataRxCallback(DlDataRxCallback cb);
+    void SetDlCtrlRxCallback(DlCtrlRxCallback cb);
+    void SetNtnSyncStatusCallback(NtnSyncStatusCallback cb);
+
+  private:
+    struct DlRepAccumulator
+    {
+        uint8_t harqProcessId{0};
+        bool ndi{true};
+        uint8_t mcs{0};
+        uint16_t tbsBytes{0};
+        uint16_t totalRepetitions{1};
+        EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
+        EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
+        std::vector<double> subframeSinrs;
+        std::vector<double> rxPowerDbmSamples;
+        Ptr<PacketBurst> packetBurst;
+        std::list<Ptr<EmtcControlMessage>> ctrlMsgs;
+    };
+
+    void HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
+                               double rawSinrLinear,
+                               double rxPowerDbm);
+    void TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params);
+    bool CheckT430AndVisibility(EmtcNtnLinkState& outLinkState);
+    void CompleteSib31Reacquisition();
+
+    uint64_t m_imsi{0};
+    uint16_t m_rnti{0};
+    EmtcUeCategory m_ueCategory{EmtcUeCategory::CAT_M1};
+    EmtcDuplexMode m_duplexMode{EmtcDuplexMode::HD_FDD};
+    Time m_hdFddSwitchGuard{MilliSeconds(1)}; ///< HD-FDD TX/RX switching guard (1 ms)
+
+    Ptr<MobilityModel> m_servingEnbMobility; ///< Serving eNB/satellite mobility
+    Ptr<EmtcHarqEntity> m_dlHarqEntity;      ///< DL RX HARQ soft buffer
+    Ptr<EmtcPowerSavingModel> m_powerModel;  ///< Power saving & energy tracker
+
+    EmtcNtnSib31Config m_sib31;              ///< Last received Rel-17 SIB31 NTN config
+    mutable EmtcNtnPrecompResult m_lastPrecomp;
+    Time m_lastSib31SyncTime{Seconds(0.0)};  ///< Timestamp of last SIB31 sync
+    bool m_reacquiringSib31{false};          ///< True during T430 re-acquisition pause
+    Time m_sib31ReacqDuration{MilliSeconds(80)}; ///< Time required to re-acquire SIB31
+    EventId m_sib31ReacqEvent;
+    bool m_lastVisible{true};
+    double m_closedLoopTaUs{0.0};            ///< Closed-loop TA command offset (us)
+
+    // HD-FDD active TX/RX window tracking
+    Time m_txBusyUntil{Seconds(0.0)};
+    Time m_rxBusyUntil{Seconds(0.0)};
+    uint8_t m_lastRxNarrowband{0};
+    bool m_hasLastRxNb{false};
+
+    // Measurements
+    double m_lastRsrpDbm{-100.0};
+    double m_lastSinrDb{10.0};
+
+    // Counters
+    uint64_t m_nonCausalDrops{0};
+    uint64_t m_hdFddConflictDrops{0};
+    uint64_t m_t430ReacqCount{0};
+    uint64_t m_ulResyncGapCount{0};
+
+    /// Key: (signalType, harqProcId, logicalSubframe)
+    using DlAccKey = std::tuple<uint8_t, uint8_t, uint64_t>;
+    std::map<DlAccKey, DlRepAccumulator> m_dlAccumulators;
+
+    DlDataRxCallback m_dlDataRxCb;
+    DlCtrlRxCallback m_dlCtrlRxCb;
+    NtnSyncStatusCallback m_ntnSyncStatusCb;
+
+    /// Trace fired on every DL TB decode: (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)
+    TracedCallback<uint16_t, uint16_t, uint8_t, uint16_t, double, double, bool> m_dlPhyRxTrace;
+};
+
+} // namespace ns3
+
+#endif // EMTC_UE_PHY_H

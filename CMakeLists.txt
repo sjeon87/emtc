@@ -1,0 +1,67 @@
+set(examples_as_tests_sources)
+if(${ENABLE_EXAMPLES})
+  set(examples_as_tests_sources)
+endif()
+
+build_lib(
+  LIBNAME emtc
+  SOURCE_FILES
+    helper/emtc-helper.cc
+    helper/emtc-ntn-helper.cc
+    helper/emtc-stats-calculator.cc
+    model/emtc-common.cc
+    model/emtc-control-messages.cc
+    model/emtc-core-gateway.cc
+    model/emtc-enb-phy.cc
+    model/emtc-error-model.cc
+    model/emtc-harq.cc
+    model/emtc-mac.cc
+    model/emtc-net-device.cc
+    model/emtc-ntn-model.cc
+    model/emtc-phy.cc
+    model/emtc-power-saving.cc
+    model/emtc-rlc.cc
+    model/emtc-rrc.cc
+    model/emtc-scheduler.cc
+    model/emtc-spectrum-phy.cc
+    model/emtc-spectrum-signal-parameters.cc
+    model/emtc-spectrum-value-helper.cc
+    model/emtc-ue-phy.cc
+  HEADER_FILES
+    helper/emtc-helper.h
+    helper/emtc-ntn-helper.h
+    helper/emtc-stats-calculator.h
+    model/emtc-common.h
+    model/emtc-control-messages.h
+    model/emtc-core-gateway.h
+    model/emtc-enb-phy.h
+    model/emtc-error-model.h
+    model/emtc-harq.h
+    model/emtc-mac.h
+    model/emtc-net-device.h
+    model/emtc-ntn-model.h
+    model/emtc-phy.h
+    model/emtc-power-saving.h
+    model/emtc-rlc.h
+    model/emtc-rrc.h
+    model/emtc-scheduler.h
+    model/emtc-spectrum-phy.h
+    model/emtc-spectrum-signal-parameters.h
+    model/emtc-spectrum-value-helper.h
+    model/emtc-ue-phy.h
+  LIBRARIES_TO_LINK
+    ${libcore}
+    ${libnetwork}
+    ${libspectrum}
+    ${libpropagation}
+    ${libmobility}
+    ${libantenna}
+    ${libinternet}
+    ${libpoint-to-point}
+    ${libapplications}
+    ${libstats}
+  TEST_SOURCES
+    test/emtc-ntn-test-suite.cc
+    test/emtc-test-suite.cc
+    ${examples_as_tests_sources}
+)

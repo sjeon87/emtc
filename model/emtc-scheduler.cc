@@ -1,0 +1,726 @@
+/*
+ * Copyright (c) 2026
+ *
+ * SPDX-License-Identifier: GPL-2.0-only
+ */
+
+#include "emtc-scheduler.h"
+
+#include "ns3/log.h"
+
+#include <algorithm>
+#include <cmath>
+
+namespace ns3
+{
+
+NS_LOG_COMPONENT_DEFINE("EmtcScheduler");
+
+NS_OBJECT_ENSURE_REGISTERED(EmtcScheduler);
+NS_OBJECT_ENSURE_REGISTERED(EmtcRrScheduler);
+NS_OBJECT_ENSURE_REGISTERED(EmtcPfScheduler);
+NS_OBJECT_ENSURE_REGISTERED(EmtcCeAwareScheduler);
+
+TypeId
+EmtcScheduler::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcScheduler").SetParent<Object>().SetGroupName("Emtc");
+    return tid;
+}
+
+EmtcScheduler::EmtcScheduler()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+EmtcScheduler::~EmtcScheduler()
+{
+    NS_LOG_FUNCTION(this);
+}
+
+void
+EmtcScheduler::ConfigureCell(uint16_t systemPrbs, uint16_t maxUlContTxMs, uint16_t ulResyncGapMs)
+{
+    m_systemPrbs = EmtcCommon::ValidateSystemPrbs(systemPrbs);
+    m_numNarrowbands = EmtcCommon::GetNumNarrowbands(m_systemPrbs);
+    m_maxUlContTxMs = maxUlContTxMs;
+    m_ulResyncGapMs = ulResyncGapMs;
+}
+
+void
+EmtcScheduler::PruneOldReservations(uint64_t currentAbsSf)
+{
+    while (!m_dlNbBitmap.empty() && m_dlNbBitmap.begin()->first < currentAbsSf)
+    {
+        m_dlNbBitmap.erase(m_dlNbBitmap.begin());
+    }
+    while (!m_ulNbBitmap.empty() && m_ulNbBitmap.begin()->first < currentAbsSf)
+    {
+        m_ulNbBitmap.erase(m_ulNbBitmap.begin());
+    }
+    for (auto& kv : m_ueLocalBusySf)
+    {
+        auto& s = kv.second;
+        auto cutoff = (currentAbsSf > 1000) ? (currentAbsSf - 1000) : 0;
+        while (!s.empty() && *s.begin() < cutoff)
+        {
+            s.erase(s.begin());
+        }
+    }
+}
+
+bool
+EmtcScheduler::AreNarrowbandsFree(EmtcDirection dir,
+                                  uint8_t startNb,
+                                  uint8_t numNbs,
+                                  uint64_t startSf,
+                                  uint64_t endSf,
+                                  bool hoppingEnabled,
+                                  uint16_t hopInterval,
+                                  uint8_t hopOffset) const
+{
+    const auto& bitmap = (dir == EmtcDirection::DOWNLINK) ? m_dlNbBitmap : m_ulNbBitmap;
+    for (uint64_t sf = startSf; sf <= endSf; ++sf)
+    {
+        auto it = bitmap.find(sf);
+        if (it == bitmap.end())
+        {
+            continue;
+        }
+        uint16_t repIdx = static_cast<uint16_t>(sf - startSf);
+        uint8_t activeBaseNb = EmtcCommon::ComputeHoppedNarrowband(startNb,
+                                                                   repIdx,
+                                                                   m_numNarrowbands,
+                                                                   hopInterval,
+                                                                   hopOffset,
+                                                                   hoppingEnabled);
+        uint8_t clampedStart =
+            std::min<uint8_t>(activeBaseNb, static_cast<uint8_t>(m_numNarrowbands - numNbs));
+        for (uint8_t k = 0; k < numNbs; ++k)
+        {
+            uint32_t mask = 1U << (clampedStart + k);
+            if ((it->second & mask) != 0)
+            {
+                return false;
+            }
+        }
+    }
+    return true;
+}
+
+void
+EmtcScheduler::MarkNarrowbandsBusy(EmtcDirection dir,
+                                   uint8_t startNb,
+                                   uint8_t numNbs,
+                                   uint64_t startSf,
+                                   uint64_t endSf,
+                                   bool hoppingEnabled,
+                                   uint16_t hopInterval,
+                                   uint8_t hopOffset)
+{
+    auto& bitmap = (dir == EmtcDirection::DOWNLINK) ? m_dlNbBitmap : m_ulNbBitmap;
+    for (uint64_t sf = startSf; sf <= endSf; ++sf)
+    {
+        uint16_t repIdx = static_cast<uint16_t>(sf - startSf);
+        uint8_t activeBaseNb = EmtcCommon::ComputeHoppedNarrowband(startNb,
+                                                                   repIdx,
+                                                                   m_numNarrowbands,
+                                                                   hopInterval,
+                                                                   hopOffset,
+                                                                   hoppingEnabled);
+        uint8_t clampedStart =
+            std::min<uint8_t>(activeBaseNb, static_cast<uint8_t>(m_numNarrowbands - numNbs));
+        uint32_t& bits = bitmap[sf];
+        for (uint8_t k = 0; k < numNbs; ++k)
+        {
+            bits |= (1U << (clampedStart + k));
+        }
+    }
+}
+
+void
+EmtcScheduler::ReserveNarrowbands(EmtcDirection dir,
+                                  uint8_t startNb,
+                                  uint8_t numNbs,
+                                  uint64_t startSf,
+                                  uint64_t endSf)
+{
+    MarkNarrowbandsBusy(dir, startNb, numNbs, startSf, endSf, false, 1, 1);
+}
+
+bool
+EmtcScheduler::IsUeFreeForWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf) const
+{
+    auto it = m_ueLocalBusySf.find(rnti);
+    if (it == m_ueLocalBusySf.end() || it->second.empty())
+    {
+        return true;
+    }
+    auto lb = it->second.lower_bound(startSf);
+    return (lb == it->second.end() || *lb > endSf);
+}
+
+void
+EmtcScheduler::MarkUeBusyWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf, bool addGuard)
+{
+    auto& s = m_ueLocalBusySf[rnti];
+    uint64_t s0 = (addGuard && startSf > 0) ? (startSf - 1) : startSf;
+    uint64_t s1 = addGuard ? (endSf + 1) : endSf;
+    for (uint64_t sf = s0; sf <= s1; ++sf)
+    {
+        s.insert(sf);
+    }
+}
+
+void
+EmtcScheduler::ScheduleSubframe(uint64_t currentAbsSf,
+                                std::map<uint16_t, EmtcSchedulerUeInfo>& ues,
+                                std::vector<EmtcSchedulingGrant>& outDlGrants,
+                                std::vector<EmtcSchedulingGrant>& outUlGrants)
+{
+    PruneOldReservations(currentAbsSf);
+
+    // 1. Schedule Downlink (MPDCCH + PDSCH).
+    std::vector<uint16_t> dlOrder = RankUes(EmtcDirection::DOWNLINK, ues);
+    for (uint16_t rnti : dlOrder)
+    {
+        auto it = ues.find(rnti);
+        if (it == ues.end())
+        {
+            continue;
+        }
+        auto grant = TryScheduleDlUe(currentAbsSf, it->second);
+        if (grant.has_value())
+        {
+            outDlGrants.push_back(*grant);
+        }
+    }
+
+    // 2. Schedule Uplink (MPDCCH UL grant -> PUSCH at n + 4 + K_offset).
+    std::vector<uint16_t> ulOrder = RankUes(EmtcDirection::UPLINK, ues);
+    for (uint16_t rnti : ulOrder)
+    {
+        auto it = ues.find(rnti);
+        if (it == ues.end())
+        {
+            continue;
+        }
+        auto grant = TryScheduleUlUe(currentAbsSf, it->second);
+        if (grant.has_value())
+        {
+            outUlGrants.push_back(*grant);
+        }
+    }
+}
+
+std::optional<EmtcSchedulingGrant>
+EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
+{
+    if (!ue.isReachableForDl || !ue.dlHarq)
+    {
+        return std::nullopt;
+    }
+
+    auto retxProc = ue.dlHarq->GetPendingRetxProcess();
+    bool isRetx = retxProc.has_value();
+    if (!isRetx && ue.dlBufferBytes == 0)
+    {
+        return std::nullopt;
+    }
+
+    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.dlHarq->AllocateIdleProcess();
+    if (!harqId.has_value())
+    {
+        ue.dlHarq->RecordStallSubframe();
+        return std::nullopt;
+    }
+
+    uint8_t mcs = 0;
+    uint16_t dataReps = 1;
+    if (isRetx)
+    {
+        const auto& prev = ue.dlHarq->GetTxProcess(*harqId).lastGrant;
+        mcs = prev.mcs;
+        dataReps = prev.dataRepetitions;
+    }
+    else
+    {
+        EmtcCommon::SelectMcsAndRepetitions(ue.dlSinrDb, ue.ueCategory, ue.ceMode, mcs, dataReps);
+        if (ue.fixedMcs.has_value())
+        {
+            mcs = std::min(*ue.fixedMcs, EmtcCommon::GetMaxMcs(ue.ueCategory, ue.ceMode));
+        }
+        if (ue.fixedReps.has_value())
+        {
+            dataReps = EmtcCommon::QuantizeRepetitions(*ue.fixedReps, ue.ceMode);
+        }
+    }
+
+    uint16_t mpdcchReps =
+        std::clamp<uint16_t>(static_cast<uint16_t>(std::max<uint16_t>(1, dataReps / 2)),
+                             1,
+                             (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 64 : 8);
+    if (dataReps == 1)
+    {
+        mpdcchReps = 1;
+    }
+
+    uint8_t allocNbs =
+        (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+    uint8_t allocPrbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
+    uint16_t tbsBytes =
+        EmtcCommon::GetTbsBytes(mcs, allocPrbs, ue.ueCategory, ue.ceMode, EmtcDirection::DOWNLINK);
+
+    // 3GPP TS 36.213 eMTC cross-subframe DL timing:
+    // MPDCCH: [currentAbsSf, currentAbsSf + mpdcchReps - 1]
+    // PDSCH:  starts at mpdcchEnd + 2 (retuning gap subframe at mpdcchEnd + 1)
+    uint64_t mpdcchStart = currentAbsSf;
+    uint64_t mpdcchEnd = mpdcchStart + mpdcchReps - 1;
+    uint64_t pdschStart = mpdcchEnd + 2;
+    uint64_t pdschEnd = pdschStart + dataReps - 1;
+
+    bool fbEnabled = ue.dlHarq->IsProcessFeedbackEnabled(*harqId);
+    uint16_t pucchReps = (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1;
+    uint64_t harqFbSf = pdschEnd + 4 + ue.kOffsetMs;
+
+    // Check UE local timeline busy/HD-FDD constraint (offset DL by +halfRtt on UE timeline).
+    uint64_t halfRttSf = ue.kOffsetMs / 2;
+    uint64_t ueMpdcchStart = mpdcchStart + halfRttSf;
+    uint64_t uePdschEnd = pdschEnd + halfRttSf;
+    if (!IsUeFreeForWindow(ue.rnti, ueMpdcchStart, uePdschEnd))
+    {
+        return std::nullopt;
+    }
+
+    // For HD-FDD with HARQ feedback enabled, also ensure PUCCH ACK window doesn't overlap.
+    uint64_t uePucchStart = (harqFbSf > halfRttSf) ? (harqFbSf - halfRttSf) : 0;
+    uint64_t uePucchEnd = uePucchStart + pucchReps - 1;
+    if (fbEnabled && ue.duplexMode == EmtcDuplexMode::HD_FDD &&
+        !IsUeFreeForWindow(ue.rnti, uePucchStart, uePucchEnd))
+    {
+        return std::nullopt;
+    }
+
+    // Find a free narrowband for MPDCCH and PDSCH.
+    bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
+    std::optional<uint8_t> chosenNb;
+    uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
+    for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
+    {
+        bool mpdcchOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                           nb,
+                                           1,
+                                           mpdcchStart,
+                                           mpdcchEnd,
+                                           hopping,
+                                           ue.hopIntervalSubframes,
+                                           ue.hopOffsetNbs);
+        bool pdschOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                          nb,
+                                          allocNbs,
+                                          pdschStart,
+                                          pdschEnd,
+                                          hopping,
+                                          ue.hopIntervalSubframes,
+                                          ue.hopOffsetNbs);
+        if (mpdcchOk && pdschOk)
+        {
+            chosenNb = nb;
+            break;
+        }
+    }
+
+    if (!chosenNb.has_value())
+    {
+        return std::nullopt;
+    }
+
+    // Reserve DL narrowbands and UE busy window.
+    MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                        *chosenNb,
+                        1,
+                        mpdcchStart,
+                        mpdcchEnd,
+                        hopping,
+                        ue.hopIntervalSubframes,
+                        ue.hopOffsetNbs);
+    MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                        *chosenNb,
+                        allocNbs,
+                        pdschStart,
+                        pdschEnd,
+                        hopping,
+                        ue.hopIntervalSubframes,
+                        ue.hopOffsetNbs);
+
+    bool addGuard = (ue.duplexMode == EmtcDuplexMode::HD_FDD);
+    MarkUeBusyWindow(ue.rnti, ueMpdcchStart, uePdschEnd, addGuard);
+    if (fbEnabled)
+    {
+        MarkUeBusyWindow(ue.rnti, uePucchStart, uePucchEnd, addGuard);
+    }
+
+    EmtcSchedulingGrant grant;
+    grant.rnti = ue.rnti;
+    grant.direction = EmtcDirection::DOWNLINK;
+    grant.ceMode = ue.ceMode;
+    grant.harqProcessId = *harqId;
+    grant.ndi = isRetx ? ue.dlHarq->GetTxProcess(*harqId).ndi : !ue.dlHarq->GetTxProcess(*harqId).ndi;
+    grant.rv = isRetx ? static_cast<uint8_t>((ue.dlHarq->GetTxProcess(*harqId).retxCount + 1) % 4) : 0;
+    grant.mcs = mcs;
+    grant.tbsBytes = tbsBytes;
+    grant.startNarrowband = *chosenNb;
+    grant.numNarrowbands = allocNbs;
+    grant.numPrbs = allocPrbs;
+    grant.mpdcchRepetitions = mpdcchReps;
+    grant.dataRepetitions = dataReps;
+    grant.pucchRepetitions = pucchReps;
+    grant.freqHoppingEnabled = hopping;
+    grant.hopIntervalSubframes = ue.hopIntervalSubframes;
+    grant.hopOffsetNbs = ue.hopOffsetNbs;
+    grant.mpdcchStartAbsSf = mpdcchStart;
+    grant.mpdcchEndAbsSf = mpdcchEnd;
+    grant.dataStartAbsSf = pdschStart;
+    grant.dataEndAbsSf = pdschEnd;
+    grant.harqFeedbackAbsSf = harqFbSf;
+    grant.kOffsetMs = ue.kOffsetMs;
+    grant.harqFeedbackEnabled = fbEnabled;
+
+    // Update PF exponential moving average throughput (bps).
+    double instBps =
+        (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(dataReps) * 1e-3);
+    ue.avgDlThroughputBps = 0.9 * ue.avgDlThroughputBps + 0.1 * instBps;
+    return grant;
+}
+
+std::optional<EmtcSchedulingGrant>
+EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
+{
+    if (!ue.isUlSynced || !ue.ulHarq)
+    {
+        return std::nullopt;
+    }
+
+    auto retxProc = ue.ulHarq->GetPendingRetxProcess();
+    bool isRetx = retxProc.has_value();
+    if (!isRetx && ue.ulBufferBytes == 0)
+    {
+        return std::nullopt;
+    }
+
+    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.ulHarq->AllocateIdleProcess();
+    if (!harqId.has_value())
+    {
+        ue.ulHarq->RecordStallSubframe();
+        return std::nullopt;
+    }
+
+    uint8_t mcs = 0;
+    uint16_t dataReps = 1;
+    if (isRetx)
+    {
+        const auto& prev = ue.ulHarq->GetTxProcess(*harqId).lastGrant;
+        mcs = prev.mcs;
+        dataReps = prev.dataRepetitions;
+    }
+    else
+    {
+        EmtcCommon::SelectMcsAndRepetitions(ue.ulSinrDb, ue.ueCategory, ue.ceMode, mcs, dataReps);
+        if (ue.fixedMcs.has_value())
+        {
+            mcs = std::min(*ue.fixedMcs, EmtcCommon::GetMaxMcs(ue.ueCategory, ue.ceMode));
+        }
+        if (ue.fixedReps.has_value())
+        {
+            dataReps = EmtcCommon::QuantizeRepetitions(*ue.fixedReps, ue.ceMode);
+        }
+    }
+
+    uint16_t mpdcchReps =
+        std::clamp<uint16_t>(static_cast<uint16_t>(std::max<uint16_t>(1, dataReps / 2)),
+                             1,
+                             (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 64 : 8);
+    if (dataReps == 1)
+    {
+        mpdcchReps = 1;
+    }
+
+    uint8_t allocNbs =
+        (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+    uint8_t allocPrbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
+    uint16_t tbsBytes =
+        EmtcCommon::GetTbsBytes(mcs, allocPrbs, ue.ueCategory, ue.ceMode, EmtcDirection::UPLINK);
+
+    // 3GPP TS 36.213 eMTC + Rel-17 NTN UL timing:
+    // MPDCCH UL grant: [currentAbsSf, currentAbsSf + mpdcchReps - 1]
+    // PUSCH arrival at eNB: starts at mpdcchEnd + 4 + K_offset
+    uint64_t mpdcchStart = currentAbsSf;
+    uint64_t mpdcchEnd = mpdcchStart + mpdcchReps - 1;
+    uint64_t puschStart = mpdcchEnd + 4 + ue.kOffsetMs;
+
+    // Account for Rel-17 256 ms max continuous UL transmission re-sync gaps in NTN.
+    uint16_t extraResyncGapSf = 0;
+    if (ue.kOffsetMs > 0 && m_maxUlContTxMs > 0 && dataReps > m_maxUlContTxMs)
+    {
+        uint16_t numGaps = static_cast<uint16_t>((dataReps - 1) / m_maxUlContTxMs);
+        extraResyncGapSf = static_cast<uint16_t>(numGaps * m_ulResyncGapMs);
+    }
+    uint64_t puschEnd = puschStart + dataReps + extraResyncGapSf - 1;
+
+    // UE local timeline checks: DL MPDCCH at +halfRtt, UL PUSCH TX at -halfRtt.
+    uint64_t halfRttSf = ue.kOffsetMs / 2;
+    uint64_t ueMpdcchStart = mpdcchStart + halfRttSf;
+    uint64_t ueMpdcchEnd = mpdcchEnd + halfRttSf;
+    uint64_t uePuschStart = (puschStart > halfRttSf) ? (puschStart - halfRttSf) : 0;
+    uint64_t uePuschEnd = (puschEnd > halfRttSf) ? (puschEnd - halfRttSf) : 0;
+
+    if (!IsUeFreeForWindow(ue.rnti, ueMpdcchStart, ueMpdcchEnd) ||
+        !IsUeFreeForWindow(ue.rnti, uePuschStart, uePuschEnd))
+    {
+        return std::nullopt;
+    }
+
+    bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
+    std::optional<uint8_t> chosenDlNb;
+    for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
+    {
+        if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                               nb,
+                               1,
+                               mpdcchStart,
+                               mpdcchEnd,
+                               hopping,
+                               ue.hopIntervalSubframes,
+                               ue.hopOffsetNbs))
+        {
+            chosenDlNb = nb;
+            break;
+        }
+    }
+    if (!chosenDlNb.has_value())
+    {
+        return std::nullopt;
+    }
+
+    std::optional<uint8_t> chosenUlNb;
+    uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
+    for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
+    {
+        if (AreNarrowbandsFree(EmtcDirection::UPLINK,
+                               nb,
+                               allocNbs,
+                               puschStart,
+                               puschEnd,
+                               hopping,
+                               ue.hopIntervalSubframes,
+                               ue.hopOffsetNbs))
+        {
+            chosenUlNb = nb;
+            break;
+        }
+    }
+    if (!chosenUlNb.has_value())
+    {
+        return std::nullopt;
+    }
+
+    MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                        *chosenDlNb,
+                        1,
+                        mpdcchStart,
+                        mpdcchEnd,
+                        hopping,
+                        ue.hopIntervalSubframes,
+                        ue.hopOffsetNbs);
+    MarkNarrowbandsBusy(EmtcDirection::UPLINK,
+                        *chosenUlNb,
+                        allocNbs,
+                        puschStart,
+                        puschEnd,
+                        hopping,
+                        ue.hopIntervalSubframes,
+                        ue.hopOffsetNbs);
+
+    bool addGuard = (ue.duplexMode == EmtcDuplexMode::HD_FDD);
+    MarkUeBusyWindow(ue.rnti, ueMpdcchStart, ueMpdcchEnd, addGuard);
+    MarkUeBusyWindow(ue.rnti, uePuschStart, uePuschEnd, addGuard);
+
+    bool fbEnabled = ue.ulHarq->IsProcessFeedbackEnabled(*harqId);
+
+    EmtcSchedulingGrant grant;
+    grant.rnti = ue.rnti;
+    grant.direction = EmtcDirection::UPLINK;
+    grant.ceMode = ue.ceMode;
+    grant.harqProcessId = *harqId;
+    grant.ndi = isRetx ? ue.ulHarq->GetTxProcess(*harqId).ndi : !ue.ulHarq->GetTxProcess(*harqId).ndi;
+    grant.rv = isRetx ? static_cast<uint8_t>((ue.ulHarq->GetTxProcess(*harqId).retxCount + 1) % 4) : 0;
+    grant.mcs = mcs;
+    grant.tbsBytes = tbsBytes;
+    grant.startNarrowband = *chosenUlNb;
+    grant.numNarrowbands = allocNbs;
+    grant.numPrbs = allocPrbs;
+    grant.mpdcchRepetitions = mpdcchReps;
+    grant.dataRepetitions = dataReps;
+    grant.freqHoppingEnabled = hopping;
+    grant.hopIntervalSubframes = ue.hopIntervalSubframes;
+    grant.hopOffsetNbs = ue.hopOffsetNbs;
+    grant.mpdcchStartAbsSf = mpdcchStart;
+    grant.mpdcchEndAbsSf = mpdcchEnd;
+    grant.dataStartAbsSf = puschStart;
+    grant.dataEndAbsSf = puschEnd;
+    grant.harqFeedbackAbsSf = puschEnd + 2;
+    grant.kOffsetMs = ue.kOffsetMs;
+    grant.harqFeedbackEnabled = fbEnabled;
+
+    double instBps =
+        (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(dataReps) * 1e-3);
+    ue.avgUlThroughputBps = 0.9 * ue.avgUlThroughputBps + 0.1 * instBps;
+    return grant;
+}
+
+// =========================================================================
+// EmtcRrScheduler
+// =========================================================================
+
+TypeId
+EmtcRrScheduler::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcRrScheduler")
+                            .SetParent<EmtcScheduler>()
+                            .SetGroupName("Emtc")
+                            .AddConstructor<EmtcRrScheduler>();
+    return tid;
+}
+
+std::vector<uint16_t>
+EmtcRrScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedulerUeInfo>& ues)
+{
+    std::vector<uint16_t> rntis;
+    rntis.reserve(ues.size());
+    for (const auto& kv : ues)
+    {
+        rntis.push_back(kv.first);
+    }
+    if (rntis.empty())
+    {
+        return rntis;
+    }
+
+    uint32_t& cursor = (dir == EmtcDirection::DOWNLINK) ? m_rrCursorDl : m_rrCursorUl;
+    std::size_t startIdx = cursor % rntis.size();
+    std::rotate(rntis.begin(), rntis.begin() + static_cast<std::ptrdiff_t>(startIdx), rntis.end());
+    cursor = (cursor + 1) % static_cast<uint32_t>(rntis.size());
+    return rntis;
+}
+
+// =========================================================================
+// EmtcPfScheduler
+// =========================================================================
+
+TypeId
+EmtcPfScheduler::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcPfScheduler")
+                            .SetParent<EmtcScheduler>()
+                            .SetGroupName("Emtc")
+                            .AddConstructor<EmtcPfScheduler>();
+    return tid;
+}
+
+std::vector<uint16_t>
+EmtcPfScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedulerUeInfo>& ues)
+{
+    std::vector<std::pair<double, uint16_t>> scored;
+    scored.reserve(ues.size());
+
+    for (const auto& kv : ues)
+    {
+        const auto& ue = kv.second;
+        double sinrDb = (dir == EmtcDirection::DOWNLINK) ? ue.dlSinrDb : ue.ulSinrDb;
+        uint8_t mcs = 0;
+        uint16_t reps = 1;
+        EmtcCommon::SelectMcsAndRepetitions(sinrDb, ue.ueCategory, ue.ceMode, mcs, reps);
+        uint8_t prbs = (ue.ueCategory == EmtcUeCategory::CAT_M2) ? 24 : 6;
+        uint16_t tbsBytes = EmtcCommon::GetTbsBytes(mcs, prbs, ue.ueCategory, ue.ceMode, dir);
+        double instRate = (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(reps) * 1e-3);
+        double avgRate =
+            (dir == EmtcDirection::DOWNLINK) ? ue.avgDlThroughputBps : ue.avgUlThroughputBps;
+        double metric = instRate / std::max(1.0, avgRate);
+
+        // Give HARQ retransmissions slight priority boost.
+        Ptr<EmtcHarqEntity> harq = (dir == EmtcDirection::DOWNLINK) ? ue.dlHarq : ue.ulHarq;
+        if (harq && harq->GetPendingRetxProcess().has_value())
+        {
+            metric *= 2.0;
+        }
+        scored.emplace_back(metric, kv.first);
+    }
+
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    std::vector<uint16_t> result;
+    result.reserve(scored.size());
+    for (const auto& s : scored)
+    {
+        result.push_back(s.second);
+    }
+    return result;
+}
+
+// =========================================================================
+// EmtcCeAwareScheduler
+// =========================================================================
+
+TypeId
+EmtcCeAwareScheduler::GetTypeId()
+{
+    static TypeId tid = TypeId("ns3::EmtcCeAwareScheduler")
+                            .SetParent<EmtcScheduler>()
+                            .SetGroupName("Emtc")
+                            .AddConstructor<EmtcCeAwareScheduler>();
+    return tid;
+}
+
+std::vector<uint16_t>
+EmtcCeAwareScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedulerUeInfo>& ues)
+{
+    std::vector<std::pair<double, uint16_t>> scored;
+    scored.reserve(ues.size());
+
+    for (const auto& kv : ues)
+    {
+        const auto& ue = kv.second;
+        double score = 0.0;
+
+        Ptr<EmtcHarqEntity> harq = (dir == EmtcDirection::DOWNLINK) ? ue.dlHarq : ue.ulHarq;
+        if (harq && harq->GetPendingRetxProcess().has_value())
+        {
+            score += 1000.0; // Always prioritize HARQ retx to avoid head-of-line delay
+        }
+
+        // Balance queue backlog and CE level fairness (boost CE Mode B UEs whose avg throughput lags).
+        uint32_t bufBytes = (dir == EmtcDirection::DOWNLINK) ? ue.dlBufferBytes : ue.ulBufferBytes;
+        double avgRate =
+            (dir == EmtcDirection::DOWNLINK) ? ue.avgDlThroughputBps : ue.avgUlThroughputBps;
+        double ceBoost = (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 3.0 : 1.0;
+        score += ceBoost * (static_cast<double>(bufBytes) / std::max(100.0, avgRate * 0.01));
+
+        scored.emplace_back(score, kv.first);
+    }
+
+    std::sort(scored.begin(), scored.end(), [](const auto& a, const auto& b) {
+        return a.first > b.first;
+    });
+
+    std::vector<uint16_t> result;
+    result.reserve(scored.size());
+    for (const auto& s : scored)
+    {
+        result.push_back(s.second);
+    }
+    return result;
+}
+
+} // namespace ns3
