@@ -116,6 +116,12 @@ class EmtcEnbMac : public Object
                     Ptr<EmtcRlc> ulRlc);
 
     /**
+     * @brief Unregister a retired UE context from eNB MAC, scheduler, and PHY UL HARQ maps.
+     * @param rnti C-RNTI of the UE context to retire.
+     */
+    void UnregisterUe(uint16_t rnti);
+
+    /**
      * @brief Update UE reachability (for PSM/eDRX DL buffering & paging).
      * @param rnti UE C-RNTI.
      * @param reachableForDl True if UE can receive DL.
@@ -297,6 +303,11 @@ class EmtcUeMac : public Object
 
     void SetImsi(uint64_t imsi);
     void SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel);
+
+    /**
+     * @brief Transition UE MAC to RRC_IDLE by releasing C-RNTI, timers, HARQ buffers, and PHY
+     *        RNTI via ReleaseConnection() per 3GPP TS 36.331 Sec. 5.3.8.
+     */
     void SetIdle();
 
     /**

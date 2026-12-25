@@ -92,6 +92,67 @@ EmtcEnbRrc::AdmitUe(uint64_t imsi,
 {
     uint16_t rnti = (rntiOverride != 0) ? rntiOverride : (m_mac ? m_mac->AllocateRnti() : 1);
 
+    // Retire any previous RRC/MAC/PHY context for this IMSI upon re-admission (e.g., after
+    // IDLE/PSM/TAU RACH) and re-point IPv4-to-RNTI bindings to the fresh C-RNTI.
+    if (imsi != 0)
+    {
+        auto imsiIt = m_imsiToRnti.find(imsi);
+        if (imsiIt != m_imsiToRnti.end())
+        {
+            const uint16_t oldRnti = imsiIt->second;
+            if (m_mac && oldRnti != rnti)
+            {
+                m_mac->UnregisterUe(oldRnti);
+            }
+            auto oldCtxIt = m_ueContexts.find(oldRnti);
+            if (oldCtxIt != m_ueContexts.end())
+            {
+                if (oldCtxIt->second.dlRlc)
+                {
+                    oldCtxIt->second.dlRlc->Dispose();
+                }
+                if (oldCtxIt->second.ulRlc)
+                {
+                    oldCtxIt->second.ulRlc->Dispose();
+                }
+                m_ueContexts.erase(oldCtxIt);
+            }
+            for (auto& kv : m_ipv4ToRnti)
+            {
+                if (kv.second == oldRnti)
+                {
+                    kv.second = rnti;
+                }
+            }
+        }
+    }
+
+    auto existingIt = m_ueContexts.find(rnti);
+    if (existingIt != m_ueContexts.end())
+    {
+        if (existingIt->second.imsi != imsi)
+        {
+            auto prevImsiIt = m_imsiToRnti.find(existingIt->second.imsi);
+            if (prevImsiIt != m_imsiToRnti.end() && prevImsiIt->second == rnti)
+            {
+                m_imsiToRnti.erase(prevImsiIt);
+            }
+        }
+        if (m_mac)
+        {
+            m_mac->UnregisterUe(rnti);
+        }
+        if (existingIt->second.dlRlc)
+        {
+            existingIt->second.dlRlc->Dispose();
+        }
+        if (existingIt->second.ulRlc)
+        {
+            existingIt->second.ulRlc->Dispose();
+        }
+        m_ueContexts.erase(existingIt);
+    }
+
     UeRrcContext ctx;
     ctx.imsi = imsi;
     ctx.rnti = rnti;

@@ -253,6 +253,25 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
 }
 
 void
+EmtcEnbMac::UnregisterUe(uint16_t rnti)
+{
+    NS_LOG_FUNCTION(this << rnti);
+    m_ueSchedMap.erase(rnti);
+    m_ueDlRlcMap.erase(rnti);
+    m_ueUlRlcMap.erase(rnti);
+    m_rntiToImsi.erase(rnti);
+    m_ueKOffsetOverride.erase(rnti);
+    if (m_scheduler)
+    {
+        m_scheduler->RemoveUe(rnti);
+    }
+    if (m_phy)
+    {
+        m_phy->UnregisterUeUlHarq(rnti);
+    }
+}
+
+void
 EmtcEnbMac::SetUeDlReachability(uint16_t rnti, bool reachableForDl)
 {
     auto it = m_ueSchedMap.find(rnti);
@@ -962,12 +981,7 @@ EmtcUeMac::SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel)
 void
 EmtcUeMac::SetIdle()
 {
-    m_bsrEvent.Cancel();
-    m_activeDlGrants.clear();
-    if (m_rachState == RachState::CONNECTED)
-    {
-        m_rachState = RachState::IDLE;
-    }
+    ReleaseConnection();
 }
 
 void
