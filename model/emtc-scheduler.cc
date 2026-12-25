@@ -245,10 +245,18 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     else
     {
-        EmtcCommon::SelectMcsAndRepetitions(ue.dlSinrDb, ue.ueCategory, ue.ceMode, mcs, dataReps);
+        EmtcCommon::SelectMcsAndRepetitions(ue.dlSinrDb,
+                                            ue.ueCategory,
+                                            ue.ceMode,
+                                            mcs,
+                                            dataReps,
+                                            EmtcDirection::DOWNLINK);
         if (ue.fixedMcs.has_value())
         {
-            mcs = std::min(*ue.fixedMcs, EmtcCommon::GetMaxMcs(ue.ueCategory, ue.ceMode));
+            mcs = std::min(*ue.fixedMcs,
+                           EmtcCommon::GetMaxMcs(ue.ueCategory,
+                                                 ue.ceMode,
+                                                 EmtcDirection::DOWNLINK));
         }
         if (ue.fixedReps.has_value())
         {
@@ -425,10 +433,18 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     else
     {
-        EmtcCommon::SelectMcsAndRepetitions(ue.ulSinrDb, ue.ueCategory, ue.ceMode, mcs, dataReps);
+        EmtcCommon::SelectMcsAndRepetitions(ue.ulSinrDb,
+                                            ue.ueCategory,
+                                            ue.ceMode,
+                                            mcs,
+                                            dataReps,
+                                            EmtcDirection::UPLINK);
         if (ue.fixedMcs.has_value())
         {
-            mcs = std::min(*ue.fixedMcs, EmtcCommon::GetMaxMcs(ue.ueCategory, ue.ceMode));
+            mcs = std::min(*ue.fixedMcs,
+                           EmtcCommon::GetMaxMcs(ue.ueCategory,
+                                                 ue.ceMode,
+                                                 EmtcDirection::UPLINK));
         }
         if (ue.fixedReps.has_value())
         {
@@ -639,7 +655,7 @@ EmtcPfScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedul
         double sinrDb = (dir == EmtcDirection::DOWNLINK) ? ue.dlSinrDb : ue.ulSinrDb;
         uint8_t mcs = 0;
         uint16_t reps = 1;
-        EmtcCommon::SelectMcsAndRepetitions(sinrDb, ue.ueCategory, ue.ceMode, mcs, reps);
+        EmtcCommon::SelectMcsAndRepetitions(sinrDb, ue.ueCategory, ue.ceMode, mcs, reps, dir);
         uint8_t prbs = (ue.ueCategory == EmtcUeCategory::CAT_M2) ? 24 : 6;
         uint16_t tbsBytes = EmtcCommon::GetTbsBytes(mcs, prbs, ue.ueCategory, ue.ceMode, dir);
         double instRate = (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(reps) * 1e-3);

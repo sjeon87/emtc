@@ -362,8 +362,47 @@ class EmtcCommon
                                            bool hoppingEnabled);
 
     /**
+     * @brief Lookup normative TS 36.213 Table 7.1.7.2.1-1 transport block size in bits
+     *        without category or CE-mode capping.
+     * @param itbs Transport block size index I_TBS (0..24).
+     * @param numPrbs Number of allocated PRBs (1..24).
+     * @return Raw transport block size in bits.
+     */
+    static uint16_t GetRawTbsBits(uint8_t itbs, uint8_t numPrbs);
+
+    /**
+     * @brief Map MCS index to TBS index I_TBS per 3GPP TS 36.213 Table 7.1.7.1-1 (DL)
+     *        or Table 8.6.1-1 (UL).
+     * @param mcs MCS index.
+     * @param cat UE category (Cat-M1 or Cat-M2).
+     * @param ceMode CE Mode A or B.
+     * @param dir Link direction (Downlink or Uplink).
+     * @return TBS index I_TBS.
+     */
+    static uint8_t GetItbs(uint8_t mcs,
+                           EmtcUeCategory cat,
+                           EmtcCeMode ceMode,
+                           EmtcDirection dir = EmtcDirection::DOWNLINK);
+
+    /**
+     * @brief Compute the effective TBS index I_TBS after stepping down to the largest
+     *        valid TS 36.213 Table 7.1.7.2.1-1 entry within the eMTC category/CE-mode cap.
+     * @param mcs MCS index.
+     * @param numPrbs Number of allocated PRBs (1..24).
+     * @param cat UE category (Cat-M1 or Cat-M2).
+     * @param ceMode CE Mode A or B.
+     * @param dir Link direction (Downlink or Uplink).
+     * @return Effective TBS index I_TBS.
+     */
+    static uint8_t GetEffectiveItbs(uint8_t mcs,
+                                    uint8_t numPrbs,
+                                    EmtcUeCategory cat,
+                                    EmtcCeMode ceMode,
+                                    EmtcDirection dir);
+
+    /**
      * @brief Lookup eMTC transport block size in bits (3GPP TS 36.213 Table 7.1.7.2.1-1).
-     * @param mcs MCS index (0..26).
+     * @param mcs MCS index (0..24 DL, 0..20 UL).
      * @param numPrbs Number of allocated PRBs (1..24).
      * @param cat UE category (Cat-M1 or Cat-M2).
      * @param ceMode CE Mode A or B.
@@ -392,21 +431,29 @@ class EmtcCommon
                                 EmtcDirection dir);
 
     /**
-     * @brief Get modulation order Q_m for an MCS index (2=QPSK, 4=16QAM, 6=64QAM).
+     * @brief Get modulation order Q_m for an MCS index (2=QPSK, 4=16QAM, 6=64QAM)
+     *        per TS 36.213 Table 7.1.7.1-1 (DL) or Table 8.6.1-1 (UL).
      * @param mcs MCS index.
      * @param ceMode CE Mode (CE Mode B forces QPSK).
      * @param cat UE category.
+     * @param dir Link direction (eMTC UL caps modulation at 16QAM).
      * @return Modulation order Q_m.
      */
-    static uint8_t GetModulationOrder(uint8_t mcs, EmtcCeMode ceMode, EmtcUeCategory cat);
+    static uint8_t GetModulationOrder(uint8_t mcs,
+                                      EmtcCeMode ceMode,
+                                      EmtcUeCategory cat,
+                                      EmtcDirection dir = EmtcDirection::DOWNLINK);
 
     /**
-     * @brief Get maximum supported MCS index for given category and CE mode.
+     * @brief Get maximum supported MCS index for given category, CE mode, and direction.
      * @param cat UE category.
      * @param ceMode CE mode.
+     * @param dir Link direction (eMTC UL caps Cat-M2 at MCS 20 / 16QAM).
      * @return Maximum valid MCS index.
      */
-    static uint8_t GetMaxMcs(EmtcUeCategory cat, EmtcCeMode ceMode);
+    static uint8_t GetMaxMcs(EmtcUeCategory cat,
+                             EmtcCeMode ceMode,
+                             EmtcDirection dir = EmtcDirection::DOWNLINK);
 
     /**
      * @brief Get maximum allowed repetitions for a CE mode (TS 36.213).
@@ -430,12 +477,14 @@ class EmtcCommon
      * @param ceMode CE mode.
      * @param outMcs Output selected MCS index.
      * @param outReps Output selected repetition count.
+     * @param dir Link direction (Downlink or Uplink).
      */
     static void SelectMcsAndRepetitions(double sinrDb,
                                         EmtcUeCategory cat,
                                         EmtcCeMode ceMode,
                                         uint8_t& outMcs,
-                                        uint16_t& outReps);
+                                        uint16_t& outReps,
+                                        EmtcDirection dir = EmtcDirection::DOWNLINK);
 
     /**
      * @brief Create default 4-level RACH CE configuration (CE0..CE3).

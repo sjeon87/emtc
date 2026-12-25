@@ -76,13 +76,18 @@ class EmtcErrorModel : public Object
      * @param tbsBytes Transport block size in bytes.
      * @param ceMode CE Mode A or B.
      * @param cat UE category.
+     * @param dir Link direction (Downlink or Uplink).
+     * @param numPrbs Allocated PRB count (0 defaults to full category allocation: 6 for Cat-M1,
+     *                24 for Cat-M2).
      * @return Block error probability in [0.0, 1.0].
      */
     double ComputeDataBler(double combinedSinrLinear,
                            uint8_t mcs,
                            uint16_t tbsBytes,
                            EmtcCeMode ceMode,
-                           EmtcUeCategory cat) const;
+                           EmtcUeCategory cat,
+                           EmtcDirection dir = EmtcDirection::DOWNLINK,
+                           uint8_t numPrbs = 0) const;
 
     /**
      * @brief Evaluate MPDCCH control channel BLER.
