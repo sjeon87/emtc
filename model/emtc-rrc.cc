@@ -100,7 +100,7 @@ EmtcEnbRrc::AdmitUe(uint64_t imsi,
         if (imsiIt != m_imsiToRnti.end())
         {
             const uint16_t oldRnti = imsiIt->second;
-            if (m_mac && oldRnti != rnti)
+            if (m_mac)
             {
                 m_mac->UnregisterUe(oldRnti);
             }
@@ -446,6 +446,14 @@ EmtcUeRrc::ConnectDirectly(uint16_t rnti,
                            Ptr<EmtcEnbMac> enbMac)
 {
     m_rnti = rnti;
+    if (m_dlRlc)
+    {
+        m_dlRlc->ResetForRrcRelease(false);
+    }
+    if (m_ulRlc)
+    {
+        m_ulRlc->ResetForRrcRelease(true);
+    }
     if (m_dlHarq && enbMac)
     {
         EmtcDuplexMode duplex = m_phy ? m_phy->GetDuplexMode() : EmtcDuplexMode::HD_FDD;
@@ -479,6 +487,14 @@ EmtcUeRrc::StartRandomAccessConnection(Ptr<EmtcEnbMac> enbMac,
     if (m_powerModel)
     {
         m_powerModel->WakeUpForMoData();
+    }
+    if (m_dlRlc)
+    {
+        m_dlRlc->ResetForRrcRelease(false);
+    }
+    if (m_ulRlc)
+    {
+        m_ulRlc->ResetForRrcRelease(true);
     }
     TransitionRrcState(EmtcRrcState::RRC_CONNECTING);
     if (m_mac)
@@ -707,6 +723,14 @@ void
 EmtcUeRrc::ReleaseRrcConnection()
 {
     m_rnti = 0;
+    if (m_dlRlc)
+    {
+        m_dlRlc->ResetForRrcRelease(false);
+    }
+    if (m_ulRlc)
+    {
+        m_ulRlc->ResetForRrcRelease(true);
+    }
     if (m_mac)
     {
         m_mac->ReleaseConnection();

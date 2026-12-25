@@ -107,6 +107,19 @@ class EmtcRlc : public Object
      */
     void SetRxSduCallback(RxSduCallback cb);
 
+    /**
+     * @brief Reset RLC state upon RRC connection release or re-establishment per TS 36.331
+     *        Sec. 5.3.8.3.
+     *
+     * Clears RX reassembly and duplicate-suppression state so newly admitted peer RLC entities
+     * starting at sduId 1 are not dropped or corrupted. When preserveTxQueue is true (UE UL
+     * RLC), queued MO SDUs are preserved, partially segmented head offsets are rewound to 0,
+     * and queued SDU IDs are renumbered cleanly from 1.
+     *
+     * @param preserveTxQueue True to keep queued TX SDUs and rewind partial segmentation.
+     */
+    void ResetForRrcRelease(bool preserveTxQueue);
+
     uint64_t GetTxSduCount() const;
     uint64_t GetRxSduCount() const;
     uint64_t GetDroppedTxSduCount() const;
