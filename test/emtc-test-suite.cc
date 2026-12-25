@@ -7621,10 +7621,8 @@ class EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase : public TestCase
 
             EmtcNtnSib31Config sib31;
             sib31.ntnEnabled = true;
-            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
             sib31.kCellOffsetMs = 45;
             sib31.kMacMs = 12;
-            sib31.numHarqProcesses = 16;
             rig.enbPhy->SetSib31Config(sib31);
 
             for (uint32_t i = 0; i < 10; ++i)
@@ -7714,7 +7712,6 @@ class EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase : public TestCase
 
             EmtcNtnSib31Config sib31;
             sib31.ntnEnabled = true;
-            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
             sib31.kCellOffsetMs = 45;
             sib31.kMacMs = 12;
             rig.enbPhy->SetSib31Config(sib31);
@@ -7747,7 +7744,6 @@ class EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase : public TestCase
 
             EmtcNtnSib31Config sib31;
             sib31.ntnEnabled = true;
-            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
             sib31.kCellOffsetMs = 55;
             sib31.kMacMs = 16;
             rig.enbPhy->SetSib31Config(sib31);
