@@ -206,6 +206,7 @@ class EmtcUePhy : public EmtcPhy
         uint8_t mcs{0};
         uint16_t tbsBytes{0};
         uint8_t numPrbs{0};           ///< Allocated PRB count
+        uint8_t narrowbandIndex{0};   ///< Narrowband index (for RAR authorization release)
         uint16_t totalRepetitions{1}; ///< Total repetition count R
         bool isRar{false};            ///< True if bundle carries non-HARQ Msg2 RAR (RA-RNTI)
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
@@ -318,16 +319,21 @@ class EmtcUePhy : public EmtcPhy
     uint64_t m_t317ExpiryCount{0}; ///< Number of TS 36.331 T317 expirations
     uint64_t m_ulResyncGapCount{0};
 
-    /// Key: (signalType, rnti, harqProcId, logicalSubframe)
-    using DlAccKey = std::tuple<uint8_t, uint16_t, uint8_t, uint64_t>;
+    /// Key: (signalType, rnti, harqProcId, logicalSubframe, isRar, rarNarrowband)
+    /// For non-HARQ Msg2 RAR (isRar=true, rnti=0), rarNarrowband carries narrowbandIndex to
+    /// isolate concurrent RAR bundles across narrowbands; for unicast/broadcast bundles it is 0
+    /// so frequency-hopped repetitions accumulate into one bundle.
+    using DlAccKey = std::tuple<uint8_t, uint16_t, uint8_t, uint64_t, bool, uint8_t>;
     std::map<DlAccKey, DlRepAccumulator> m_dlAccumulators;
 
     /// Key: (harqProcId, dataStartAbsSf) for MPDCCH-authorized unicast DL PDSCH grants
     using AuthorizedDlGrantKey = std::pair<uint8_t, uint64_t>;
     std::map<AuthorizedDlGrantKey, EmtcSchedulingGrant> m_authorizedDlGrants;
 
-    /// Count of MPDCCH-authorized non-HARQ Msg2 RAR PDSCH assignments keyed by dataStartAbsSf
-    std::map<uint64_t, uint32_t> m_authorizedRarGrants;
+    /// Key: (dataStartAbsSf, startNarrowband) for MPDCCH-authorized non-HARQ Msg2 RAR grants
+    using AuthorizedRarGrantKey = std::pair<uint64_t, uint8_t>;
+    /// Count of MPDCCH-authorized non-HARQ Msg2 RAR PDSCH assignments keyed by (sf, narrowband)
+    std::map<AuthorizedRarGrantKey, uint32_t> m_authorizedRarGrants;
 
     DlDataRxCallback m_dlDataRxCb;
     DlCtrlRxCallback m_dlCtrlRxCb;

@@ -11,6 +11,7 @@
 #include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <cmath>
 
 namespace ns3
 {
@@ -98,6 +99,8 @@ EmtcEnbMac::DoDispose()
     m_rntiToImsi.clear();
     m_ueKOffsetOverride.clear();
     m_pendingRachUes.clear();
+    m_pendingRarRequests.clear();
+    m_pendingMsg4Requests.clear();
     m_rachCompleteCb.Nullify();
     Object::DoDispose();
 }
@@ -432,7 +435,7 @@ EmtcEnbMac::GetRachSuccessCount() const
 void
 EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
 {
-    if (!m_phy || !m_scheduler)
+    if (!m_phy)
     {
         return;
     }
@@ -474,6 +477,17 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
             ue.kOffsetMs = 0;
             ue.oneWayPropDelayMs = 0.0;
         }
+    }
+
+    // Schedule common RACH Msg2 RAR / Msg3 UL grants and Msg4 DL grants on exact subframe
+    // boundaries before connected-UE scheduling so all narrowband reservations are mutually
+    // respected.
+    SchedulePendingRars(absSf);
+    SchedulePendingMsg4s(absSf);
+
+    if (!m_scheduler)
+    {
+        return;
     }
 
     std::vector<EmtcSchedulingGrant> dlGrants;
@@ -693,7 +707,7 @@ void
 EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combinedSinrDb)
 {
     (void)combinedSinrDb;
-    if (!m_phy)
+    if (!m_phy || !msg)
     {
         return;
     }
@@ -712,85 +726,199 @@ EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combined
     pending.duplexMode = msg->duplexMode;
     m_pendingRachUes[tempRnti] = pending;
 
-    uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
-    uint16_t kOffset = m_phy->GetSib31Config().ntnEnabled ? m_phy->GetSib31Config().kCellOffsetMs : 0;
+    PendingRarRequest req;
+    req.imsi = msg->imsi;
+    req.preambleId = msg->preambleId;
+    req.tempCRnti = tempRnti;
+    req.ceLevel = msg->ceLevel;
+    req.prachStartAbsSf = msg->startAbsSf;
+    req.earliestMpdcchSf = m_phy->GetCurrentAbsSubframe() + 1;
+    m_pendingRarRequests.push_back(req);
+}
 
-    // Schedule Msg2 RAR MPDCCH (Type2-CSS, RA-RNTI) and RAR PDSCH (TS 36.213 Sec. 9.1.5).
-    EmtcSchedulingGrant rarGrant;
-    rarGrant.rnti = tempRnti;
-    rarGrant.direction = EmtcDirection::DOWNLINK;
-    rarGrant.ceMode = ceCfg.ceMode;
-    rarGrant.isRar = true;
-    rarGrant.startNarrowband = 0;
-    rarGrant.mpdcchStartNarrowband = 0;
-    rarGrant.numNarrowbands = 1;
-    rarGrant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
-    rarGrant.mcs = 0;
-    rarGrant.tbsBytes = 19;
-    rarGrant.mpdcchRepetitions = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
-    rarGrant.mpdcchStartAbsSf = nowSf + 1;
-    rarGrant.mpdcchEndAbsSf = rarGrant.mpdcchStartAbsSf + rarGrant.mpdcchRepetitions - 1;
-    rarGrant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
-    rarGrant.dataStartAbsSf = rarGrant.mpdcchEndAbsSf + 2;
-    rarGrant.dataEndAbsSf = rarGrant.dataStartAbsSf + rarGrant.dataRepetitions - 1;
-    rarGrant.kOffsetMs = kOffset;
-    rarGrant.harqFeedbackEnabled = false;
-
-    // Msg3 UL grant starts at rarEnd + 6 + K_offset (TS 36.213 Sec. 6.1.1 with Rel-17 NTN offset).
-    EmtcSchedulingGrant msg3Grant;
-    msg3Grant.rnti = tempRnti;
-    msg3Grant.direction = EmtcDirection::UPLINK;
-    msg3Grant.ceMode = ceCfg.ceMode;
-    msg3Grant.isMsg3 = true;
-    msg3Grant.startNarrowband = 0;
-    msg3Grant.numNarrowbands = 1;
-    msg3Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
-    msg3Grant.mcs = 0;
-    msg3Grant.tbsBytes = 19;
-    msg3Grant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg3Repetitions);
-    msg3Grant.dataStartAbsSf = rarGrant.dataEndAbsSf + 6 + kOffset;
-    msg3Grant.dataEndAbsSf = msg3Grant.dataStartAbsSf + msg3Grant.dataRepetitions - 1;
-    msg3Grant.kOffsetMs = kOffset;
-    msg3Grant.harqFeedbackEnabled = false;
-
-    auto rarMsg = Create<EmtcRachRarMessage>();
-    rarMsg->preambleId = msg->preambleId;
-    rarMsg->targetImsi = msg->imsi;
-    rarMsg->tempCRnti = tempRnti;
-    rarMsg->ceLevel = msg->ceLevel;
-    rarMsg->timingAdvanceUs = 0.0;
-    rarMsg->msg3Grant = msg3Grant;
-
-    if (m_scheduler)
+void
+EmtcEnbMac::SchedulePendingRars(uint64_t absSf)
+{
+    if (!m_phy || m_pendingRarRequests.empty())
     {
-        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
-                                        0,
-                                        1,
-                                        rarGrant.mpdcchStartAbsSf,
-                                        rarGrant.mpdcchEndAbsSf);
-        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
-                                        0,
-                                        1,
-                                        rarGrant.dataStartAbsSf,
-                                        rarGrant.dataEndAbsSf);
-        m_scheduler->ReserveNarrowbands(EmtcDirection::UPLINK,
-                                        0,
-                                        1,
-                                        msg3Grant.dataStartAbsSf,
-                                        msg3Grant.dataEndAbsSf);
+        return;
     }
 
-    auto rarDci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
-    rarDci->grant = rarGrant;
-    m_phy->SendMpdcchDci(rarDci);
-    m_phy->SendDlData(rarGrant, nullptr, {rarMsg});
+    // Partition ready requests (earliestMpdcchSf <= absSf) from any future requests.
+    std::vector<PendingRarRequest> ready;
+    std::vector<PendingRarRequest> deferred;
+    for (const auto& req : m_pendingRarRequests)
+    {
+        if (req.earliestMpdcchSf <= absSf)
+        {
+            ready.push_back(req);
+        }
+        else
+        {
+            deferred.push_back(req);
+        }
+    }
+    if (ready.empty())
+    {
+        return;
+    }
+    m_pendingRarRequests = std::move(deferred);
+
+    // 3GPP TS 36.321 Sec. 5.1.4 & TS 36.213 Sec. 9.1.5: group preambles sharing the same CE level
+    // (Type2-CSS repetition config) and PRACH occasion (RA-RNTI) for MAC RAR multiplexing.
+    // Order by CE level ascending so short-RAR-window CE0/CE1 UEs are scheduled before long CE2/CE3
+    // bundles in narrow 1.4 MHz cells.
+    std::map<std::pair<uint8_t, uint64_t>, std::vector<PendingRarRequest>> groups;
+    for (const auto& req : ready)
+    {
+        groups[{static_cast<uint8_t>(req.ceLevel), req.prachStartAbsSf}].push_back(req);
+    }
+
+    // 3GPP TS 36.321 Sec. 6.2.2/6.2.3: 1-byte E/T/RAPID subheader + 6-byte MAC RAR = 7 bytes/subPDU.
+    constexpr uint16_t kMacRarSubPduBytes = 7;
+    const uint16_t kOffset =
+        m_phy->GetSib31Config().ntnEnabled ? m_phy->GetSib31Config().kCellOffsetMs : 0;
+
+    for (auto& kv : groups)
+    {
+        const uint8_t ceIdx = std::min<uint8_t>(kv.first.first,
+                                                static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+        const auto& ceCfg = m_rachCeConfigs[ceIdx];
+        const uint16_t mpdcchReps = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
+        const uint16_t rarDataReps = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
+        const uint16_t msg3Reps = std::max<uint16_t>(1, ceCfg.msg3Repetitions);
+        const uint16_t rarTbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                             EMTC_PRBS_PER_NARROWBAND,
+                                                             EmtcUeCategory::CAT_M1,
+                                                             ceCfg.ceMode,
+                                                             EmtcDirection::DOWNLINK);
+        const std::size_t maxRarsPerPdu =
+            std::max<std::size_t>(1, static_cast<std::size_t>(rarTbsBytes / kMacRarSubPduBytes));
+
+        const auto& groupReqs = kv.second;
+        for (std::size_t offset = 0; offset < groupReqs.size(); offset += maxRarsPerPdu)
+        {
+            const std::size_t chunkEnd = std::min(groupReqs.size(), offset + maxRarsPerPdu);
+
+            EmtcSchedulingGrant rarGrant;
+            rarGrant.rnti = groupReqs[offset].tempCRnti;
+            rarGrant.direction = EmtcDirection::DOWNLINK;
+            rarGrant.ceMode = ceCfg.ceMode;
+            rarGrant.ueCategory = EmtcUeCategory::CAT_M1;
+            rarGrant.isRar = true;
+            rarGrant.numNarrowbands = 1;
+            rarGrant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+            rarGrant.mcs = 0;
+            rarGrant.tbsBytes = rarTbsBytes;
+            rarGrant.mpdcchRepetitions = mpdcchReps;
+            rarGrant.dataRepetitions = rarDataReps;
+            rarGrant.kOffsetMs = kOffset;
+            rarGrant.harqFeedbackEnabled = false;
+
+            if (m_scheduler)
+            {
+                auto dlAlloc =
+                    m_scheduler->AllocateAndReservePairedDl(absSf, mpdcchReps, rarDataReps, 2);
+                if (!dlAlloc.has_value())
+                {
+                    for (std::size_t i = offset; i < chunkEnd; ++i)
+                    {
+                        m_pendingRachUes.erase(groupReqs[i].tempCRnti);
+                    }
+                    continue;
+                }
+                rarGrant.mpdcchStartNarrowband = dlAlloc->mpdcchNarrowband;
+                rarGrant.mpdcchStartAbsSf = dlAlloc->mpdcchStartAbsSf;
+                rarGrant.mpdcchEndAbsSf = dlAlloc->mpdcchEndAbsSf;
+                rarGrant.startNarrowband = dlAlloc->dataNarrowband;
+                rarGrant.dataStartAbsSf = dlAlloc->dataStartAbsSf;
+                rarGrant.dataEndAbsSf = dlAlloc->dataEndAbsSf;
+            }
+            else
+            {
+                rarGrant.startNarrowband = 0;
+                rarGrant.mpdcchStartNarrowband = 0;
+                rarGrant.mpdcchStartAbsSf = absSf;
+                rarGrant.mpdcchEndAbsSf = rarGrant.mpdcchStartAbsSf + mpdcchReps - 1;
+                rarGrant.dataStartAbsSf = rarGrant.mpdcchEndAbsSf + 2;
+                rarGrant.dataEndAbsSf = rarGrant.dataStartAbsSf + rarDataReps - 1;
+            }
+
+            // Allocate conflict-free Msg3 UL grant >= rarEnd + 6 + K_offset (TS 36.213 Sec. 6.1.1)
+            // for each UE multiplexed into this MAC RAR PDU.
+            const uint64_t earliestMsg3StartSf = rarGrant.dataEndAbsSf + 6 + kOffset;
+            std::list<Ptr<EmtcControlMessage>> rarCtrlMsgs;
+            for (std::size_t i = offset; i < chunkEnd; ++i)
+            {
+                const auto& req = groupReqs[i];
+
+                EmtcSchedulingGrant msg3Grant;
+                msg3Grant.rnti = req.tempCRnti;
+                msg3Grant.direction = EmtcDirection::UPLINK;
+                msg3Grant.ceMode = ceCfg.ceMode;
+                msg3Grant.isMsg3 = true;
+                msg3Grant.numNarrowbands = 1;
+                msg3Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                msg3Grant.mcs = 0;
+                msg3Grant.tbsBytes = 19;
+                msg3Grant.dataRepetitions = msg3Reps;
+                msg3Grant.kOffsetMs = kOffset;
+                msg3Grant.harqFeedbackEnabled = false;
+
+                if (m_scheduler)
+                {
+                    auto ulAlloc = m_scheduler->AllocateAndReserveNarrowbands(EmtcDirection::UPLINK,
+                                                                              1,
+                                                                              earliestMsg3StartSf,
+                                                                              msg3Reps);
+                    if (!ulAlloc.has_value())
+                    {
+                        m_pendingRachUes.erase(req.tempCRnti);
+                        continue;
+                    }
+                    msg3Grant.startNarrowband = ulAlloc->startNarrowband;
+                    msg3Grant.dataStartAbsSf = ulAlloc->startAbsSf;
+                    msg3Grant.dataEndAbsSf = ulAlloc->endAbsSf;
+                }
+                else
+                {
+                    msg3Grant.startNarrowband = 0;
+                    msg3Grant.dataStartAbsSf = earliestMsg3StartSf;
+                    msg3Grant.dataEndAbsSf = msg3Grant.dataStartAbsSf + msg3Reps - 1;
+                }
+
+                auto pendingIt = m_pendingRachUes.find(req.tempCRnti);
+                if (pendingIt != m_pendingRachUes.end())
+                {
+                    pendingIt->second.msg3EndAbsSf = msg3Grant.dataEndAbsSf;
+                }
+
+                auto rarMsg = Create<EmtcRachRarMessage>();
+                rarMsg->preambleId = req.preambleId;
+                rarMsg->targetImsi = req.imsi;
+                rarMsg->tempCRnti = req.tempCRnti;
+                rarMsg->ceLevel = req.ceLevel;
+                rarMsg->timingAdvanceUs = 0.0;
+                rarMsg->msg3Grant = msg3Grant;
+                rarCtrlMsgs.push_back(rarMsg);
+            }
+
+            if (!rarCtrlMsgs.empty())
+            {
+                auto rarDci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                rarDci->grant = rarGrant;
+                m_phy->SendMpdcchDci(rarDci);
+                m_phy->SendDlData(rarGrant, nullptr, rarCtrlMsgs);
+            }
+        }
+    }
 }
 
 void
 EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double combinedSinrDb)
 {
     (void)combinedSinrDb;
-    if (!m_phy)
+    if (!m_phy || !msg)
     {
         return;
     }
@@ -803,77 +931,133 @@ EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double comb
     PendingRachUe ue = it->second;
     m_pendingRachUes.erase(it);
 
-    uint8_t ceIdx = std::min<uint8_t>(static_cast<uint8_t>(ue.ceLevel),
-                                      static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
-    const auto& ceCfg = m_rachCeConfigs[ceIdx];
-
     uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
+    PendingMsg4Request req;
+    req.ue = ue;
+    req.imsi = msg->imsi;
+    req.measuredSinrDb = msg->measuredSinrDb;
+    // Allow at least 1 full HD-FDD Type B UL->DL guard subframe after Msg3 PUSCH ends.
+    req.earliestMpdcchSf = std::max<uint64_t>(nowSf + 2, ue.msg3EndAbsSf + 2);
+    m_pendingMsg4Requests.push_back(req);
+}
 
-    EmtcSchedulingGrant msg4Grant;
-    msg4Grant.rnti = ue.tempCRnti;
-    msg4Grant.direction = EmtcDirection::DOWNLINK;
-    msg4Grant.ceMode = ue.ceMode;
-    msg4Grant.isMsg4 = true;
-    msg4Grant.startNarrowband = 0;
-    msg4Grant.mpdcchStartNarrowband = 0;
-    msg4Grant.numNarrowbands = 1;
-    msg4Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
-    msg4Grant.mcs = 0;
-    msg4Grant.tbsBytes = 32;
-    // Allow at least 1 full HD-FDD Type B UL->DL guard subframe after Msg3 PUSCH ends at nowSf.
-    msg4Grant.mpdcchRepetitions = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
-    msg4Grant.mpdcchStartAbsSf = nowSf + 2;
-    msg4Grant.mpdcchEndAbsSf = msg4Grant.mpdcchStartAbsSf + msg4Grant.mpdcchRepetitions - 1;
-    msg4Grant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
-    msg4Grant.dataStartAbsSf = msg4Grant.mpdcchEndAbsSf + 2;
-    msg4Grant.dataEndAbsSf = msg4Grant.dataStartAbsSf + msg4Grant.dataRepetitions - 1;
-    msg4Grant.harqFeedbackEnabled = false;
-
-    auto msg4 = Create<EmtcRrcConnSetupMessage>();
-    msg4->imsi = msg->imsi;
-    msg4->rnti = ue.tempCRnti;
-    msg4->ceMode = ue.ceMode;
-    const uint8_t maxDlHarq =
-        EmtcCommon::GetMaxHarqProcesses(ue.ceMode, ue.duplexMode, EmtcDirection::DOWNLINK);
-    msg4->numHarqProcesses = std::clamp<uint8_t>(m_defaultHarqProcesses, 1, maxDlHarq);
-    msg4->harqFeedbackEnabled = m_defaultHarqFeedbackEnabled;
-    msg4->kUeOffsetMs = 0;
-
-    if (m_scheduler)
+void
+EmtcEnbMac::SchedulePendingMsg4s(uint64_t absSf)
+{
+    if (!m_phy || m_pendingMsg4Requests.empty())
     {
-        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
-                                        0,
-                                        1,
-                                        msg4Grant.mpdcchStartAbsSf,
-                                        msg4Grant.mpdcchEndAbsSf);
-        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
-                                        0,
-                                        1,
-                                        msg4Grant.dataStartAbsSf,
-                                        msg4Grant.dataEndAbsSf);
+        return;
     }
 
-    auto msg4Dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
-    msg4Dci->grant = msg4Grant;
-    m_phy->SendMpdcchDci(msg4Dci);
-    m_phy->SendDlData(msg4Grant, nullptr, {msg4});
+    std::vector<PendingMsg4Request> batch;
+    batch.swap(m_pendingMsg4Requests);
 
-    ++m_rachSuccessCount;
-    if (!m_rachCompleteCb.IsNull())
-    {
-        m_rachCompleteCb(msg->imsi,
-                         ue.tempCRnti,
-                         ue.ceLevel,
-                         ue.ceMode,
-                         ue.ueCategory,
-                         ue.duplexMode);
-    }
+    // Order by CE level ascending (shorter contention timers first), preserving arrival order
+    // within the same CE level.
+    std::stable_sort(batch.begin(),
+                     batch.end(),
+                     [](const PendingMsg4Request& a, const PendingMsg4Request& b) {
+                         return static_cast<uint8_t>(a.ue.ceLevel) <
+                                static_cast<uint8_t>(b.ue.ceLevel);
+                     });
 
-    // Seed initial DL SINR from Msg3 report if UE was registered by callback.
-    auto schedIt = m_ueSchedMap.find(ue.tempCRnti);
-    if (schedIt != m_ueSchedMap.end())
+    const auto& sib31 = m_phy->GetSib31Config();
+    const double oneWayMs = sib31.ntnEnabled ? (sib31.commonTaSec * 500.0) : 0.0;
+    const uint64_t halfRttFloor =
+        (oneWayMs > 0.0) ? static_cast<uint64_t>(std::floor(oneWayMs)) : 0;
+    const uint64_t halfRttCeil =
+        (oneWayMs > 0.0) ? static_cast<uint64_t>(std::ceil(oneWayMs)) : 0;
+
+    for (const auto& req : batch)
     {
-        schedIt->second.dlSinrDb = msg->measuredSinrDb;
+        const auto& ue = req.ue;
+        const uint8_t ceIdx = std::min<uint8_t>(static_cast<uint8_t>(ue.ceLevel),
+                                                static_cast<uint8_t>(m_rachCeConfigs.size() - 1));
+        const auto& ceCfg = m_rachCeConfigs[ceIdx];
+        const uint16_t mpdcchReps = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
+        const uint16_t msg4Reps = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
+        const uint64_t earliestMpdcchSf = std::max(absSf, req.earliestMpdcchSf);
+
+        EmtcSchedulingGrant msg4Grant;
+        msg4Grant.rnti = ue.tempCRnti;
+        msg4Grant.direction = EmtcDirection::DOWNLINK;
+        msg4Grant.ceMode = ue.ceMode;
+        msg4Grant.ueCategory = ue.ueCategory;
+        msg4Grant.isMsg4 = true;
+        msg4Grant.numNarrowbands = 1;
+        msg4Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+        msg4Grant.mcs = 0;
+        msg4Grant.tbsBytes = 32;
+        msg4Grant.mpdcchRepetitions = mpdcchReps;
+        msg4Grant.dataRepetitions = msg4Reps;
+        msg4Grant.harqFeedbackEnabled = false;
+
+        if (m_scheduler)
+        {
+            auto dlAlloc = m_scheduler->AllocateAndReservePairedDl(earliestMpdcchSf,
+                                                                   mpdcchReps,
+                                                                   msg4Reps,
+                                                                   2);
+            if (!dlAlloc.has_value())
+            {
+                continue;
+            }
+            msg4Grant.mpdcchStartNarrowband = dlAlloc->mpdcchNarrowband;
+            msg4Grant.mpdcchStartAbsSf = dlAlloc->mpdcchStartAbsSf;
+            msg4Grant.mpdcchEndAbsSf = dlAlloc->mpdcchEndAbsSf;
+            msg4Grant.startNarrowband = dlAlloc->dataNarrowband;
+            msg4Grant.dataStartAbsSf = dlAlloc->dataStartAbsSf;
+            msg4Grant.dataEndAbsSf = dlAlloc->dataEndAbsSf;
+        }
+        else
+        {
+            msg4Grant.startNarrowband = 0;
+            msg4Grant.mpdcchStartNarrowband = 0;
+            msg4Grant.mpdcchStartAbsSf = earliestMpdcchSf;
+            msg4Grant.mpdcchEndAbsSf = msg4Grant.mpdcchStartAbsSf + mpdcchReps - 1;
+            msg4Grant.dataStartAbsSf = msg4Grant.mpdcchEndAbsSf + 2;
+            msg4Grant.dataEndAbsSf = msg4Grant.dataStartAbsSf + msg4Reps - 1;
+        }
+
+        auto msg4 = Create<EmtcRrcConnSetupMessage>();
+        msg4->imsi = req.imsi;
+        msg4->rnti = ue.tempCRnti;
+        msg4->ceMode = ue.ceMode;
+        const uint8_t maxDlHarq =
+            EmtcCommon::GetMaxHarqProcesses(ue.ceMode, ue.duplexMode, EmtcDirection::DOWNLINK);
+        msg4->numHarqProcesses = std::clamp<uint8_t>(m_defaultHarqProcesses, 1, maxDlHarq);
+        msg4->harqFeedbackEnabled = m_defaultHarqFeedbackEnabled;
+        msg4->kUeOffsetMs = 0;
+
+        auto msg4Dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+        msg4Dci->grant = msg4Grant;
+        m_phy->SendMpdcchDci(msg4Dci);
+        m_phy->SendDlData(msg4Grant, nullptr, {msg4});
+
+        ++m_rachSuccessCount;
+        if (!m_rachCompleteCb.IsNull())
+        {
+            m_rachCompleteCb(req.imsi,
+                             ue.tempCRnti,
+                             ue.ceLevel,
+                             ue.ceMode,
+                             ue.ueCategory,
+                             ue.duplexMode);
+        }
+
+        // Seed initial DL SINR from Msg3 report and reserve UE-local DL timeline until Msg4 ends.
+        auto schedIt = m_ueSchedMap.find(ue.tempCRnti);
+        if (schedIt != m_ueSchedMap.end())
+        {
+            schedIt->second.dlSinrDb = req.measuredSinrDb;
+            if (m_scheduler)
+            {
+                m_scheduler->ReserveUeWindow(ue.tempCRnti,
+                                             EmtcDirection::DOWNLINK,
+                                             absSf + halfRttFloor,
+                                             msg4Grant.dataEndAbsSf + halfRttCeil);
+            }
+        }
     }
 }
 

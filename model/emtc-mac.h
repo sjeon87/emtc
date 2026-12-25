@@ -222,6 +222,32 @@ class EmtcEnbMac : public Object
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
         EmtcDuplexMode duplexMode{EmtcDuplexMode::HD_FDD};
+        uint64_t msg3EndAbsSf{0}; ///< Last scheduled UL subframe of Msg3 PUSCH
+    };
+
+    /**
+     * @brief Detected Msg1 preamble queued for subframe-aligned Msg2 RAR scheduling and
+     *        same-RA-RNTI multiplexing (3GPP TS 36.321 Sec. 5.1.4).
+     */
+    struct PendingRarRequest
+    {
+        uint64_t imsi{0};                                  ///< UE IMSI
+        uint8_t preambleId{0};                             ///< Detected RAPID
+        uint16_t tempCRnti{0};                             ///< Assigned Temporary C-RNTI
+        EmtcCeLevel ceLevel{EmtcCeLevel::CE_LEVEL_0};      ///< RACH CE level
+        uint64_t prachStartAbsSf{0};                       ///< Msg1 PRACH occasion start sf
+        uint64_t earliestMpdcchSf{0};                      ///< Earliest RAR MPDCCH start sf
+    };
+
+    /**
+     * @brief Decoded Msg3 request queued for subframe-aligned conflict-free Msg4 scheduling.
+     */
+    struct PendingMsg4Request
+    {
+        PendingRachUe ue;               ///< Pending RACH UE context
+        uint64_t imsi{0};               ///< Contention resolution UE identity
+        double measuredSinrDb{10.0};    ///< DL SINR reported in Msg3
+        uint64_t earliestMpdcchSf{0};   ///< Earliest Msg4 MPDCCH start sf (preserving HD-FDD guard)
     };
 
     void OnSubframeIndication(uint64_t absSf);
@@ -236,6 +262,18 @@ class EmtcEnbMac : public Object
     void OnUlCtrlRx(Ptr<EmtcControlMessage> msg, double combinedSinrDb);
     void HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combinedSinrDb);
     void HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double combinedSinrDb);
+    /**
+     * @brief Schedule and transmit pending Msg2 RARs (with TS 36.321 Sec. 5.1.4 same-occasion
+     *        same-CE-level multiplexing) and conflict-free Msg3 UL grants at subframe @p absSf.
+     * @param absSf Current eNB absolute subframe index.
+     */
+    void SchedulePendingRars(uint64_t absSf);
+    /**
+     * @brief Schedule and transmit pending Msg4 RRCConnectionSetup bundles on conflict-free DL
+     *        narrowbands at subframe @p absSf.
+     * @param absSf Current eNB absolute subframe index.
+     */
+    void SchedulePendingMsg4s(uint64_t absSf);
 
     Ptr<EmtcEnbPhy> m_phy;
     Ptr<EmtcScheduler> m_scheduler;
@@ -246,7 +284,9 @@ class EmtcEnbMac : public Object
     bool m_defaultHarqFeedbackEnabled{true};
 
     std::vector<EmtcRachCeLevelConfig> m_rachCeConfigs;
-    std::map<uint16_t, PendingRachUe> m_pendingRachUes; ///< tempCRnti -> pending RACH UE
+    std::map<uint16_t, PendingRachUe> m_pendingRachUes;   ///< tempCRnti -> pending RACH UE
+    std::vector<PendingRarRequest> m_pendingRarRequests;  ///< Queued Msg2 RAR requests
+    std::vector<PendingMsg4Request> m_pendingMsg4Requests; ///< Queued Msg4 requests
 
     std::map<uint16_t, EmtcSchedulerUeInfo> m_ueSchedMap; ///< RNTI -> scheduler info
     std::map<uint16_t, Ptr<EmtcRlc>> m_ueDlRlcMap;        ///< RNTI -> DL RLC

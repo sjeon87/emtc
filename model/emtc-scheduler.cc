@@ -181,6 +181,277 @@ EmtcScheduler::ReserveNarrowbands(EmtcDirection dir,
     MarkNarrowbandsBusy(dir, startNb, numNbs, startSf, endSf, false, 1, 1);
 }
 
+std::optional<EmtcNarrowbandWindowAllocation>
+EmtcScheduler::AllocateAndReserveNarrowbands(EmtcDirection dir,
+                                             uint8_t numNbs,
+                                             uint64_t earliestStartSf,
+                                             uint16_t durationSf,
+                                             uint32_t maxSearchSf)
+{
+    if (numNbs == 0 || numNbs > m_numNarrowbands)
+    {
+        return std::nullopt;
+    }
+
+    const uint16_t dur = std::max<uint16_t>(1, durationSf);
+    const uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - numNbs);
+
+    for (uint32_t offset = 0; offset <= maxSearchSf; ++offset)
+    {
+        const uint64_t startSf = earliestStartSf + offset;
+        const uint64_t endSf = startSf + dur - 1;
+        for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
+        {
+            if (AreNarrowbandsFree(dir, nb, numNbs, startSf, endSf, false, 1, 1))
+            {
+                MarkNarrowbandsBusy(dir, nb, numNbs, startSf, endSf, false, 1, 1);
+                return EmtcNarrowbandWindowAllocation{nb, startSf, endSf};
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+std::optional<EmtcPairedDlAllocation>
+EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
+                                          uint16_t mpdcchReps,
+                                          uint16_t dataReps,
+                                          uint16_t minGapSubframes,
+                                          uint32_t maxSearchSf)
+{
+    if (m_numNarrowbands == 0)
+    {
+        return std::nullopt;
+    }
+
+    const uint16_t mReps = std::max<uint16_t>(1, mpdcchReps);
+    const uint16_t dReps = std::max<uint16_t>(1, dataReps);
+    const uint16_t gap = std::max<uint16_t>(2, minGapSubframes);
+
+    // Primary pass: keep tight cross-subframe delay (dataStart = mpdcchEnd + gap), preferring
+    // the same narrowband for MPDCCH and PDSCH to avoid RF retuning loss.
+    for (uint32_t offset = 0; offset <= maxSearchSf; ++offset)
+    {
+        const uint64_t mpdcchStart = earliestMpdcchStartSf + offset;
+        const uint64_t mpdcchEnd = mpdcchStart + mReps - 1;
+        const uint64_t dataStart = mpdcchEnd + gap;
+        const uint64_t dataEnd = dataStart + dReps - 1;
+
+        for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
+        {
+            if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   nb,
+                                   1,
+                                   mpdcchStart,
+                                   mpdcchEnd,
+                                   false,
+                                   1,
+                                   1) &&
+                AreNarrowbandsFree(EmtcDirection::DOWNLINK, nb, 1, dataStart, dataEnd, false, 1, 1))
+            {
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    nb,
+                                    1,
+                                    mpdcchStart,
+                                    mpdcchEnd,
+                                    false,
+                                    1,
+                                    1);
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    nb,
+                                    1,
+                                    dataStart,
+                                    dataEnd,
+                                    false,
+                                    1,
+                                    1);
+                return EmtcPairedDlAllocation{nb, mpdcchStart, mpdcchEnd, nb, dataStart, dataEnd};
+            }
+        }
+
+        if (m_numNarrowbands > 1)
+        {
+            std::optional<uint8_t> mNb;
+            std::optional<uint8_t> dNb;
+            for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
+            {
+                if (!mNb.has_value() && AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                                           nb,
+                                                           1,
+                                                           mpdcchStart,
+                                                           mpdcchEnd,
+                                                           false,
+                                                           1,
+                                                           1))
+                {
+                    mNb = nb;
+                }
+                if (!dNb.has_value() && AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                                           nb,
+                                                           1,
+                                                           dataStart,
+                                                           dataEnd,
+                                                           false,
+                                                           1,
+                                                           1))
+                {
+                    dNb = nb;
+                }
+                if (mNb.has_value() && dNb.has_value())
+                {
+                    break;
+                }
+            }
+            if (mNb.has_value() && dNb.has_value())
+            {
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    *mNb,
+                                    1,
+                                    mpdcchStart,
+                                    mpdcchEnd,
+                                    false,
+                                    1,
+                                    1);
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    *dNb,
+                                    1,
+                                    dataStart,
+                                    dataEnd,
+                                    false,
+                                    1,
+                                    1);
+                return EmtcPairedDlAllocation{*mNb,
+                                              mpdcchStart,
+                                              mpdcchEnd,
+                                              *dNb,
+                                              dataStart,
+                                              dataEnd};
+            }
+        }
+    }
+
+    // Fallback pass: allow extended MPDCCH-to-PDSCH delay (dataStart > mpdcchEnd + gap) when
+    // dense reservations block every tight pair within maxSearchSf.
+    for (uint32_t offset = 0; offset <= maxSearchSf; ++offset)
+    {
+        const uint64_t mpdcchStart = earliestMpdcchStartSf + offset;
+        const uint64_t mpdcchEnd = mpdcchStart + mReps - 1;
+        std::optional<uint8_t> mNb;
+        for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
+        {
+            if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   nb,
+                                   1,
+                                   mpdcchStart,
+                                   mpdcchEnd,
+                                   false,
+                                   1,
+                                   1))
+            {
+                mNb = nb;
+                break;
+            }
+        }
+        if (!mNb.has_value())
+        {
+            continue;
+        }
+
+        const uint64_t earliestDataStart = mpdcchEnd + gap;
+        for (uint32_t dOffset = 0; dOffset <= maxSearchSf; ++dOffset)
+        {
+            const uint64_t dataStart = earliestDataStart + dOffset;
+            const uint64_t dataEnd = dataStart + dReps - 1;
+            if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   *mNb,
+                                   1,
+                                   dataStart,
+                                   dataEnd,
+                                   false,
+                                   1,
+                                   1))
+            {
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    *mNb,
+                                    1,
+                                    mpdcchStart,
+                                    mpdcchEnd,
+                                    false,
+                                    1,
+                                    1);
+                MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                    *mNb,
+                                    1,
+                                    dataStart,
+                                    dataEnd,
+                                    false,
+                                    1,
+                                    1);
+                return EmtcPairedDlAllocation{*mNb,
+                                              mpdcchStart,
+                                              mpdcchEnd,
+                                              *mNb,
+                                              dataStart,
+                                              dataEnd};
+            }
+            for (uint8_t dNb = 0; dNb < m_numNarrowbands; ++dNb)
+            {
+                if (dNb == *mNb)
+                {
+                    continue;
+                }
+                if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                       dNb,
+                                       1,
+                                       dataStart,
+                                       dataEnd,
+                                       false,
+                                       1,
+                                       1))
+                {
+                    MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                        *mNb,
+                                        1,
+                                        mpdcchStart,
+                                        mpdcchEnd,
+                                        false,
+                                        1,
+                                        1);
+                    MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
+                                        dNb,
+                                        1,
+                                        dataStart,
+                                        dataEnd,
+                                        false,
+                                        1,
+                                        1);
+                    return EmtcPairedDlAllocation{*mNb,
+                                                  mpdcchStart,
+                                                  mpdcchEnd,
+                                                  dNb,
+                                                  dataStart,
+                                                  dataEnd};
+                }
+            }
+        }
+    }
+
+    return std::nullopt;
+}
+
+void
+EmtcScheduler::ReserveUeWindow(uint16_t rnti, EmtcDirection dir, uint64_t startSf, uint64_t endSf)
+{
+    MarkUeBusyWindow(rnti, dir, startSf, endSf);
+}
+
+uint8_t
+EmtcScheduler::GetNumNarrowbands() const
+{
+    return m_numNarrowbands;
+}
+
 void
 EmtcScheduler::RemoveUe(uint16_t rnti)
 {
