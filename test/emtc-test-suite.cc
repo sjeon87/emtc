@@ -1247,8 +1247,44 @@ struct EmtcPhyLoopbackRig
         {
             auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
             dci->grant.rnti = kRnti;
+            dci->grant.direction = EmtcDirection::DOWNLINK;
+            dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+            dci->grant.harqProcessId = harqProcId;
+            dci->grant.ndi = true;
+            dci->grant.mcs = 0;
+            dci->grant.tbsBytes = 19;
+            dci->grant.startNarrowband = 0;
+            dci->grant.mpdcchStartNarrowband = 0;
+            dci->grant.numNarrowbands = 1;
+            dci->grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+            dci->grant.mpdcchRepetitions = 1;
+            dci->grant.dataRepetitions = 1;
+            dci->grant.mpdcchStartAbsSf = logicalSf;
+            dci->grant.mpdcchEndAbsSf = logicalSf;
+            dci->grant.dataStartAbsSf = logicalSf + 2;
+            dci->grant.dataEndAbsSf = logicalSf + 2;
             sig->ctrlMsgList.push_back(dci);
         }
+        return sig;
+    }
+
+    /**
+     * @brief Build a 1-subframe DL MPDCCH DCI scheduling a matching MakeDlUnicastSignal PDSCH.
+     *
+     * @param mpdcchSf Logical subframe of the MPDCCH transmission.
+     * @param pdschSf Scheduled logical subframe of the corresponding DL PDSCH.
+     * @param harqProcId HARQ process ID matching the DL PDSCH.
+     * @return Configured EmtcSpectrumSignalParameters carrying MPDCCH_DL_DCI.
+     */
+    Ptr<EmtcSpectrumSignalParameters> MakeDlMpdcchForPdsch(uint64_t mpdcchSf,
+                                                           uint64_t pdschSf,
+                                                           uint8_t harqProcId = 0) const
+    {
+        Ptr<EmtcSpectrumSignalParameters> sig =
+            MakeDlUnicastSignal(EmtcSignalType::DL_MPDCCH, mpdcchSf, harqProcId);
+        auto dci = DynamicCast<EmtcMpdcchDciMessage>(sig->ctrlMsgList.front());
+        dci->grant.dataStartAbsSf = pdschSf;
+        dci->grant.dataEndAbsSf = pdschSf;
         return sig;
     }
 
@@ -1335,7 +1371,7 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
         // 1. Default 1 ms HD-FDD Type B switching guard across all boundary cases.
         {
             std::vector<uint8_t> decodedHarqProcs;
-            uint32_t decodedMpdcchCount = 0;
+            std::set<uint8_t> decodedMpdcchHarqProcs;
             std::array<uint64_t, 8> dropsAtCheckpoint{};
 
             EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
@@ -1356,11 +1392,17 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                 &decodedHarqProcs));
 
             rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
-                +[](uint32_t* count,
-                    Ptr<EmtcControlMessage> /*msg*/,
+                +[](std::set<uint8_t>* out,
+                    Ptr<EmtcControlMessage> msg,
                     double /*rsrp*/,
-                    double /*sinr*/) { ++(*count); },
-                &decodedMpdcchCount));
+                    double /*sinr*/) {
+                    auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                    if (dci)
+                    {
+                        out->insert(dci->grant.harqProcessId);
+                    }
+                },
+                &decodedMpdcchHarqProcs));
 
             auto scheduleUl = [&](Time at, uint64_t startSf, uint16_t reps = 1) {
                 EmtcSchedulingGrant g = rig.MakeUlGrant(startSf, reps, 0);
@@ -1376,22 +1418,31 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                 Simulator::Schedule(at, &EmtcSpectrumPhy::StartTx, rig.enbDlSpec, sig);
             };
 
+            auto scheduleMpdcch = [&](Time at, uint64_t mpdcchSf, uint64_t pdschSf, uint8_t harqId) {
+                Ptr<EmtcSpectrumSignalParameters> sig =
+                    rig.MakeDlMpdcchForPdsch(mpdcchSf, pdschSf, harqId);
+                Simulator::Schedule(at, &EmtcSpectrumPhy::StartTx, rig.enbDlSpec, sig);
+            };
+
             auto recordDrops = [&](Time at, std::size_t idx) {
                 Simulator::Schedule(at, [phy = rig.uePhy, &dropsAtCheckpoint, idx]() {
                     dropsAtCheckpoint[idx] = phy->GetHdFddConflictDropCount();
                 });
             };
 
-            // Probe 0: DL unicast at t=0 ms before any UL TX must NOT be falsely dropped.
-            scheduleDl(MilliSeconds(0), EmtcSignalType::DL_PDSCH, 0, 0);
-            recordDrops(MilliSeconds(2), 0);
+            // Probe 0: DL unicast (MPDCCH + PDSCH) before any UL TX must NOT be falsely dropped.
+            scheduleMpdcch(MilliSeconds(0), 0, 2, 0);
+            scheduleDl(MilliSeconds(2), EmtcSignalType::DL_PDSCH, 2, 0);
+            recordDrops(MilliSeconds(4), 0);
 
             // Probe 1: Simultaneous UL [10, 11) and DL PDSCH [10, 11) -> conflict drop #1.
+            scheduleMpdcch(MilliSeconds(7), 7, 10, 1);
             scheduleUl(MilliSeconds(10), 10);
             scheduleDl(MilliSeconds(10), EmtcSignalType::DL_PDSCH, 10, 1);
             recordDrops(MilliSeconds(15), 1);
 
             // Probe 2: 0 ms UL->DL guard: UL [20, 21), DL PDSCH [21, 22) -> conflict drop #2.
+            scheduleMpdcch(MilliSeconds(17), 17, 21, 2);
             scheduleUl(MilliSeconds(20), 20);
             scheduleDl(MilliSeconds(21), EmtcSignalType::DL_PDSCH, 21, 2);
             recordDrops(MilliSeconds(25), 2);
@@ -1402,21 +1453,25 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
             recordDrops(MilliSeconds(35), 3);
 
             // Probe 4: Partial 0.5 ms UL->DL guard: UL [40, 41), DL PDSCH [41.5, 42.5) -> drop #4.
+            scheduleMpdcch(MilliSeconds(37), 37, 41, 4);
             scheduleUl(MilliSeconds(40), 40);
             scheduleDl(MilliSeconds(41) + MicroSeconds(500), EmtcSignalType::DL_PDSCH, 41, 4);
             recordDrops(MilliSeconds(45), 4);
 
             // Probe 5: Exact 1.0 ms UL->DL guard: UL [50, 51), DL PDSCH [52, 53) -> accepted.
+            scheduleMpdcch(MilliSeconds(47), 47, 52, 5);
             scheduleUl(MilliSeconds(50), 50);
             scheduleDl(MilliSeconds(52), EmtcSignalType::DL_PDSCH, 52, 5);
             recordDrops(MilliSeconds(55), 5);
 
             // Probe 6: Multi-rep UL [60, 62), DL PDSCH [62, 63) (0 ms guard) -> conflict drop #5.
+            scheduleMpdcch(MilliSeconds(57), 57, 62, 6);
             scheduleUl(MilliSeconds(60), 60, 2);
             scheduleDl(MilliSeconds(62), EmtcSignalType::DL_PDSCH, 62, 6);
             recordDrops(MilliSeconds(65), 6);
 
             // Probe 7: Multi-rep UL [70, 72), DL PDSCH [73, 74) (1 ms guard) -> accepted.
+            scheduleMpdcch(MilliSeconds(67), 67, 73, 7);
             scheduleUl(MilliSeconds(70), 70, 2);
             scheduleDl(MilliSeconds(73), EmtcSignalType::DL_PDSCH, 73, 7);
             recordDrops(MilliSeconds(78), 7);
@@ -1448,7 +1503,7 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
             NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[7],
                                   5u,
                                   "1 ms guard after 2-rep UL bundle must pass");
-            NS_TEST_EXPECT_MSG_EQ(decodedMpdcchCount,
+            NS_TEST_EXPECT_MSG_EQ(decodedMpdcchHarqProcs.count(3),
                                   0u,
                                   "Unicast DL MPDCCH during 1 ms UL->DL guard must not decode");
 
@@ -1489,6 +1544,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
 
             auto ul10 = rig.MakeUlGrant(10);
             auto ul20 = rig.MakeUlGrant(20);
+            Simulator::Schedule(MilliSeconds(6),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(6, 12, 1));
             Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ul10]() {
                 auto burst = CreateObject<PacketBurst>();
                 burst->AddPacket(Create<Packet>(ul10.tbsBytes));
@@ -1499,6 +1558,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                                 rig.enbDlSpec,
                                 rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 12, 1));
 
+            Simulator::Schedule(MilliSeconds(16),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(16, 23, 2));
             Simulator::Schedule(MilliSeconds(20), [phy = rig.uePhy, ul20]() {
                 auto burst = CreateObject<PacketBurst>();
                 burst->AddPacket(Create<Packet>(ul20.tbsBytes));
@@ -1548,6 +1611,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
 
             auto ul10 = rig.MakeUlGrant(10);
             auto ul20 = rig.MakeUlGrant(20);
+            Simulator::Schedule(MilliSeconds(7),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(7, 10, 1));
             Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ul10]() {
                 auto burst = CreateObject<PacketBurst>();
                 burst->AddPacket(Create<Packet>(ul10.tbsBytes));
@@ -1558,6 +1625,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                                 rig.enbDlSpec,
                                 rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 10, 1));
 
+            Simulator::Schedule(MilliSeconds(17),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(17, 21, 2));
             Simulator::Schedule(MilliSeconds(20), [phy = rig.uePhy, ul20]() {
                 auto burst = CreateObject<PacketBurst>();
                 burst->AddPacket(Create<Packet>(ul20.tbsBytes));
@@ -1666,18 +1737,34 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                 &rig,
                 &sendResults));
 
+            Simulator::Schedule(MilliSeconds(7),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(7, 10, 0));
             Simulator::Schedule(MilliSeconds(10),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
                                 rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 10, 0));
+            Simulator::Schedule(MilliSeconds(17),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(17, 20, 1));
             Simulator::Schedule(MilliSeconds(20),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
                                 rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 20, 1));
+            Simulator::Schedule(MilliSeconds(27),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(27, 30, 2));
             Simulator::Schedule(MilliSeconds(30) + MicroSeconds(20),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
                                 rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 30, 2));
+            Simulator::Schedule(MilliSeconds(37),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(37, 40, 3));
             Simulator::Schedule(MilliSeconds(40),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
@@ -1864,6 +1951,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                 &rig,
                 &sendOk));
 
+            Simulator::Schedule(MilliSeconds(7),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(7, 10, 0));
             Simulator::Schedule(MilliSeconds(10),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
@@ -1953,6 +2044,10 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
                 targetSf,
                 &sendOk));
 
+            Simulator::Schedule(nominalTxStart - MilliSeconds(4),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlMpdcchForPdsch(97, 100, 0));
             Simulator::Schedule(nominalTxStart - MilliSeconds(1),
                                 &EmtcSpectrumPhy::StartTx,
                                 rig.enbDlSpec,
@@ -5173,16 +5268,51 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
 
         // Stage 1 (t=20 ms): 24-PRB (288 REs, Cat-M2) DL_PDSCH R=1 -> per-RE RSRP = -90.0 dBm
         // (old wideband bug inflated this by +10*log10(288) = +24.59 dB to -65.41 dBm).
+        Simulator::Schedule(MilliSeconds(17), [&, prbs6]() {
+            auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+            dci->grant.rnti = kRnti;
+            dci->grant.direction = EmtcDirection::DOWNLINK;
+            dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+            dci->grant.harqProcessId = 1;
+            dci->grant.ndi = true;
+            dci->grant.mcs = 0;
+            dci->grant.tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                          24,
+                                                          EmtcUeCategory::CAT_M2,
+                                                          EmtcCeMode::CE_MODE_A,
+                                                          EmtcDirection::DOWNLINK);
+            dci->grant.startNarrowband = 0;
+            dci->grant.mpdcchStartNarrowband = 0;
+            dci->grant.numNarrowbands = 4;
+            dci->grant.numPrbs = 24;
+            dci->grant.mpdcchRepetitions = 1;
+            dci->grant.dataRepetitions = 1;
+            dci->grant.mpdcchStartAbsSf = 17;
+            dci->grant.mpdcchEndAbsSf = 17;
+            dci->grant.dataStartAbsSf = 20;
+            dci->grant.dataEndAbsSf = 20;
+            auto sig = makeSignal(EmtcSignalType::DL_MPDCCH,
+                                  prbs6,
+                                  std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                  17,
+                                  0,
+                                  1,
+                                  dci);
+            sig->harqProcessId = 1;
+            rig.enbDlSpec->StartTx(sig);
+        });
         Simulator::Schedule(MilliSeconds(20), [&, prbs24]() {
             auto ta = Create<EmtcTaCommandMessage>();
             ta->rnti = kRnti;
-            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
-                                              prbs24,
-                                              std::vector<double>(prbs24.size(), kPerReTxDbm),
-                                              20,
-                                              0,
-                                              1,
-                                              ta));
+            auto sig = makeSignal(EmtcSignalType::DL_PDSCH,
+                                  prbs24,
+                                  std::vector<double>(prbs24.size(), kPerReTxDbm),
+                                  20,
+                                  0,
+                                  1,
+                                  ta);
+            sig->harqProcessId = 1;
+            rig.enbDlSpec->StartTx(sig);
         });
         Simulator::Schedule(MilliSeconds(22), [&]() {
             sampledLastRsrp[1] = rig.uePhy->GetLastRsrpDbm();
@@ -5190,22 +5320,58 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
 
         // Stage 2 (t=30 ms): 1-PRB (12 REs) DL_PDSCH R=1 -> per-RE RSRP = -90.0 dBm
         // (old wideband bug inflated this by +10*log10(12) = +10.79 dB to -79.21 dBm).
+        Simulator::Schedule(MilliSeconds(27), [&, prbs6]() {
+            auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+            dci->grant.rnti = kRnti;
+            dci->grant.direction = EmtcDirection::DOWNLINK;
+            dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+            dci->grant.harqProcessId = 2;
+            dci->grant.ndi = true;
+            dci->grant.mcs = 0;
+            dci->grant.tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                          1,
+                                                          EmtcUeCategory::CAT_M1,
+                                                          EmtcCeMode::CE_MODE_A,
+                                                          EmtcDirection::DOWNLINK);
+            dci->grant.startNarrowband = 0;
+            dci->grant.mpdcchStartNarrowband = 0;
+            dci->grant.numNarrowbands = 1;
+            dci->grant.numPrbs = 1;
+            dci->grant.mpdcchRepetitions = 1;
+            dci->grant.dataRepetitions = 1;
+            dci->grant.mpdcchStartAbsSf = 27;
+            dci->grant.mpdcchEndAbsSf = 27;
+            dci->grant.dataStartAbsSf = 30;
+            dci->grant.dataEndAbsSf = 30;
+            auto sig = makeSignal(EmtcSignalType::DL_MPDCCH,
+                                  prbs6,
+                                  std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                  27,
+                                  0,
+                                  1,
+                                  dci);
+            sig->harqProcessId = 2;
+            rig.enbDlSpec->StartTx(sig);
+        });
         Simulator::Schedule(MilliSeconds(30), [&, prbs1]() {
             auto ta = Create<EmtcTaCommandMessage>();
             ta->rnti = kRnti;
-            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
-                                              prbs1,
-                                              std::vector<double>(prbs1.size(), kPerReTxDbm),
-                                              30,
-                                              0,
-                                              1,
-                                              ta));
+            auto sig = makeSignal(EmtcSignalType::DL_PDSCH,
+                                  prbs1,
+                                  std::vector<double>(prbs1.size(), kPerReTxDbm),
+                                  30,
+                                  0,
+                                  1,
+                                  ta);
+            sig->harqProcessId = 2;
+            rig.enbDlSpec->StartTx(sig);
         });
         Simulator::Schedule(MilliSeconds(32), [&]() {
             sampledLastRsrp[2] = rig.uePhy->GetLastRsrpDbm();
         });
 
-        // Stage 3 (t=40..43 ms): 6-PRB DL_MPDCCH R=4 -> avgRsrpDbm in DlCtrlRxCb = -90.0 dBm.
+        // Stage 3 (t=40..43 ms): 6-PRB DL_MPDCCH R=4 -> avgRsrpDbm in DlCtrlRxCb = -90.0 dBm,
+        // also carrying the DL DCI that schedules Stage 4 (24-PRB DL_PDSCH R=4 at t=50..53 ms).
         for (uint16_t r = 0; r < 4; ++r)
         {
             Simulator::Schedule(MilliSeconds(40 + r), [&, prbs6, r]() {
@@ -5214,15 +5380,37 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                 {
                     auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
                     dci->grant.rnti = kRnti;
+                    dci->grant.direction = EmtcDirection::DOWNLINK;
+                    dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+                    dci->grant.harqProcessId = 4;
+                    dci->grant.ndi = true;
+                    dci->grant.mcs = 0;
+                    dci->grant.tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                                  24,
+                                                                  EmtcUeCategory::CAT_M2,
+                                                                  EmtcCeMode::CE_MODE_A,
+                                                                  EmtcDirection::DOWNLINK);
+                    dci->grant.startNarrowband = 0;
+                    dci->grant.mpdcchStartNarrowband = 0;
+                    dci->grant.numNarrowbands = 4;
+                    dci->grant.numPrbs = 24;
+                    dci->grant.mpdcchRepetitions = 4;
+                    dci->grant.dataRepetitions = 4;
+                    dci->grant.mpdcchStartAbsSf = 40;
+                    dci->grant.mpdcchEndAbsSf = 43;
+                    dci->grant.dataStartAbsSf = 50;
+                    dci->grant.dataEndAbsSf = 53;
                     msg = dci;
                 }
-                rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_MPDCCH,
-                                                  prbs6,
-                                                  std::vector<double>(prbs6.size(), kPerReTxDbm),
-                                                  40,
-                                                  r,
-                                                  4,
-                                                  msg));
+                auto sig = makeSignal(EmtcSignalType::DL_MPDCCH,
+                                      prbs6,
+                                      std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                      40,
+                                      r,
+                                      4,
+                                      msg);
+                sig->harqProcessId = 4;
+                rig.enbDlSpec->StartTx(sig);
             });
         }
         Simulator::Schedule(MilliSeconds(46), [&]() {
@@ -5240,13 +5428,15 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                     ta->rnti = kRnti;
                     msg = ta;
                 }
-                rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
-                                                  prbs24,
-                                                  std::vector<double>(prbs24.size(), kPerReTxDbm),
-                                                  50,
-                                                  r,
-                                                  4,
-                                                  msg));
+                auto sig = makeSignal(EmtcSignalType::DL_PDSCH,
+                                      prbs24,
+                                      std::vector<double>(prbs24.size(), kPerReTxDbm),
+                                      50,
+                                      r,
+                                      4,
+                                      msg);
+                sig->harqProcessId = 4;
+                rig.enbDlSpec->StartTx(sig);
             });
         }
         Simulator::Schedule(MilliSeconds(56), [&]() {
@@ -5322,17 +5512,29 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                                       stageNames[i] << " (GetLastRsrpDbm)");
         }
 
-        NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
-                              7u,
-                              "All 7 isolated DL control/broadcast stages must deliver DlCtrlRxCb");
-        if (dlCtrls.size() == 7u)
+        const std::array<double, 9> expectedCtrlRsrps = {
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            expectedLinearAvgRsrpDbm,
+            kExpectedRsrpDbm - 20.0,
+        };
+        NS_TEST_EXPECT_MSG_EQ(
+            dlCtrls.size(),
+            9u,
+            "All 7 isolated stages plus 2 scheduling MPDCCH DCIs must deliver DlCtrlRxCb");
+        if (dlCtrls.size() == 9u)
         {
-            for (std::size_t i = 0; i < 7u; ++i)
+            for (std::size_t i = 0; i < 9u; ++i)
             {
                 NS_TEST_EXPECT_MSG_EQ_TOL(dlCtrls[i].rsrpDbm,
-                                          expectedRsrps[i],
+                                          expectedCtrlRsrps[i],
                                           1e-3,
-                                          stageNames[i] << " (DlCtrlRxCallback rsrpDbm)");
+                                          "Stage event #" << i << " (DlCtrlRxCallback rsrpDbm)");
             }
         }
     }
@@ -5540,15 +5742,31 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                 rsrpSamples[0] = rig.uePhy->GetLastRsrpDbm();
             });
 
-            // DL 1 (t=20..23 ms): SendMpdcchDci() R=4 hopping NB 1 -> NB 2 -> 6 PRBs each.
+            // DL 1 (t=20..23 ms): SendMpdcchDci() R=4 hopping NB 1 -> NB 2 -> 6 PRBs each,
+            // scheduling DL 2 (t=30 ms, 6 PRBs on NB 0).
             Simulator::Schedule(MilliSeconds(20) + MicroSeconds(100), [&]() {
                 auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
                 dci->grant.rnti = kRnti;
-                dci->grant.startNarrowband = 1;
+                dci->grant.direction = EmtcDirection::DOWNLINK;
+                dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+                dci->grant.harqProcessId = 2;
+                dci->grant.ndi = true;
+                dci->grant.mcs = 0;
+                dci->grant.tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                              6,
+                                                              EmtcUeCategory::CAT_M1,
+                                                              EmtcCeMode::CE_MODE_A,
+                                                              EmtcDirection::DOWNLINK);
+                dci->grant.startNarrowband = 0;
                 dci->grant.mpdcchStartNarrowband = 1;
+                dci->grant.numNarrowbands = 1;
+                dci->grant.numPrbs = 6;
                 dci->grant.mpdcchRepetitions = 4;
                 dci->grant.mpdcchStartAbsSf = 20;
                 dci->grant.mpdcchEndAbsSf = 23;
+                dci->grant.dataRepetitions = 1;
+                dci->grant.dataStartAbsSf = 30;
+                dci->grant.dataEndAbsSf = 30;
                 dci->grant.freqHoppingEnabled = true;
                 dci->grant.hopIntervalSubframes = 2;
                 dci->grant.hopOffsetNbs = 1;
@@ -5561,13 +5779,47 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
             auto scheduleDlPdsch = [&](uint64_t startSf,
                                        uint8_t numNbs,
                                        uint8_t numPrbs,
+                                       uint8_t harqId,
+                                       bool sendDci,
                                        std::size_t sampleIdx) {
+                if (sendDci)
+                {
+                    Simulator::Schedule(MilliSeconds(startSf - 3) + MicroSeconds(100),
+                                        [&, startSf, numNbs, numPrbs, harqId]() {
+                        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                        dci->grant.rnti = kRnti;
+                        dci->grant.direction = EmtcDirection::DOWNLINK;
+                        dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+                        dci->grant.harqProcessId = harqId;
+                        dci->grant.ndi = true;
+                        dci->grant.mcs = 0;
+                        dci->grant.tbsBytes = EmtcCommon::GetTbsBytes(
+                            0,
+                            numPrbs,
+                            (numNbs > 1) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1,
+                            EmtcCeMode::CE_MODE_A,
+                            EmtcDirection::DOWNLINK);
+                        dci->grant.startNarrowband = 0;
+                        dci->grant.mpdcchStartNarrowband = 0;
+                        dci->grant.numNarrowbands = numNbs;
+                        dci->grant.numPrbs = numPrbs;
+                        dci->grant.mpdcchRepetitions = 1;
+                        dci->grant.mpdcchStartAbsSf = startSf - 3;
+                        dci->grant.mpdcchEndAbsSf = startSf - 3;
+                        dci->grant.dataRepetitions = 1;
+                        dci->grant.dataStartAbsSf = startSf;
+                        dci->grant.dataEndAbsSf = startSf;
+                        rig.enbPhy->SendMpdcchDci(dci);
+                    });
+                }
                 Simulator::Schedule(MilliSeconds(startSf) + MicroSeconds(100),
-                                    [&, startSf, numNbs, numPrbs]() {
+                                    [&, startSf, numNbs, numPrbs, harqId]() {
                     EmtcSchedulingGrant g;
                     g.rnti = kRnti;
                     g.direction = EmtcDirection::DOWNLINK;
                     g.ceMode = EmtcCeMode::CE_MODE_A;
+                    g.harqProcessId = harqId;
+                    g.ndi = true;
                     g.startNarrowband = 0;
                     g.numNarrowbands = numNbs;
                     g.numPrbs = numPrbs;
@@ -5590,15 +5842,15 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                 });
             };
 
-            // DL 2 (t=30 ms): Cat-M1 6-PRB DL_PDSCH.
-            scheduleDlPdsch(30, 1, 6, 2);
-            // DL 3 (t=40 ms): Partial 1-PRB DL_PDSCH.
-            scheduleDlPdsch(40, 1, 1, 3);
-            // DL 4 (t=50 ms): Partial 3-PRB DL_PDSCH.
-            scheduleDlPdsch(50, 1, 3, 4);
-            // DL 5 (t=60 ms): Cat-M2 24-PRB (4-NB) DL_PDSCH.
-            scheduleDlPdsch(60, 4, 24, 5);
-            // DL 6 (t=70 ms): SendDlControl() -> 6-PRB control PDSCH.
+            // DL 2 (t=30 ms): Cat-M1 6-PRB DL_PDSCH (scheduled by DL 1 MPDCCH R=4).
+            scheduleDlPdsch(30, 1, 6, 2, false, 2);
+            // DL 3 (t=40 ms): Partial 1-PRB DL_PDSCH (with scheduling MPDCCH at t=37 ms).
+            scheduleDlPdsch(40, 1, 1, 3, true, 3);
+            // DL 4 (t=50 ms): Partial 3-PRB DL_PDSCH (with scheduling MPDCCH at t=47 ms).
+            scheduleDlPdsch(50, 1, 3, 4, true, 4);
+            // DL 5 (t=60 ms): Cat-M2 24-PRB (4-NB) DL_PDSCH (with scheduling MPDCCH at t=57 ms).
+            scheduleDlPdsch(60, 4, 24, 5, true, 5);
+            // DL 6 (t=70 ms): SendDlControl() -> 6-PRB standalone control (no MPDCCH DCI).
             Simulator::Schedule(MilliSeconds(70) + MicroSeconds(100), [&]() {
                 auto ta = Create<EmtcTaCommandMessage>();
                 ta->rnti = kRnti;
@@ -5657,18 +5909,20 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
             Simulator::Stop(MilliSeconds(120));
             Simulator::Run();
 
-            // Expect 1 SIB + 4 MPDCCH reps + 4 PDSCH + 1 DlControl = 10 DL TXs.
-            NS_TEST_EXPECT_MSG_EQ(dlTxs.size(),
-                                  10u,
-                                  "2a: Expected 10 DL transmissions (1 SIB + 4 MPDCCH + 4 PDSCH + 1 ctrl)");
+            // Expect 1 SIB + 4 MPDCCH reps + 1 PDSCH + 3*(1 MPDCCH + 1 PDSCH) + 1 DlControl = 13 DL TXs.
+            NS_TEST_EXPECT_MSG_EQ(
+                dlTxs.size(),
+                13u,
+                "2a: Expected 13 DL transmissions (1 SIB + 7 MPDCCH + 4 PDSCH + 1 ctrl)");
 
             const double expectedDlPsd =
                 EmtcCommon::DbmToWatts(kEnbTxDbm) / (static_cast<double>(kPrbs25) * EMTC_PRB_BANDWIDTH_HZ);
-            const std::array<uint16_t, 10> expectedDlPrbCounts = {6, 6, 6, 6, 6, 6, 1, 3, 24, 6};
+            const std::array<uint16_t, 13> expectedDlPrbCounts =
+                {6, 6, 6, 6, 6, 6, 6, 1, 6, 3, 6, 24, 6};
 
-            if (dlTxs.size() == 10u)
+            if (dlTxs.size() == 13u)
             {
-                for (std::size_t i = 0; i < 10u; ++i)
+                for (std::size_t i = 0; i < 13u; ++i)
                 {
                     NS_TEST_EXPECT_MSG_EQ(dlTxs[i].activePrbs.size(),
                                           static_cast<std::size_t>(expectedDlPrbCounts[i]),
@@ -5698,9 +5952,10 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
                                           "2a: Combined eNB->UE RSRP must be allocation-invariant at stage "
                                               << i);
             }
-            NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
-                                  8u,
-                                  "2a: Expected 8 DL control callbacks (SIB1+SIB31 + MPDCCH + 5 PDSCH)");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlCtrls.size(),
+                11u,
+                "2a: Expected 11 DL control callbacks (SIB1+SIB31 + 4 MPDCCH + 4 PDSCH + 1 ctrl)");
             for (std::size_t i = 0; i < dlCtrls.size(); ++i)
             {
                 NS_TEST_EXPECT_MSG_EQ_TOL(dlCtrls[i].rsrpDbm,
@@ -6579,15 +6834,39 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
 
         CeRachRig rig(ueSpecs, enbEpreDbm, &ulTxs);
 
-        // UE 1 (index 1, Cat-M2 @ -115.0 dBm): receive a 24-PRB Cat-M2 DL_PDSCH at t=65 ms
-        // prior to RACH at t=70 ms to prove wideband 24-PRB RX does not skew CE1 into CE0.
-        Simulator::Schedule(MilliSeconds(65) + MicroSeconds(100), [&]() {
-            constexpr uint16_t kCatM2ProbeRnti = 400;
+        // UE 1 (index 1, Cat-M2 @ -115.0 dBm): receive a scheduled 24-PRB Cat-M2 DL_PDSCH at
+        // t=65 ms prior to RACH at t=70 ms to prove wideband 24-PRB RX does not skew CE1 into CE0.
+        constexpr uint16_t kCatM2ProbeRnti = 400;
+        Simulator::Schedule(MilliSeconds(62) + MicroSeconds(100), [&]() {
             rig.uePhys[1]->SetRnti(kCatM2ProbeRnti);
+            auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+            dci->grant.rnti = kCatM2ProbeRnti;
+            dci->grant.direction = EmtcDirection::DOWNLINK;
+            dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+            dci->grant.harqProcessId = 1;
+            dci->grant.ndi = true;
+            dci->grant.startNarrowband = 0;
+            dci->grant.mpdcchStartNarrowband = 0;
+            dci->grant.numNarrowbands = 4;
+            dci->grant.numPrbs = 24;
+            dci->grant.mcs = 0;
+            dci->grant.tbsBytes = 81;
+            dci->grant.mpdcchRepetitions = 1;
+            dci->grant.mpdcchStartAbsSf = 62;
+            dci->grant.mpdcchEndAbsSf = 62;
+            dci->grant.dataRepetitions = 1;
+            dci->grant.dataStartAbsSf = 65;
+            dci->grant.dataEndAbsSf = 65;
+            dci->grant.harqFeedbackEnabled = false;
+            rig.enbPhy->SendMpdcchDci(dci);
+        });
+        Simulator::Schedule(MilliSeconds(65) + MicroSeconds(100), [&]() {
             EmtcSchedulingGrant g;
             g.rnti = kCatM2ProbeRnti;
             g.direction = EmtcDirection::DOWNLINK;
             g.ceMode = EmtcCeMode::CE_MODE_A;
+            g.harqProcessId = 1;
+            g.ndi = true;
             g.startNarrowband = 0;
             g.numNarrowbands = 4;
             g.numPrbs = 24;
@@ -6596,6 +6875,7 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
             g.dataRepetitions = 1;
             g.dataStartAbsSf = 65;
             g.dataEndAbsSf = 65;
+            g.harqFeedbackEnabled = false;
             rig.enbPhy->SendDlData(g, nullptr);
         });
 
@@ -6730,6 +7010,1586 @@ class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 / TS 36.321 link-level DL control/data semantics:
+ *        (1) SIB1-BR / SIB31 DL_BROADCAST error-model gating and no out-of-band SIB31 injection
+ *            in EmtcHelper::AttachViaRach,
+ *        (2) PDSCH decoding, HARQ soft-combining, and RLC delivery gated on decoded MPDCCH DCI,
+ *        (3) Isolation of EmtcEnbPhy::SendDlControl (TA Command, Paging) from UE HARQ process 0
+ *            RX soft buffer and EmtcUeMac active DL grant / PUCCH HARQ feedback state.
+ */
+class EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase : public TestCase
+{
+  public:
+    EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase()
+        : TestCase("eMTC SIB1-BR and SIB31 BLER, MPDCCH-gated PDSCH, and SendDlControl HARQ 0 isolation")
+    {
+    }
+
+  private:
+    static constexpr double kDlFreqHz = 1.8e9;         ///< Downlink carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9;        ///< Uplink carrier frequency (Hz)
+    static constexpr uint16_t kCellId = 1;             ///< Serving cell ID
+    static constexpr uint16_t kSystemPrbs = 25;        ///< 5 MHz (25 PRB / 4 NB) carrier
+    static constexpr double kEnbTxDbm = 43.0;          ///< Rated eNB carrier TX power (dBm)
+    static constexpr double kUeTxDbm = 23.0;           ///< Power Class 3 UE TX power (dBm)
+    static constexpr double kUeNoiseFigureDb = 7.0;    ///< UE receiver noise figure (dB)
+    static constexpr uint16_t kRnti = 1;               ///< UE C-RNTI
+    static constexpr uint64_t kImsi = 1001;            ///< UE IMSI
+
+    /**
+     * @brief Compute deterministic DL pathloss (dB) producing a target raw per-RE SNR (dB)
+     *        at 0 dBi antennas and 0 dB ExtraRxLossDb.
+     *
+     * @param targetSnrDb Desired per-RE SNR in dB.
+     * @return Required DL pathloss in dB.
+     */
+    static double ComputePathlossForTargetSnrDb(double targetSnrDb)
+    {
+        const double enbEpreDbm =
+            kEnbTxDbm - 10.0 * std::log10(static_cast<double>(kSystemPrbs) * 12.0);
+        const double ueNoisePerReDbm = EMTC_THERMAL_NOISE_DBM_PER_HZ +
+                                       10.0 * std::log10(EMTC_SUBCARRIER_SPACING_HZ) +
+                                       kUeNoiseFigureDb;
+        return enbEpreDbm - (ueNoisePerReDbm + targetSnrDb);
+    }
+
+    /**
+     * @brief Build a Cat-M1 CE Mode A DL scheduling grant for unit-level PHY/MAC tests.
+     *
+     * @param harqProcId HARQ process ID.
+     * @param ndi New Data Indicator flag.
+     * @param mcs MCS index.
+     * @param mpdcchStartSf MPDCCH start subframe.
+     * @param dataStartSf PDSCH start subframe.
+     * @param dataReps PDSCH repetition count.
+     * @param fbAbsSf Expected PUCCH HARQ feedback subframe.
+     * @param fbEnabled Whether HARQ feedback is enabled.
+     * @return Populated EmtcSchedulingGrant.
+     */
+    static EmtcSchedulingGrant MakeDlGrant(uint8_t harqProcId,
+                                           bool ndi,
+                                           uint8_t mcs,
+                                           uint64_t mpdcchStartSf,
+                                           uint64_t dataStartSf,
+                                           uint16_t dataReps = 1,
+                                           uint64_t fbAbsSf = 0,
+                                           bool fbEnabled = true)
+    {
+        EmtcSchedulingGrant g;
+        g.rnti = kRnti;
+        g.direction = EmtcDirection::DOWNLINK;
+        g.ceMode = EmtcCeMode::CE_MODE_A;
+        g.harqProcessId = harqProcId;
+        g.ndi = ndi;
+        g.mcs = mcs;
+        g.tbsBytes = EmtcCommon::GetTbsBytes(mcs,
+                                             EMTC_PRBS_PER_NARROWBAND,
+                                             EmtcUeCategory::CAT_M1,
+                                             EmtcCeMode::CE_MODE_A,
+                                             EmtcDirection::DOWNLINK);
+        g.startNarrowband = 0;
+        g.mpdcchStartNarrowband = 0;
+        g.numNarrowbands = 1;
+        g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+        g.mpdcchRepetitions = 1;
+        g.dataRepetitions = dataReps;
+        g.pucchRepetitions = 1;
+        g.mpdcchStartAbsSf = mpdcchStartSf;
+        g.mpdcchEndAbsSf = mpdcchStartSf;
+        g.dataStartAbsSf = dataStartSf;
+        g.dataEndAbsSf = dataStartSf + dataReps - 1;
+        g.harqFeedbackAbsSf = (fbAbsSf > 0) ? fbAbsSf : (g.dataEndAbsSf + 4);
+        g.harqFeedbackEnabled = fbEnabled;
+        return g;
+    }
+
+    /**
+     * @brief Captured UE PHY DL data decode callback event.
+     */
+    struct DlDataEvent
+    {
+        Time rxTime;                ///< Event timestamp
+        uint8_t harqProcId{0};      ///< HARQ process ID
+        bool decodedOk{false};      ///< Decode result
+        uint32_t totalBytes{0};     ///< Sum of packet sizes in delivered burst
+        double combinedSinrDb{0.0}; ///< Combined SINR reported by UE PHY (dB)
+        double bler{0.0};           ///< Computed BLER
+    };
+
+    /**
+     * @brief Captured UE PHY DlPhyRx trace event.
+     */
+    struct DlPhyTraceEvent
+    {
+        Time rxTime;                ///< Trace timestamp
+        uint16_t rnti{0};           ///< Target RNTI
+        uint8_t mcs{0};             ///< MCS index
+        double combinedSinrDb{0.0}; ///< Combined SINR (dB)
+        bool decodedOk{false};      ///< Decode result
+    };
+
+    /**
+     * @brief Captured UE PHY DL control callback event.
+     */
+    struct DlCtrlEvent
+    {
+        Time rxTime; ///< Event timestamp
+        EmtcControlMessage::MessageType msgType{
+            EmtcControlMessage::MessageType::SIB1_BR}; ///< Control message type
+        double rsrpDbm{-200.0};                        ///< Reported DL RSRP (dBm)
+        double sinrDb{-200.0};                         ///< Reported DL SINR (dB)
+    };
+
+    /**
+     * @brief Captured UL PUCCH HARQ feedback message from UL SpectrumChannel::TxSigParams.
+     */
+    struct UlHarqFbEvent
+    {
+        Time txTime;           ///< Transmission start time
+        uint16_t rnti{0};      ///< Reporting UE RNTI
+        uint8_t harqProcId{0}; ///< HARQ process ID
+        bool ack{false};       ///< True = ACK, false = NACK
+    };
+
+    /**
+     * @brief Trace sink extracting HARQ_FEEDBACK messages from UL SpectrumChannel::TxSigParams.
+     *
+     * @param out Destination capture vector.
+     * @param baseParams Transmitted SpectrumSignalParameters.
+     */
+    static void CaptureUlHarqFb(std::vector<UlHarqFbEvent>* out,
+                                Ptr<SpectrumSignalParameters> baseParams)
+    {
+        if (!out || !baseParams)
+        {
+            return;
+        }
+        auto params = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!params)
+        {
+            return;
+        }
+        for (const auto& msg : params->ctrlMsgList)
+        {
+            if (msg && msg->GetMessageType() == EmtcControlMessage::MessageType::HARQ_FEEDBACK)
+            {
+                auto fb = DynamicCast<EmtcHarqFeedbackMessage>(msg);
+                if (fb)
+                {
+                    out->push_back(
+                        UlHarqFbEvent{Simulator::Now(), fb->rnti, fb->harqProcessId, fb->ack});
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Deterministic PHY-only eNB-UE rig with DL HARQ entity and RAII teardown.
+     */
+    struct PhyTestRig
+    {
+        Ptr<Node> enbNode;                             ///< eNB node
+        Ptr<Node> ueNode;                              ///< UE node
+        Ptr<MultiModelSpectrumChannel> dlCh;           ///< Downlink spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulCh;           ///< Uplink spectrum channel
+        Ptr<EmtcSpectrumPhy> enbDlSpec;                ///< eNB DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> enbUlSpec;                ///< eNB UL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> ueDlSpec;                 ///< UE DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> ueUlSpec;                 ///< UE UL SpectrumPhy
+        Ptr<EmtcEnbPhy> enbPhy;                        ///< eNB PHY
+        Ptr<EmtcUePhy> uePhy;                          ///< UE PHY under test
+        Ptr<EmtcHarqEntity> ueDlHarq;                  ///< UE DL HARQ entity
+        Callback<void, uint16_t, uint16_t, uint8_t, uint16_t, double, double, bool>
+            dlPhyTraceCb;                              ///< DlPhyRx trace hook
+
+        /**
+         * @brief Construct a deterministic PHY rig at @p baseSnrDb baseline raw DL SNR.
+         *
+         * @param baseSnrDb Baseline per-RE raw DL SNR in dB (at ExtraRxLossDb = 0).
+         * @param dataOut Optional capture vector for DlDataRxCallback events.
+         * @param ctrlOut Optional capture vector for DlCtrlRxCallback events.
+         * @param traceOut Optional capture vector for DlPhyRx trace events.
+         * @param stopEnbClock If true, stops the eNB subframe clock after Initialize().
+         */
+        PhyTestRig(double baseSnrDb,
+                   std::vector<DlDataEvent>* dataOut,
+                   std::vector<DlCtrlEvent>* ctrlOut,
+                   std::vector<DlPhyTraceEvent>* traceOut,
+                   bool stopEnbClock = false)
+        {
+            enbNode = CreateObject<Node>();
+            ueNode = CreateObject<Node>();
+
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(100.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNode);
+            mob.Install(ueNode);
+
+            Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+            Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+            const double lossDb = ComputePathlossForTargetSnrDb(baseSnrDb);
+            auto makeCh = [enbMob, ueMob, lossDb]() {
+                auto ch = CreateObject<MultiModelSpectrumChannel>();
+                auto loss = CreateObject<MatrixPropagationLossModel>();
+                loss->SetDefaultLoss(lossDb);
+                loss->SetLoss(enbMob, ueMob, lossDb, true);
+                ch->AddPropagationLossModel(loss);
+                return ch;
+            };
+            dlCh = makeCh();
+            ulCh = makeCh();
+
+            auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                auto spec = CreateObject<EmtcSpectrumPhy>();
+                auto ant = CreateObject<IsotropicAntennaModel>();
+                ant->SetAttribute("Gain", DoubleValue(0.0));
+                spec->SetMobility(m);
+                spec->SetChannel(ch);
+                spec->SetAntenna(ant);
+                return spec;
+            };
+
+            enbDlSpec = makeSpec(enbMob, dlCh);
+            enbUlSpec = makeSpec(enbMob, ulCh);
+            ueDlSpec = makeSpec(ueMob, dlCh);
+            ueUlSpec = makeSpec(ueMob, ulCh);
+
+            enbPhy = CreateObject<EmtcEnbPhy>();
+            enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+            enbPhy->SetCellId(kCellId);
+            enbPhy->SetTxPowerDbm(kEnbTxDbm);
+            enbPhy->SetNoiseFigureDb(5.0);
+            enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+            enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+            enbPhy->GetErrorModel()->AssignStreams(910);
+
+            ueDlHarq = CreateObject<EmtcHarqEntity>();
+            ueDlHarq->Configure(8, 3, true);
+
+            uePhy = CreateObject<EmtcUePhy>();
+            uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+            uePhy->SetCellId(kCellId);
+            uePhy->SetImsi(kImsi);
+            uePhy->SetRnti(kRnti);
+            uePhy->SetUeCategory(EmtcUeCategory::CAT_M1);
+            uePhy->SetDuplexMode(EmtcDuplexMode::HD_FDD);
+            uePhy->SetTxPowerDbm(kUeTxDbm);
+            uePhy->SetNoiseFigureDb(kUeNoiseFigureDb);
+            uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+            uePhy->SetServingEnbMobility(enbMob);
+            uePhy->SetDlHarqEntity(ueDlHarq);
+            uePhy->GetErrorModel()->AssignStreams(920);
+
+            if (dataOut)
+            {
+                uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](std::vector<DlDataEvent>* out,
+                        uint8_t harqProcId,
+                        bool decodedOk,
+                        Ptr<PacketBurst> burst,
+                        double combinedSinrDb,
+                        double bler,
+                        uint16_t /*reps*/) {
+                        uint32_t bytes = 0;
+                        if (burst)
+                        {
+                            for (auto it = burst->Begin(); it != burst->End(); ++it)
+                            {
+                                bytes += (*it)->GetSize();
+                            }
+                        }
+                        out->push_back(DlDataEvent{Simulator::Now(),
+                                                   harqProcId,
+                                                   decodedOk,
+                                                   bytes,
+                                                   combinedSinrDb,
+                                                   bler});
+                    },
+                    dataOut));
+            }
+            if (ctrlOut)
+            {
+                uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                    +[](std::vector<DlCtrlEvent>* out,
+                        Ptr<EmtcControlMessage> msg,
+                        double rsrpDbm,
+                        double sinrDb) {
+                        if (msg)
+                        {
+                            out->push_back(DlCtrlEvent{Simulator::Now(),
+                                                       msg->GetMessageType(),
+                                                       rsrpDbm,
+                                                       sinrDb});
+                        }
+                    },
+                    ctrlOut));
+            }
+            if (traceOut)
+            {
+                dlPhyTraceCb = MakeBoundCallback(
+                    +[](std::vector<DlPhyTraceEvent>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t rnti,
+                        uint8_t mcs,
+                        uint16_t /*reps*/,
+                        double combinedSinrDb,
+                        double /*bler*/,
+                        bool ok) {
+                        out->push_back(
+                            DlPhyTraceEvent{Simulator::Now(), rnti, mcs, combinedSinrDb, ok});
+                    },
+                    traceOut);
+                uePhy->TraceConnectWithoutContext("DlPhyRx", dlPhyTraceCb);
+            }
+
+            dlCh->AddRx(ueDlSpec);
+            ulCh->AddRx(enbUlSpec);
+
+            enbPhy->Initialize();
+            if (stopEnbClock)
+            {
+                enbPhy->Stop();
+            }
+            uePhy->Initialize();
+        }
+
+        ~PhyTestRig()
+        {
+            if (uePhy && !dlPhyTraceCb.IsNull())
+            {
+                uePhy->TraceDisconnectWithoutContext("DlPhyRx", dlPhyTraceCb);
+            }
+            for (auto* obj : {static_cast<Object*>(PeekPointer(uePhy)),
+                              static_cast<Object*>(PeekPointer(enbPhy)),
+                              static_cast<Object*>(PeekPointer(ueDlHarq)),
+                              static_cast<Object*>(PeekPointer(enbDlSpec)),
+                              static_cast<Object*>(PeekPointer(enbUlSpec)),
+                              static_cast<Object*>(PeekPointer(ueDlSpec)),
+                              static_cast<Object*>(PeekPointer(ueUlSpec)),
+                              static_cast<Object*>(PeekPointer(dlCh)),
+                              static_cast<Object*>(PeekPointer(ulCh))})
+            {
+                if (obj)
+                {
+                    obj->Dispose();
+                }
+            }
+            uePhy = nullptr;
+            enbPhy = nullptr;
+            ueDlHarq = nullptr;
+            enbDlSpec = nullptr;
+            enbUlSpec = nullptr;
+            ueDlSpec = nullptr;
+            ueUlSpec = nullptr;
+            dlCh = nullptr;
+            ulCh = nullptr;
+            enbNode = nullptr;
+            ueNode = nullptr;
+            Simulator::Destroy();
+        }
+
+        PhyTestRig(const PhyTestRig&) = delete;
+        PhyTestRig& operator=(const PhyTestRig&) = delete;
+    };
+
+    /**
+     * @brief Full eNB+UE PHY/MAC/RLC/HARQ rig with UL HARQ-feedback capture and RAII teardown.
+     */
+    struct MacPhyTestRig
+    {
+        Ptr<Node> enbNode;                                         ///< eNB node
+        Ptr<Node> ueNode;                                          ///< UE node
+        Ptr<MultiModelSpectrumChannel> dlCh;                       ///< Downlink spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulCh;                       ///< Uplink spectrum channel
+        Ptr<EmtcSpectrumPhy> enbDlSpec;                            ///< eNB DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> enbUlSpec;                            ///< eNB UL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> ueDlSpec;                             ///< UE DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> ueUlSpec;                             ///< UE UL SpectrumPhy
+        Ptr<EmtcEnbPhy> enbPhy;                                    ///< eNB PHY
+        Ptr<EmtcEnbMac> enbMac;                                    ///< eNB MAC
+        Ptr<EmtcUePhy> uePhy;                                      ///< UE PHY
+        Ptr<EmtcUeMac> ueMac;                                      ///< UE MAC
+        Ptr<EmtcHarqEntity> ueDlHarq;                              ///< UE DL HARQ entity
+        Ptr<EmtcRlc> enbDlRlc;                                     ///< eNB DL RLC
+        Ptr<EmtcRlc> enbUlRlc;                                     ///< eNB UL RLC
+        Ptr<EmtcRlc> ueDlRlc;                                      ///< UE DL RLC
+        Ptr<EmtcRlc> ueUlRlc;                                      ///< UE UL RLC
+        Callback<void, Ptr<SpectrumSignalParameters>> ulTraceCb;   ///< UL TxSigParams hook
+
+        /**
+         * @brief Construct a connected 1-UE eNB+UE MAC/RLC/PHY test topology.
+         *
+         * @param baseSnrDb Baseline raw per-RE DL/UL SNR in dB.
+         * @param harqFbEnabled Whether DL/UL HARQ feedback is enabled.
+         * @param ueDlSduSizesOut Capture vector for UE DL RLC reassembled SDU sizes.
+         * @param ulHarqFbOut Capture vector for UE UL PUCCH HARQ feedback events.
+         */
+        MacPhyTestRig(double baseSnrDb,
+                      bool harqFbEnabled,
+                      std::vector<uint32_t>* ueDlSduSizesOut,
+                      std::vector<UlHarqFbEvent>* ulHarqFbOut)
+        {
+            enbNode = CreateObject<Node>();
+            ueNode = CreateObject<Node>();
+
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(100.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNode);
+            mob.Install(ueNode);
+
+            Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+            Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+            const double lossDb = ComputePathlossForTargetSnrDb(baseSnrDb);
+            auto makeCh = [enbMob, ueMob, lossDb]() {
+                auto ch = CreateObject<MultiModelSpectrumChannel>();
+                auto loss = CreateObject<MatrixPropagationLossModel>();
+                loss->SetDefaultLoss(lossDb);
+                loss->SetLoss(enbMob, ueMob, lossDb, true);
+                ch->AddPropagationLossModel(loss);
+                return ch;
+            };
+            dlCh = makeCh();
+            ulCh = makeCh();
+
+            if (ulHarqFbOut)
+            {
+                ulTraceCb = MakeBoundCallback(
+                    &EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase::CaptureUlHarqFb,
+                    ulHarqFbOut);
+                ulCh->TraceConnectWithoutContext("TxSigParams", ulTraceCb);
+            }
+
+            auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                auto spec = CreateObject<EmtcSpectrumPhy>();
+                auto ant = CreateObject<IsotropicAntennaModel>();
+                ant->SetAttribute("Gain", DoubleValue(0.0));
+                spec->SetMobility(m);
+                spec->SetChannel(ch);
+                spec->SetAntenna(ant);
+                return spec;
+            };
+
+            enbDlSpec = makeSpec(enbMob, dlCh);
+            enbUlSpec = makeSpec(enbMob, ulCh);
+            ueDlSpec = makeSpec(ueMob, dlCh);
+            ueUlSpec = makeSpec(ueMob, ulCh);
+
+            enbPhy = CreateObject<EmtcEnbPhy>();
+            enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+            enbPhy->SetCellId(kCellId);
+            enbPhy->SetTxPowerDbm(kEnbTxDbm);
+            enbPhy->SetNoiseFigureDb(5.0);
+            enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+            enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+            enbPhy->GetErrorModel()->AssignStreams(930);
+
+            enbMac = CreateObject<EmtcEnbMac>();
+            enbMac->ConfigureHarqDefaults(8, 3, harqFbEnabled);
+            enbMac->SetScheduler(CreateObject<EmtcRrScheduler>());
+            enbMac->SetPhy(enbPhy);
+
+            ueDlHarq = CreateObject<EmtcHarqEntity>();
+            ueDlHarq->Configure(8, 3, harqFbEnabled);
+
+            uePhy = CreateObject<EmtcUePhy>();
+            uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+            uePhy->SetCellId(kCellId);
+            uePhy->SetImsi(kImsi);
+            uePhy->SetUeCategory(EmtcUeCategory::CAT_M1);
+            uePhy->SetDuplexMode(EmtcDuplexMode::HD_FDD);
+            uePhy->SetTxPowerDbm(kUeTxDbm);
+            uePhy->SetNoiseFigureDb(kUeNoiseFigureDb);
+            uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+            uePhy->SetServingEnbMobility(enbMob);
+            uePhy->GetErrorModel()->AssignStreams(940);
+
+            enbDlRlc = CreateObject<EmtcRlc>();
+            enbUlRlc = CreateObject<EmtcRlc>();
+            ueDlRlc = CreateObject<EmtcRlc>();
+            ueUlRlc = CreateObject<EmtcRlc>();
+            if (ueDlSduSizesOut)
+            {
+                ueDlRlc->SetRxSduCallback(MakeBoundCallback(
+                    +[](std::vector<uint32_t>* out, Ptr<Packet> p) {
+                        if (out && p)
+                        {
+                            out->push_back(p->GetSize());
+                        }
+                    },
+                    ueDlSduSizesOut));
+            }
+
+            ueMac = CreateObject<EmtcUeMac>();
+            ueMac->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+            ueMac->SetPhy(uePhy);
+            ueMac->SetRlcs(ueDlRlc, ueUlRlc);
+            ueMac->SetDlHarqEntity(ueDlHarq);
+            ueMac->SetImsi(kImsi);
+            ueMac->AssignStreams(950);
+
+            enbMac->RegisterUe(kRnti,
+                               kImsi,
+                               EmtcUeCategory::CAT_M1,
+                               EmtcDuplexMode::HD_FDD,
+                               EmtcCeMode::CE_MODE_A,
+                               EmtcCeLevel::CE_LEVEL_0,
+                               enbDlRlc,
+                               enbUlRlc);
+            enbMac->SetUeLinkAdaptationOverride(kRnti, uint8_t{5}, uint16_t{1});
+            ueMac->SetConnected(kRnti, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            dlCh->AddRx(ueDlSpec);
+            ulCh->AddRx(enbUlSpec);
+
+            enbPhy->Initialize();
+            uePhy->Initialize();
+        }
+
+        ~MacPhyTestRig()
+        {
+            if (ulCh && !ulTraceCb.IsNull())
+            {
+                ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTraceCb);
+            }
+            for (auto* obj : {static_cast<Object*>(PeekPointer(ueMac)),
+                              static_cast<Object*>(PeekPointer(enbMac)),
+                              static_cast<Object*>(PeekPointer(uePhy)),
+                              static_cast<Object*>(PeekPointer(enbPhy)),
+                              static_cast<Object*>(PeekPointer(ueDlHarq)),
+                              static_cast<Object*>(PeekPointer(enbDlRlc)),
+                              static_cast<Object*>(PeekPointer(enbUlRlc)),
+                              static_cast<Object*>(PeekPointer(ueDlRlc)),
+                              static_cast<Object*>(PeekPointer(ueUlRlc)),
+                              static_cast<Object*>(PeekPointer(enbDlSpec)),
+                              static_cast<Object*>(PeekPointer(enbUlSpec)),
+                              static_cast<Object*>(PeekPointer(ueDlSpec)),
+                              static_cast<Object*>(PeekPointer(ueUlSpec)),
+                              static_cast<Object*>(PeekPointer(dlCh)),
+                              static_cast<Object*>(PeekPointer(ulCh))})
+            {
+                if (obj)
+                {
+                    obj->Dispose();
+                }
+            }
+            ueMac = nullptr;
+            enbMac = nullptr;
+            uePhy = nullptr;
+            enbPhy = nullptr;
+            ueDlHarq = nullptr;
+            enbDlRlc = nullptr;
+            enbUlRlc = nullptr;
+            ueDlRlc = nullptr;
+            ueUlRlc = nullptr;
+            enbDlSpec = nullptr;
+            enbUlSpec = nullptr;
+            ueDlSpec = nullptr;
+            ueUlSpec = nullptr;
+            dlCh = nullptr;
+            ulCh = nullptr;
+            enbNode = nullptr;
+            ueNode = nullptr;
+            Simulator::Destroy();
+        }
+
+        MacPhyTestRig(const MacPhyTestRig&) = delete;
+        MacPhyTestRig& operator=(const MacPhyTestRig&) = delete;
+    };
+
+    /**
+     * @brief Sub-test 1a: Verify DL_BROADCAST (SIB1-BR / SIB31) passes through EmtcErrorModel:
+     *        fails at low SINR (-25 dB) and severe CFO (20 kHz), decodes at clean high SINR
+     *        (+15 dB) or when EmtcErrorModel::Enabled is false, while preserving CRS RSRP updates.
+     */
+    void VerifySibBroadcastErrorModel()
+    {
+        // Stage A: Deep low SINR (-25 dB) -> SIB1-BR and SIB31 must fail decoding (NOT 0% BLER).
+        {
+            std::vector<DlCtrlEvent> dlCtrls;
+            double sampledRsrpDbm = -200.0;
+            PhyTestRig rig(-25.0, nullptr, &dlCtrls, nullptr, true);
+
+            EmtcNtnSib31Config sib31;
+            sib31.ntnEnabled = true;
+            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
+            sib31.kCellOffsetMs = 45;
+            sib31.kMacMs = 12;
+            sib31.numHarqProcesses = 16;
+            rig.enbPhy->SetSib31Config(sib31);
+
+            for (uint32_t i = 0; i < 10; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(10 + 10 * i),
+                                    &EmtcEnbPhy::BroadcastSystemInfo,
+                                    rig.enbPhy);
+            }
+            Simulator::Schedule(MilliSeconds(12), [&]() {
+                sampledRsrpDbm = rig.uePhy->GetLastRsrpDbm();
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            const double expectedLowRsrpDbm =
+                EMTC_THERMAL_NOISE_DBM_PER_HZ +
+                10.0 * std::log10(EMTC_SUBCARRIER_SPACING_HZ) + kUeNoiseFigureDb - 25.0;
+            NS_TEST_EXPECT_MSG_EQ_TOL(sampledRsrpDbm,
+                                      expectedLowRsrpDbm,
+                                      0.05,
+                                      "1a-A: CRS RSRP must still update even when SIB decode fails");
+            NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
+                                  0u,
+                                  "1a-A: SIB1-BR/SIB31 at -25 dB SINR must fail error model");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().ntnEnabled,
+                                  false,
+                                  "1a-A: Failed SIB31 broadcast must not enable NTN config");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().kCellOffsetMs,
+                                  0u,
+                                  "1a-A: Failed SIB31 broadcast must not update kCellOffsetMs");
+        }
+
+        // Stage B: Strong raw SNR (+15 dB) with 20 kHz residual CFO -> ICI collapse must fail SIB.
+        {
+            std::vector<DlCtrlEvent> dlCtrls;
+            PhyTestRig rig(15.0, nullptr, &dlCtrls, nullptr, true);
+
+            const std::vector<uint16_t> prbs =
+                EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, kSystemPrbs);
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(10 + 10 * i), [&, prbs, i]() {
+                    auto sib1 = Create<EmtcSib1BrMessage>();
+                    sib1->cellId = kCellId;
+                    auto sib31Msg = Create<EmtcSib31NtnMessage>();
+                    sib31Msg->cellId = kCellId;
+                    sib31Msg->ntnInfo.ntnEnabled = true;
+                    sib31Msg->ntnInfo.kCellOffsetMs = 48;
+
+                    auto sig = Create<EmtcSpectrumSignalParameters>();
+                    sig->signalType = EmtcSignalType::DL_BROADCAST;
+                    sig->cellId = kCellId;
+                    sig->rnti = 0;
+                    sig->narrowbandIndex = 0;
+                    sig->activePrbs = prbs;
+                    sig->logicalSubframe = 10 + 10 * i;
+                    sig->residualFreqOffsetHz = 20000.0; // > 7.5 kHz half subcarrier spacing
+                    sig->duration = MilliSeconds(EMTC_TTI_MS);
+                    sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(
+                        kDlFreqHz,
+                        kSystemPrbs,
+                        kEnbTxDbm,
+                        prbs);
+                    sig->ctrlMsgList.push_back(sib1);
+                    sig->ctrlMsgList.push_back(sib31Msg);
+                    rig.enbDlSpec->StartTx(sig);
+                });
+            }
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
+                                  0u,
+                                  "1a-B: 20 kHz CFO ICI must fail SIB1-BR/SIB31 decoding");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().ntnEnabled,
+                                  false,
+                                  "1a-B: CFO-corrupted SIB31 must not be applied");
+        }
+
+        // Stage C: ErrorModel Enabled=false at -25 dB -> proves DL_BROADCAST obeys EmtcErrorModel.
+        {
+            std::vector<DlCtrlEvent> dlCtrls;
+            PhyTestRig rig(-25.0, nullptr, &dlCtrls, nullptr, true);
+            rig.uePhy->GetErrorModel()->SetAttribute("Enabled", BooleanValue(false));
+
+            EmtcNtnSib31Config sib31;
+            sib31.ntnEnabled = true;
+            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
+            sib31.kCellOffsetMs = 45;
+            sib31.kMacMs = 12;
+            rig.enbPhy->SetSib31Config(sib31);
+
+            Simulator::Schedule(MilliSeconds(10),
+                                &EmtcEnbPhy::BroadcastSystemInfo,
+                                rig.enbPhy);
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
+                                  2u,
+                                  "1a-C: With ErrorModel disabled, SIB1-BR and SIB31 must decode");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().ntnEnabled,
+                                  true,
+                                  "1a-C: With ErrorModel disabled, SIB31 must apply");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().kCellOffsetMs,
+                                  45u,
+                                  "1a-C: Decoded SIB31 kCellOffsetMs mismatch");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().kMacMs,
+                                  12u,
+                                  "1a-C: Decoded SIB31 kMacMs mismatch");
+        }
+
+        // Stage D: Clean high SINR (+15 dB, ErrorModel enabled) -> SIB1-BR and SIB31 decode cleanly.
+        {
+            std::vector<DlCtrlEvent> dlCtrls;
+            PhyTestRig rig(15.0, nullptr, &dlCtrls, nullptr, true);
+
+            EmtcNtnSib31Config sib31;
+            sib31.ntnEnabled = true;
+            sib31.orbitType = EmtcNtnOrbitType::LEO_600;
+            sib31.kCellOffsetMs = 55;
+            sib31.kMacMs = 16;
+            rig.enbPhy->SetSib31Config(sib31);
+
+            for (uint32_t i = 0; i < 5; ++i)
+            {
+                Simulator::Schedule(MilliSeconds(10 + 10 * i),
+                                    &EmtcEnbPhy::BroadcastSystemInfo,
+                                    rig.enbPhy);
+            }
+
+            Simulator::Stop(MilliSeconds(70));
+            Simulator::Run();
+
+            uint32_t sib1Count = 0;
+            uint32_t sib31Count = 0;
+            for (const auto& ev : dlCtrls)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::SIB1_BR)
+                {
+                    ++sib1Count;
+                }
+                else if (ev.msgType == EmtcControlMessage::MessageType::SIB31_NTN)
+                {
+                    ++sib31Count;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(sib1Count,
+                                  5u,
+                                  "1a-D: All 5 SIB1-BR broadcasts at +15 dB SINR must decode");
+            NS_TEST_EXPECT_MSG_EQ(sib31Count,
+                                  5u,
+                                  "1a-D: All 5 SIB31 broadcasts at +15 dB SINR must decode");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().ntnEnabled,
+                                  true,
+                                  "1a-D: Clean SIB31 broadcast must enable NTN config");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().kCellOffsetMs,
+                                  55u,
+                                  "1a-D: Clean SIB31 kCellOffsetMs mismatch");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetSib31Config().kMacMs,
+                                  16u,
+                                  "1a-D: Clean SIB31 kMacMs mismatch");
+        }
+    }
+
+    /**
+     * @brief Sub-test 1b: Verify EmtcHelper::AttachViaRach does not inject SIB31 out-of-band;
+     *        UE acquires SIB31 strictly over-the-air via DL_BROADCAST subject to BLER.
+     */
+    void VerifyAttachViaRachNoOobSib31AndOtaAcquisition()
+    {
+        /**
+         * @brief RAII guard ensuring Simulator::Destroy() runs on any scope exit.
+         */
+        struct SimDestroyGuard
+        {
+            ~SimDestroyGuard()
+            {
+                Simulator::Destroy();
+            }
+        };
+
+        auto runCase = [&](double extraLossDb, bool expectSuccess) {
+            bool sib31BeforeRun = true;
+            EmtcNtnSib31Config sib31At50Ms;
+            EmtcNtnSib31Config sib31AtEnd;
+            EmtcNtnSib31Config satSib31;
+            EmtcRrcState finalRrcState = EmtcRrcState::RRC_IDLE;
+
+            {
+                SimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+
+                // Static LEO-600 zenith satellite (0, 0, 600 km) above ground UE (0, 0, 0).
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                ntnHelper->ConfigureNtnSystem(helper,
+                                              EmtcNtnScenario::NTN_RURAL,
+                                              EmtcNtnOrbitType::LEO_600,
+                                              EmtcNtnPayloadType::TRANSPARENT,
+                                              2.0e9,
+                                              1.98e9,
+                                              25,
+                                              false);
+                helper->SetExtraChannelLossDb(extraLossDb);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 960);
+                helper->AssignStreams(ueDevs, 970);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                satSib31 = satDev->GetPhy()->GetSib31Config();
+
+                helper->AttachViaRach(ueDevs, satDev, MilliSeconds(100), MilliSeconds(0));
+                sib31BeforeRun = ueDev->GetPhy()->GetSib31Config().ntnEnabled;
+
+                Simulator::Schedule(MilliSeconds(50), [&]() {
+                    sib31At50Ms = ueDev->GetPhy()->GetSib31Config();
+                });
+
+                Simulator::Stop(expectSuccess ? MilliSeconds(1000) : MilliSeconds(300));
+                Simulator::Run();
+
+                sib31AtEnd = ueDev->GetPhy()->GetSib31Config();
+                finalRrcState = ueDev->GetRrc()->GetState();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                sib31BeforeRun,
+                false,
+                "1b: AttachViaRach must not pre-inject SIB31 out-of-band before OTA broadcast");
+
+            if (!expectSuccess)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    sib31At50Ms.ntnEnabled,
+                    false,
+                    "1b-outage: UE under 80 dB extra loss must not acquire SIB31 at t=50 ms");
+                NS_TEST_EXPECT_MSG_EQ(
+                    sib31AtEnd.ntnEnabled,
+                    false,
+                    "1b-outage: UE under 80 dB extra loss must not acquire SIB31 after 300 ms");
+                NS_TEST_EXPECT_MSG_NE(
+                    finalRrcState,
+                    EmtcRrcState::RRC_CONNECTED,
+                    "1b-outage: UE under 80 dB extra loss must not reach RRC_CONNECTED");
+            }
+            else
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    sib31At50Ms.ntnEnabled,
+                    true,
+                    "1b-healthy: UE must acquire SIB31 over-the-air before RACH at t=100 ms");
+                NS_TEST_EXPECT_MSG_EQ(sib31At50Ms.kCellOffsetMs,
+                                      satSib31.kCellOffsetMs,
+                                      "1b-healthy: OTA SIB31 kCellOffsetMs must match satellite");
+                NS_TEST_EXPECT_MSG_EQ(sib31At50Ms.kMacMs,
+                                      satSib31.kMacMs,
+                                      "1b-healthy: OTA SIB31 kMacMs must match satellite");
+                NS_TEST_EXPECT_MSG_EQ(
+                    finalRrcState,
+                    EmtcRrcState::RRC_CONNECTED,
+                    "1b-healthy: UE must complete 4-step NTN RACH after OTA SIB31 acquisition");
+            }
+        };
+
+        runCase(80.0, false);
+        runCase(0.0, true);
+    }
+
+    /**
+     * @brief Sub-test 2: Verify PDSCH decoding, HARQ RX soft combining, and UE MAC->RLC delivery
+     *        are strictly gated on prior successful MPDCCH DL DCI decoding.
+     */
+    void VerifyPdschGatedOnMpdcchPhyAndMac()
+    {
+        // 2a. PHY + HARQ soft-buffer gating (no decode, no phantom Chase-combining gain).
+        {
+            std::vector<DlDataEvent> dlDataEvents;
+            std::vector<DlCtrlEvent> dlCtrlEvents;
+            std::vector<DlPhyTraceEvent> dlPhyEvents;
+
+            PhyTestRig rig(20.0, &dlDataEvents, &dlCtrlEvents, &dlPhyEvents, false);
+
+            // 2a-i (t=10 ms): Unscheduled DL_PDSCH (harq=1, +20 dB) with NO preceding MPDCCH.
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(1, false, 0, 8, 10, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // 2a-ii (t=20..22 ms): Failed DL_MPDCCH (-25 dB) -> high-SNR R=1 DL_PDSCH (+20 dB).
+            Simulator::Schedule(MilliSeconds(19) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0); // 20 - 45 = -25 dB
+            });
+            Simulator::Schedule(MilliSeconds(20) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(2, false, 0, 20, 22, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(21) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0); // Restore +20 dB before PDSCH
+            });
+            Simulator::Schedule(MilliSeconds(22) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(2, false, 0, 20, 22, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // 2a-iii (t=30..35 ms): Failed DL_MPDCCH (-25 dB) -> high-SNR R=4 DL_PDSCH (+20 dB).
+            Simulator::Schedule(MilliSeconds(29) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0);
+            });
+            Simulator::Schedule(MilliSeconds(30) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(3, false, 0, 30, 32, 4);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(31) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(32) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(3, false, 0, 30, 32, 4);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // 2a-iv (t=40..53 ms): Unseen PDSCH #1 (failed MPDCCH) must NOT enter HARQ 4 soft buffer.
+            // MCS 9 (6 PRBs, TBS=117 B, 50%-BLER threshold +4.5 dB) at -1.0 dB raw SNR has
+            // BLER ~ 0.999995 (zero low-SINR impl loss because -1 dB >= -6 dB).
+            // If unseen PDSCH #1 polluted HARQ 4, PDSCH #2 would Chase-combine to +2.01 dB
+            // instead of remaining at -1.00 dB.
+            Simulator::Schedule(MilliSeconds(39) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0); // -25 dB -> MPDCCH #1 fails
+            });
+            Simulator::Schedule(MilliSeconds(40) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(4, false, 9, 40, 42, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(41) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // 20 - 21 = -1.0 dB raw SNR
+            });
+            Simulator::Schedule(MilliSeconds(42) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(4, false, 9, 40, 42, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+            Simulator::Schedule(MilliSeconds(49) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0); // +20 dB -> MPDCCH #2 succeeds
+            });
+            Simulator::Schedule(MilliSeconds(50) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(4, false, 9, 50, 52, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(51) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // -1.0 dB raw SNR for PDSCH #2
+            });
+            Simulator::Schedule(MilliSeconds(52) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(4, false, 9, 50, 52, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // 2a-v (t=60..73 ms): Positive control + wrong HARQ ID rejection + single-use grant.
+            Simulator::Schedule(MilliSeconds(59) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0); // +20 dB
+            });
+            Simulator::Schedule(MilliSeconds(60) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(5, false, 0, 60, 62, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            // Stray PDSCH on wrong HARQ ID 6 at t=62 ms must NOT decode and must NOT consume HARQ 5.
+            Simulator::Schedule(MilliSeconds(62) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant wrongHarq = MakeDlGrant(6, false, 0, 60, 62, 1);
+                auto burstWrong = CreateObject<PacketBurst>();
+                burstWrong->AddPacket(Create<Packet>(wrongHarq.tbsBytes));
+                rig.enbPhy->SendDlData(wrongHarq, burstWrong);
+
+                EmtcSchedulingGrant matchHarq = MakeDlGrant(5, false, 0, 60, 62, 1);
+                auto burstMatch = CreateObject<PacketBurst>();
+                burstMatch->AddPacket(Create<Packet>(matchHarq.tbsBytes));
+                rig.enbPhy->SendDlData(matchHarq, burstMatch);
+            });
+            // Duplicate PDSCH on HARQ 5 at t=70 ms WITHOUT a new MPDCCH must NOT decode.
+            Simulator::Schedule(MilliSeconds(70) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant dupGrant = MakeDlGrant(5, false, 0, 60, 70, 1);
+                auto burstDup = CreateObject<PacketBurst>();
+                burstDup->AddPacket(Create<Packet>(dupGrant.tbsBytes));
+                rig.enbPhy->SendDlData(dupGrant, burstDup);
+            });
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            // Count decoded DL_MPDCCH events (only t=50 ms for HARQ 4 and t=60 ms for HARQ 5).
+            uint32_t decodedMpdcchCount = 0;
+            for (const auto& ev : dlCtrlEvents)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                {
+                    ++decodedMpdcchCount;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(decodedMpdcchCount,
+                                  2u,
+                                  "2a: Only the two high-SNR MPDCCH DCIs (t=50, t=60 ms) must decode");
+
+            // Check every DlDataRxCallback and DlPhyRx event.
+            std::vector<DlDataEvent> harq4Events;
+            std::vector<DlDataEvent> decodedEvents;
+            for (const auto& ev : dlDataEvents)
+            {
+                if (ev.harqProcId == 4)
+                {
+                    harq4Events.push_back(ev);
+                }
+                if (ev.decodedOk)
+                {
+                    decodedEvents.push_back(ev);
+                }
+                // Unscheduled/failed-MPDCCH HARQ IDs (1, 2, 3, 6) must NEVER decode.
+                const uint32_t pid = static_cast<uint32_t>(ev.harqProcId);
+                NS_TEST_EXPECT_MSG_NE(pid,
+                                      1u,
+                                      "2a-i: Unscheduled PDSCH (HARQ 1) must not trigger DlDataRx");
+                NS_TEST_EXPECT_MSG_NE(pid,
+                                      2u,
+                                      "2a-ii: Failed-MPDCCH R=1 PDSCH (HARQ 2) must not trigger DlDataRx");
+                NS_TEST_EXPECT_MSG_NE(pid,
+                                      3u,
+                                      "2a-iii: Failed-MPDCCH R=4 PDSCH (HARQ 3) must not trigger DlDataRx");
+                NS_TEST_EXPECT_MSG_NE(pid,
+                                      6u,
+                                      "2a-v: Wrong-HARQ PDSCH (HARQ 6) must not trigger DlDataRx");
+            }
+
+            // HARQ 4: only the second PDSCH (t=52 ms, after decoded MPDCCH at t=50 ms) is evaluated,
+            // and its combinedSinrDb must be -1.00 dB (zero phantom Chase-combining from t=42 ms).
+            NS_TEST_EXPECT_MSG_EQ(harq4Events.size(),
+                                  1u,
+                                  "2a-iv: Only MPDCCH-authorized HARQ 4 PDSCH #2 must be decoded");
+            if (!harq4Events.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    harq4Events.back().combinedSinrDb,
+                    -1.0,
+                    0.1,
+                    "2a-iv: Unseen PDSCH #1 must not give phantom +3 dB soft-combining gain");
+            }
+
+            // Exactly one decoded PDSCH overall: HARQ 5 at t=62..63 ms (not duplicate at t=70 ms).
+            NS_TEST_EXPECT_MSG_EQ(decodedEvents.size(),
+                                  1u,
+                                  "2a-v: Exactly one PDSCH (HARQ 5 at t=62 ms) must decode");
+            if (decodedEvents.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(decodedEvents[0].harqProcId),
+                                      5u,
+                                      "2a-v: Decoded PDSCH must be HARQ 5");
+                NS_TEST_EXPECT_MSG_EQ(decodedEvents[0].totalBytes,
+                                      19u,
+                                      "2a-v: Decoded HARQ 5 payload size must be 19 bytes");
+                NS_TEST_EXPECT_MSG_LT(decodedEvents[0].rxTime,
+                                      MilliSeconds(66),
+                                      "2a-v: Duplicate HARQ 5 PDSCH at t=70 ms must not decode");
+            }
+
+            uint32_t phyTraceDecodedCount = 0;
+            for (const auto& tr : dlPhyEvents)
+            {
+                if (tr.decodedOk)
+                {
+                    ++phyTraceDecodedCount;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(phyTraceDecodedCount,
+                                  1u,
+                                  "2a: DlPhyRx trace must report decodedOk=true only for HARQ 5");
+        }
+
+        // 2b-i. End-to-end MAC + RLC + HARQ (feedback enabled): failed initial MPDCCH yields
+        //       0 RLC SDUs and 0 PUCCH HARQ feedback (DTX) before timeout, then recovers via retx.
+        {
+            std::vector<uint32_t> ueDlSduSizes;
+            std::vector<UlHarqFbEvent> ulHarqFbs;
+            std::size_t sdusAt20Ms = 999;
+            std::size_t fbsAt20Ms = 999;
+
+            MacPhyTestRig rig(20.0, true, &ueDlSduSizes, &ulHarqFbs);
+
+            // Enqueue 40 B SDU at t=10.1 ms -> eNB scheduler emits MPDCCH at sf=11, PDSCH at sf=13,
+            // harqFeedbackAbsSf = 17, feedback timeout after sf = 21 (retx scheduled at sf = 22).
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                rig.enbDlRlc->EnqueueSdu(Create<Packet>(40));
+            });
+            // Attenuate ONLY the initial DL_MPDCCH subframe at t=11 ms; restore +20 dB for PDSCH.
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0);
+            });
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                sdusAt20Ms = ueDlSduSizes.size();
+                fbsAt20Ms = ulHarqFbs.size();
+            });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            const EmtcHarqStats enbDlHarqStats = rig.enbMac->GetUeDlHarqStats(kRnti);
+
+            NS_TEST_EXPECT_MSG_EQ(
+                sdusAt20Ms,
+                0u,
+                "2b-i: Failed MPDCCH must prevent UE MAC/RLC from delivering PDSCH SDU at t=20 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                fbsAt20Ms,
+                0u,
+                "2b-i: Failed MPDCCH must produce PUCCH DTX (0 HARQ-ACK/NACK) before timeout");
+            NS_TEST_EXPECT_MSG_EQ(
+                ueDlSduSizes.size(),
+                1u,
+                "2b-i: SDU must be delivered after HARQ feedback-timeout retransmission");
+            if (ueDlSduSizes.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueDlSduSizes[0], 40u, "2b-i: Recovered SDU size mismatch");
+            }
+            NS_TEST_EXPECT_MSG_EQ(ulHarqFbs.size(),
+                                  1u,
+                                  "2b-i: Exactly one HARQ-ACK expected after clean retx");
+            if (ulHarqFbs.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulHarqFbs[0].ack,
+                                      true,
+                                      "2b-i: Retransmission feedback must be ACK");
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(enbDlHarqStats.retxCount,
+                                        1u,
+                                        "2b-i: eNB must retransmit after MPDCCH-loss DTX timeout");
+            NS_TEST_EXPECT_MSG_EQ(enbDlHarqStats.ackCount,
+                                  1u,
+                                  "2b-i: eNB must receive ACK for retransmitted TB");
+        }
+
+        // 2b-ii. End-to-end MAC + RLC with Rel-17 HARQ feedback disabled: failed MPDCCH drops TB.
+        {
+            std::vector<uint32_t> ueDlSduSizes;
+            std::vector<UlHarqFbEvent> ulHarqFbs;
+
+            MacPhyTestRig rig(20.0, false, &ueDlSduSizes, &ulHarqFbs);
+
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                rig.enbDlRlc->EnqueueSdu(Create<Packet>(40));
+            });
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0);
+            });
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueDlSduSizes.size(),
+                0u,
+                "2b-ii: With HARQ feedback disabled, failed MPDCCH must drop TB permanently");
+            NS_TEST_EXPECT_MSG_EQ(ulHarqFbs.size(),
+                                  0u,
+                                  "2b-ii: HARQ feedback disabled must emit zero PUCCH feedback");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Verify EmtcEnbPhy::SendDlControl (TA Command, Paging) is completely
+     *        isolated from UE HARQ process 0 soft-combining buffer and UE MAC m_activeDlGrants[0].
+     */
+    void VerifySendDlControlHarq0Isolation()
+    {
+        // 3a. UE PHY HARQ 0 RX soft-buffer isolation (ndi=false and ndi=true, unicast TA and
+        //     broadcast Paging, succeeded and failed SendDlControl, plus R=1 vs R=32 combining).
+        {
+            std::vector<DlDataEvent> dlDataEvents;
+            std::vector<DlCtrlEvent> dlCtrlEvents;
+            std::size_t dlDataCountAt28Ms = 999;
+
+            PhyTestRig rig(20.0, &dlDataEvents, &dlCtrlEvents, nullptr, false);
+
+            // --- Case 3a-i: HARQ 0 pending failed TB with ndi=false at -1.0 dB (MCS 9, TBS=117 B)
+            //     interrupted by high-SNR unicast SendDlControl(TA) and broadcast SendDlControl(Paging).
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, false, 9, 10, 12, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // -1.0 dB raw SNR (BLER ~ 0.999995)
+            });
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, false, 9, 10, 12, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // Restore +20 dB and transmit unicast TA + broadcast Paging via SendDlControl.
+            Simulator::Schedule(MilliSeconds(19) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(20) + MicroSeconds(100), [&]() {
+                auto ta = Create<EmtcTaCommandMessage>();
+                ta->rnti = kRnti;
+                ta->taAdjustmentUs = 5.0;
+                rig.enbPhy->SendDlControl(kRnti, ta, 1);
+            });
+            Simulator::Schedule(MilliSeconds(24) + MicroSeconds(100), [&]() {
+                auto paging = Create<EmtcPagingMessage>();
+                paging->imsi = kImsi;
+                paging->rnti = kRnti;
+                rig.enbPhy->SendDlControl(0, paging, 1);
+            });
+            Simulator::Schedule(MilliSeconds(28), [&]() {
+                dlDataCountAt28Ms = dlDataEvents.size();
+            });
+
+            // Retransmit HARQ 0 (ndi=false) at -1.0 dB: must Chase-combine to +2.01 dB!
+            Simulator::Schedule(MilliSeconds(30) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, false, 9, 30, 32, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(31) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // -1.0 dB raw SNR
+            });
+            Simulator::Schedule(MilliSeconds(32) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, false, 9, 30, 32, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // --- Case 3a-ii: HARQ 0 pending failed TB with ndi=true at -1.0 dB interrupted by
+            //     BOTH high-SNR (+20 dB) SendDlControl AND low-SNR (-25 dB) failed SendDlControl.
+            Simulator::Schedule(MilliSeconds(49) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(50) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, true, 9, 50, 52, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(51) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // -1.0 dB raw SNR
+            });
+            Simulator::Schedule(MilliSeconds(52) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, true, 9, 50, 52, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // High-SNR SendDlControl (+20 dB) at t=60 ms (same ndi=true as default grant!).
+            Simulator::Schedule(MilliSeconds(59) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(60) + MicroSeconds(100), [&]() {
+                auto ta = Create<EmtcTaCommandMessage>();
+                ta->rnti = kRnti;
+                ta->taAdjustmentUs = 3.0;
+                rig.enbPhy->SendDlControl(kRnti, ta, 1);
+            });
+            // Low-SNR failed SendDlControl (-25 dB) at t=64 ms.
+            Simulator::Schedule(MilliSeconds(63) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0);
+            });
+            Simulator::Schedule(MilliSeconds(64) + MicroSeconds(100), [&]() {
+                auto ta = Create<EmtcTaCommandMessage>();
+                ta->rnti = kRnti;
+                ta->taAdjustmentUs = 9.0;
+                rig.enbPhy->SendDlControl(kRnti, ta, 1);
+            });
+
+            // Retransmit HARQ 0 (ndi=true) at -1.0 dB: must Chase-combine to +2.01 dB!
+            Simulator::Schedule(MilliSeconds(69) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+            Simulator::Schedule(MilliSeconds(70) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, true, 9, 70, 72, 1);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(71) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(21.0); // -1.0 dB raw SNR
+            });
+            Simulator::Schedule(MilliSeconds(72) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, true, 9, 70, 72, 1);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+
+            // --- Case 3a-iii: SendDlControl repetition combining at -14 dB raw SNR:
+            //     R=1 fails (eff SINR -15.2 dB), R=32 succeeds (combined SINR ~ -0.15 dB).
+            Simulator::Schedule(MilliSeconds(89) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(34.0); // 20 - 34 = -14.0 dB raw SNR
+            });
+            Simulator::Schedule(MilliSeconds(90) + MicroSeconds(100), [&]() {
+                auto taFail = Create<EmtcTaCommandMessage>();
+                taFail->rnti = kRnti;
+                taFail->taAdjustmentUs = 1.0;
+                rig.enbPhy->SendDlControl(kRnti, taFail, 1);
+            });
+            Simulator::Schedule(MilliSeconds(100) + MicroSeconds(100), [&]() {
+                auto taRep32 = Create<EmtcTaCommandMessage>();
+                taRep32->rnti = kRnti;
+                taRep32->taAdjustmentUs = 2.0;
+                rig.enbPhy->SendDlControl(kRnti, taRep32, 32);
+            });
+
+            Simulator::Stop(MilliSeconds(145));
+            Simulator::Run();
+
+            // Verify SendDlControl never invokes DlDataRxCallback.
+            NS_TEST_EXPECT_MSG_EQ(
+                dlDataCountAt28Ms,
+                1u,
+                "3a-i: SendDlControl (TA + Paging) must not invoke DlDataRxCallback on HARQ 0");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlDataEvents.size(),
+                4u,
+                "3a: Expected exactly 4 DlDataRx events (the 4 scheduled HARQ 0 PDSCH TXs)");
+
+            auto findEventInWindow = [&](Time start, Time end) -> std::optional<DlDataEvent> {
+                for (const auto& ev : dlDataEvents)
+                {
+                    if (ev.rxTime >= start && ev.rxTime < end)
+                    {
+                        return ev;
+                    }
+                }
+                return std::nullopt;
+            };
+
+            const auto evNdiFalseInit = findEventInWindow(MilliSeconds(12), MilliSeconds(15));
+            const auto evNdiFalseRetx = findEventInWindow(MilliSeconds(32), MilliSeconds(35));
+            const auto evNdiTrueInit = findEventInWindow(MilliSeconds(52), MilliSeconds(55));
+            const auto evNdiTrueRetx = findEventInWindow(MilliSeconds(72), MilliSeconds(75));
+
+            NS_TEST_EXPECT_MSG_EQ(evNdiFalseInit.has_value(),
+                                  true,
+                                  "3a-i: Initial HARQ 0 TB (ndi=false) event missing");
+            NS_TEST_EXPECT_MSG_EQ(evNdiFalseRetx.has_value(),
+                                  true,
+                                  "3a-i: Retx HARQ 0 TB (ndi=false) event missing");
+            NS_TEST_EXPECT_MSG_EQ(evNdiTrueInit.has_value(),
+                                  true,
+                                  "3a-ii: Initial HARQ 0 TB (ndi=true) event missing");
+            NS_TEST_EXPECT_MSG_EQ(evNdiTrueRetx.has_value(),
+                                  true,
+                                  "3a-ii: Retx HARQ 0 TB (ndi=true) event missing");
+
+            const double expectedCombinedSinrDb = -1.0 + 10.0 * std::log10(2.0); // +2.0103 dB
+            if (evNdiFalseInit.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    evNdiFalseInit->combinedSinrDb,
+                    -1.0,
+                    0.1,
+                    "3a-i: Initial HARQ 0 TB (ndi=false) must see -1.0 dB SNR");
+            }
+            if (evNdiFalseRetx.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    evNdiFalseRetx->combinedSinrDb,
+                    expectedCombinedSinrDb,
+                    0.1,
+                    "3a-i: HARQ 0 retx (ndi=false) must preserve +3.01 dB Chase gain after SendDlControl");
+            }
+            if (evNdiTrueInit.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    evNdiTrueInit->combinedSinrDb,
+                    -1.0,
+                    0.1,
+                    "3a-ii: Initial HARQ 0 TB (ndi=true) must see -1.0 dB SNR");
+            }
+            if (evNdiTrueRetx.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    evNdiTrueRetx->combinedSinrDb,
+                    expectedCombinedSinrDb,
+                    0.1,
+                    "3a-ii: HARQ 0 retx (ndi=true) must preserve +3.01 dB Chase gain after SendDlControl");
+            }
+
+            // Count decoded TA_COMMAND and PAGING messages:
+            // TA_COMMAND: t=20 (+20 dB OK), t=60 (+20 dB OK), t=64 (-25 dB FAIL),
+            //             t=90 (-14 dB R=1 FAIL), t=100..131 (-14 dB R=32 OK) => 3 total.
+            // PAGING: t=24 (+20 dB OK) => 1 total.
+            uint32_t taRxCount = 0;
+            uint32_t pagingRxCount = 0;
+            for (const auto& ev : dlCtrlEvents)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::TA_COMMAND)
+                {
+                    ++taRxCount;
+                }
+                else if (ev.msgType == EmtcControlMessage::MessageType::PAGING)
+                {
+                    ++pagingRxCount;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                taRxCount,
+                3u,
+                "3a: Expected 3 decoded TA commands (t=20, t=60, and t=100 R=32; not t=64/t=90)");
+            NS_TEST_EXPECT_MSG_EQ(pagingRxCount,
+                                  1u,
+                                  "3a: Expected 1 decoded broadcast Paging message (t=24)");
+        }
+
+        // 3b. UE MAC m_activeDlGrants[0] & PUCCH HARQ-ACK isolation against SendTaCommand and
+        //     broadcast SendPaging for another UE arriving between MPDCCH and HARQ 0 PDSCH.
+        {
+            std::vector<uint32_t> ueDlSduSizes;
+            std::vector<UlHarqFbEvent> ulHarqFbs;
+
+            MacPhyTestRig rig(20.0, true, &ueDlSduSizes, &ulHarqFbs);
+
+            // Round 1 (t=10..30 ms): MPDCCH for HARQ 0 -> SendTaCommand(kRnti) -> failed HARQ 0 PDSCH.
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, false, 0, 10, 15, 1, 22, true);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(100), [&]() {
+                rig.enbMac->SendTaCommand(kRnti, 5.0);
+            });
+            Simulator::Schedule(MilliSeconds(14) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0); // -25 dB -> real HARQ 0 PDSCH fails
+            });
+            Simulator::Schedule(MilliSeconds(15) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, false, 0, 10, 15, 1, 22, true);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+            Simulator::Schedule(MilliSeconds(16) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+
+            // Round 2 (t=40..60 ms): MPDCCH for HARQ 0 -> broadcast SendPaging(other UE) -> failed HARQ 0 PDSCH.
+            Simulator::Schedule(MilliSeconds(40) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = MakeDlGrant(0, true, 0, 40, 45, 1, 52, true);
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(42) + MicroSeconds(100), [&]() {
+                rig.enbMac->SendPaging(9999, 0); // Paging for an unrelated idle UE
+            });
+            Simulator::Schedule(MilliSeconds(44) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(45.0); // -25 dB -> real HARQ 0 PDSCH fails
+            });
+            Simulator::Schedule(MilliSeconds(45) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g = MakeDlGrant(0, true, 0, 40, 45, 1, 52, true);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                rig.enbPhy->SendDlData(g, burst);
+            });
+            Simulator::Schedule(MilliSeconds(46) + MicroSeconds(500), [&]() {
+                rig.ueDlSpec->SetExtraRxLossDb(0.0);
+            });
+
+            Simulator::Stop(MilliSeconds(65));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rig.ueMac->GetAppliedTaCommands(),
+                1u,
+                "3b: TA command sent via SendDlControl must still be applied by UE MAC");
+
+            std::vector<UlHarqFbEvent> round1Fbs;
+            std::vector<UlHarqFbEvent> round2Fbs;
+            for (const auto& fb : ulHarqFbs)
+            {
+                if (fb.txTime < MilliSeconds(35))
+                {
+                    round1Fbs.push_back(fb);
+                }
+                else
+                {
+                    round2Fbs.push_back(fb);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                round1Fbs.size(),
+                1u,
+                "3b-round1: Exactly one PUCCH HARQ feedback expected for HARQ 0 PDSCH");
+            if (round1Fbs.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(round1Fbs[0].harqProcId),
+                                      0u,
+                                      "3b-round1: HARQ feedback must be for process 0");
+                NS_TEST_EXPECT_MSG_EQ(
+                    round1Fbs[0].ack,
+                    false,
+                    "3b-round1: SendTaCommand must not steal m_activeDlGrants[0] to send fake ACK");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                round2Fbs.size(),
+                1u,
+                "3b-round2: Exactly one PUCCH HARQ feedback expected for HARQ 0 PDSCH");
+            if (round2Fbs.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(round2Fbs[0].harqProcId),
+                                      0u,
+                                      "3b-round2: HARQ feedback must be for process 0");
+                NS_TEST_EXPECT_MSG_EQ(
+                    round2Fbs[0].ack,
+                    false,
+                    "3b-round2: Broadcast SendPaging must not steal m_activeDlGrants[0] for fake ACK");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifySibBroadcastErrorModel();
+        VerifyAttachViaRachNoOobSib31AndOtaAcquisition();
+        VerifyPdschGatedOnMpdcchPhyAndMac();
+        VerifySendDlControlHarq0Isolation();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -6750,6 +8610,8 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcFdFddSimultaneousDlUlSchedulerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcUlGrantMpdcchNarrowbandTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcRsrpPerReAndEnbTxPowerBudgetTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase(),
+                    TestCase::Duration::QUICK);
     }
 };
 
