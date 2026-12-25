@@ -116,6 +116,12 @@ class EmtcEnbMac : public Object
                     Ptr<EmtcRlc> ulRlc);
 
     /**
+     * @brief Unregister a retired UE context from eNB MAC, scheduler, and PHY UL HARQ maps.
+     * @param rnti C-RNTI of the UE context to retire.
+     */
+    void UnregisterUe(uint16_t rnti);
+
+    /**
      * @brief Update UE reachability (for PSM/eDRX DL buffering & paging).
      * @param rnti UE C-RNTI.
      * @param reachableForDl True if UE can receive DL.
@@ -297,11 +303,17 @@ class EmtcUeMac : public Object
 
     void SetImsi(uint64_t imsi);
     void SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel);
+
+    /**
+     * @brief Transition UE MAC to RRC_IDLE by releasing C-RNTI, timers, HARQ buffers, and PHY
+     *        RNTI via ReleaseConnection() per 3GPP TS 36.331 Sec. 5.3.8.
+     */
     void SetIdle();
 
     /**
-     * @brief Release the active RRC/MAC connection state (e.g., on NTN RLF), clearing RNTI,
-     *        cancelling RACH/BSR timers, and flushing active DL/UL HARQ grant buffers.
+     * @brief Release the active RRC/MAC connection state (3GPP TS 36.331 Sec. 5.3.8.3 /
+     *        TS 36.321 Sec. 5.9), clearing RNTI, cancelling RACH/BSR/TA timers, and flushing
+     *        active DL/UL HARQ buffers.
      */
     void ReleaseConnection();
 
@@ -352,7 +364,18 @@ class EmtcUeMac : public Object
     void OnRarWindowTimeout();
     void OnContentionResolutionTimeout();
     void SendPeriodicBsrAndCqi();
-    void ApplyDeferredTaCommand(double taAdjustmentUs);
+    /**
+     * @brief Apply a deferred closed-loop TA command if the UE remains connected on expectedRnti.
+     *
+     * @param seq Monotonic event sequence ID in m_pendingTaEvents.
+     * @param expectedRnti C-RNTI active when the TA command was received.
+     * @param taAdjustmentUs Closed-loop timing advance adjustment in microseconds.
+     */
+    void ApplyDeferredTaCommand(uint64_t seq, uint16_t expectedRnti, double taAdjustmentUs);
+    /**
+     * @brief Cancel all pending deferred TA command activation events.
+     */
+    void CancelPendingTaCommands();
 
     Ptr<EmtcUePhy> m_phy;
     Ptr<EmtcRlc> m_dlRlc;
@@ -370,7 +393,8 @@ class EmtcUeMac : public Object
     EmtcCeMode m_ceMode{EmtcCeMode::CE_MODE_A};
     uint8_t m_pendingPreambleId{0};
     uint8_t m_attemptsAtCurrentCe{0};
-    uint32_t m_totalRachAttempts{0};
+    uint32_t m_procedureRachAttempts{0}; ///< Preamble attempts within current RACH procedure
+    uint32_t m_totalRachAttempts{0};     ///< Cumulative preamble attempts across all procedures
     Time m_rachStartTime{Seconds(0.0)};
     EventId m_rarTimeoutEvent;
     EventId m_contentionTimeoutEvent;
@@ -385,6 +409,8 @@ class EmtcUeMac : public Object
     // Periodic BSR / CQI reporting
     Time m_bsrPeriod{MilliSeconds(20)};
     EventId m_bsrEvent;
+    uint64_t m_nextTaEventSeq{0};                  ///< Monotonic key for pending deferred TA events
+    std::map<uint64_t, EventId> m_pendingTaEvents; ///< Tracked deferred TA command events
     uint64_t m_appliedTaCommands{0};
 
     Ptr<UniformRandomVariable> m_rng;

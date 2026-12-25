@@ -8586,6 +8586,1966 @@ class EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.331 Sec. 5.3.3 / 5.3.8 and TS 24.301 PSM/IDLE/TAU alignment:
+ *        (1) C-RNTI release on RRC_IDLE / RRC_PSM entry and 4-step OTA RACH on MO UL wake-up,
+ *        (2) removal of m_servingEnbMac 0 ms out-of-band reachability/connected backdoor,
+ *        (3) OTA 4-step RACH on MT Paging reception in RRC_IDLE (no 0 ms teleport),
+ *        (4) real OTA radio signaling and TX energy on T3412 periodic TAU wake-up, and
+ *        (5) concurrent T3324/T3412 start on RRC_IDLE entry with no extra T3412 wait when
+ *            T3412 <= T3324.
+ */
+class EmtcPsmIdleRachAndOtaTauTestCase : public TestCase
+{
+  public:
+    EmtcPsmIdleRachAndOtaTauTestCase()
+        : TestCase("eMTC PSM and IDLE RNTI release, OTA RACH wake-up, no OOB backdoor, and OTA TAU")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured UE RRC state transition from EmtcUeRrc::RrcStateChange.
+     */
+    struct RrcTransition
+    {
+        Time at;                                           ///< Transition timestamp
+        EmtcRrcState oldState{EmtcRrcState::RRC_IDLE};     ///< Previous RRC state
+        EmtcRrcState newState{EmtcRrcState::RRC_IDLE};     ///< New RRC state
+    };
+
+    /**
+     * @brief Captured UL radio transmission bundle from UL SpectrumChannel::TxSigParams.
+     */
+    struct UlSignalRecord
+    {
+        Time at;                                           ///< Transmission start timestamp
+        EmtcSignalType signalType{EmtcSignalType::UL_PRACH}; ///< UL channel type
+        bool hasMsg3RrcReq{false};                         ///< True if bundle carries Msg3
+    };
+
+    /**
+     * @brief Captured DL Paging transmission from DL SpectrumChannel::TxSigParams.
+     */
+    struct DlPagingRecord
+    {
+        Time at;           ///< Transmission start timestamp
+        uint64_t imsi{0};  ///< Paged UE IMSI
+        uint16_t rnti{0};  ///< Paging RNTI field
+    };
+
+    /**
+     * @brief Captured UL SDU delivered to EmtcEnbRrc UL packet RX callback.
+     */
+    struct EnbUlPacketRecord
+    {
+        Time at;            ///< Delivery timestamp
+        uint16_t rnti{0};   ///< Source UE C-RNTI
+        uint32_t bytes{0};  ///< Reassembled SDU size in bytes
+    };
+
+    /**
+     * @brief RAII guard that disconnects traces, disposes standalone objects, and destroys
+     *        the ns-3 simulator before outer-scope test buffers go out of scope.
+     */
+    struct SimGuard
+    {
+        std::vector<std::function<void()>> cleanups; ///< Pre-destroy cleanup actions
+        std::vector<Ptr<Object>> toDispose;          ///< Standalone ns-3 objects to Dispose
+
+        SimGuard() = default;
+        ~SimGuard()
+        {
+            for (auto it = cleanups.rbegin(); it != cleanups.rend(); ++it)
+            {
+                (*it)();
+            }
+            cleanups.clear();
+            for (auto& obj : toDispose)
+            {
+                if (obj)
+                {
+                    obj->Dispose();
+                }
+            }
+            toDispose.clear();
+            Simulator::Destroy();
+        }
+
+        SimGuard(const SimGuard&) = delete;
+        SimGuard& operator=(const SimGuard&) = delete;
+    };
+
+    /**
+     * @brief Trace sink recording UE RRC state transitions.
+     *
+     * @param out Destination vector for transition records.
+     * @param imsi UE IMSI.
+     * @param oldState Encoded previous EmtcRrcState.
+     * @param newState Encoded new EmtcRrcState.
+     */
+    static void OnRrcStateChange(std::vector<RrcTransition>* out,
+                                 uint64_t imsi,
+                                 uint8_t oldState,
+                                 uint8_t newState)
+    {
+        (void)imsi;
+        out->push_back(RrcTransition{Simulator::Now(),
+                                     static_cast<EmtcRrcState>(oldState),
+                                     static_cast<EmtcRrcState>(newState)});
+    }
+
+    /**
+     * @brief Trace sink recording UL spectrum transmissions (first repetition per bundle).
+     *
+     * @param out Destination vector for UL transmission records.
+     * @param baseParams SpectrumSignalParameters from UL SpectrumChannel::TxSigParams.
+     */
+    static void OnUlChannelTx(std::vector<UlSignalRecord>* out,
+                              Ptr<SpectrumSignalParameters> baseParams)
+    {
+        auto p = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!p)
+        {
+            return;
+        }
+        bool hasMsg3 = false;
+        for (const auto& m : p->ctrlMsgList)
+        {
+            if (m && m->GetMessageType() == EmtcControlMessage::MessageType::RRC_CONN_REQUEST)
+            {
+                hasMsg3 = true;
+                break;
+            }
+        }
+        if (p->repetitionIndex == 0 || hasMsg3)
+        {
+            out->push_back(UlSignalRecord{Simulator::Now(), p->signalType, hasMsg3});
+        }
+    }
+
+    /**
+     * @brief Trace sink recording DL Paging messages emitted on the DL spectrum channel.
+     *
+     * @param out Destination vector for DL Paging records.
+     * @param baseParams SpectrumSignalParameters from DL SpectrumChannel::TxSigParams.
+     */
+    static void OnDlChannelPagingTx(std::vector<DlPagingRecord>* out,
+                                    Ptr<SpectrumSignalParameters> baseParams)
+    {
+        auto p = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!p)
+        {
+            return;
+        }
+        for (const auto& m : p->ctrlMsgList)
+        {
+            if (m && m->GetMessageType() == EmtcControlMessage::MessageType::PAGING)
+            {
+                auto paging = DynamicCast<EmtcPagingMessage>(m);
+                if (paging)
+                {
+                    out->push_back(DlPagingRecord{Simulator::Now(), paging->imsi, paging->rnti});
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Callback recording UL packets delivered to EmtcEnbRrc.
+     *
+     * @param out Destination vector for received UL packet records.
+     * @param pkt Reassembled UL SDU.
+     * @param rnti Source UE C-RNTI.
+     */
+    static void OnEnbUlPacketRx(std::vector<EnbUlPacketRecord>* out,
+                                Ptr<Packet> pkt,
+                                uint16_t rnti)
+    {
+        if (pkt)
+        {
+            out->push_back(EnbUlPacketRecord{Simulator::Now(), rnti, pkt->GetSize()});
+        }
+    }
+
+    /**
+     * @brief Create a deterministic terrestrial single-eNB, single-UE CE0 topology.
+     *
+     * @param streamBase Base RNG stream number.
+     * @param outEnbDev Output eNB net device.
+     * @param outUeDev Output UE net device.
+     * @param outHelper Output EmtcHelper instance.
+     * @param outEnbNodes Output eNB NodeContainer.
+     * @param outUeNodes Output UE NodeContainer.
+     * @param outEnbDevs Output eNB NetDeviceContainer.
+     * @param outUeDevs Output UE NetDeviceContainer.
+     */
+    static void BuildSingleUeCell(int64_t streamBase,
+                                  Ptr<EmtcEnbNetDevice>& outEnbDev,
+                                  Ptr<EmtcUeNetDevice>& outUeDev,
+                                  Ptr<EmtcHelper>& outHelper,
+                                  NodeContainer& outEnbNodes,
+                                  NodeContainer& outUeNodes,
+                                  NetDeviceContainer& outEnbDevs,
+                                  NetDeviceContainer& outUeDevs)
+    {
+        outEnbNodes.Create(1);
+        outUeNodes.Create(1);
+
+        MobilityHelper mob;
+        Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+        pos->Add(Vector(0.0, 0.0, 25.0));
+        pos->Add(Vector(300.0, 0.0, 1.5));
+        mob.SetPositionAllocator(pos);
+        mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+        mob.Install(outEnbNodes);
+        mob.Install(outUeNodes);
+
+        outHelper = CreateObject<EmtcHelper>();
+        outHelper->SetCarrierConfiguration(1.8e9, 1.71e9, 25);
+        outEnbDevs = outHelper->InstallEnbDevice(outEnbNodes);
+        outUeDevs = outHelper->InstallUeDevice(outUeNodes);
+        outHelper->AssignStreams(outEnbDevs, streamBase);
+        outHelper->AssignStreams(outUeDevs, streamBase + 10);
+
+        outEnbDev = DynamicCast<EmtcEnbNetDevice>(outEnbDevs.Get(0));
+        outUeDev = DynamicCast<EmtcUeNetDevice>(outUeDevs.Get(0));
+    }
+
+    /**
+     * @brief Sub-test 1: Verify C-RNTI is released on entering RRC_IDLE and RRC_PSM, and MO UL
+     *        data wake-up from both RRC_IDLE and RRC_PSM goes through RRC_CONNECTING + 4-step
+     *        OTA RACH (never 0 ms teleporting to RRC_CONNECTED).
+     */
+    void VerifyRntiReleaseOnIdleAndPsmAndMoRachWakeup()
+    {
+        // Part 1a: Direct attach -> RRC_IDLE (RNTI released) -> MO SendUlData -> 4-step OTA RACH.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+            std::vector<EnbUlPacketRecord> enbUlRx;
+
+            uint16_t oldRnti = 0;
+            EmtcRrcState stateInIdle = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rrcRntiInIdle = 999;
+            uint16_t phyRntiInIdle = 999;
+            uint64_t rachSuccessBeforeWake = 0;
+            uint32_t rachAttemptsBeforeWake = 0;
+
+            EmtcRrcState stateAtWake = EmtcRrcState::RRC_IDLE;
+            uint16_t rrcRntiAtWake = 999;
+            uint64_t rachSuccessAtWake = 999;
+
+            EmtcRrcState stateAfterWake = EmtcRrcState::RRC_IDLE;
+            uint16_t rrcRntiAfterWake = 0;
+            uint16_t phyRntiAfterWake = 0;
+            uint64_t rachSuccessAfterWake = 0;
+            uint32_t rachAttemptsAfterWake = 0;
+            Time lastRachDelayAfterWake = Seconds(0.0);
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1000,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev, Seconds(1.0), Seconds(5.0), MilliSeconds(200));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                oldRnti = ueDev->GetRrc()->GetRnti();
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                enbDev->GetRrc()->SetUlPacketRxCallback(
+                    MakeBoundCallback(&OnEnbUlPacketRx, &enbUlRx));
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(250), [&]() {
+                    stateInIdle = ueDev->GetRrc()->GetState();
+                    rrcRntiInIdle = ueDev->GetRrc()->GetRnti();
+                    phyRntiInIdle = ueDev->GetPhy()->GetRnti();
+                    rachSuccessBeforeWake = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsBeforeWake = ueDev->GetMac()->GetRachAttempts();
+
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(64));
+
+                    stateAtWake = ueDev->GetRrc()->GetState();
+                    rrcRntiAtWake = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAtWake = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(400), [&]() {
+                    stateAfterWake = ueDev->GetRrc()->GetState();
+                    rrcRntiAfterWake = ueDev->GetRrc()->GetRnti();
+                    phyRntiAfterWake = ueDev->GetPhy()->GetRnti();
+                    rachSuccessAfterWake = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAfterWake = ueDev->GetMac()->GetRachAttempts();
+                    lastRachDelayAfterWake = ueDev->GetRrc()->GetLastRachDelay();
+                });
+
+                Simulator::Stop(MilliSeconds(420));
+                Simulator::Run();
+            }
+
+            uint32_t prachAfterWake = 0;
+            uint32_t msg3AfterWake = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(250))
+                {
+                    if (s.signalType == EmtcSignalType::UL_PRACH)
+                    {
+                        ++prachAfterWake;
+                    }
+                    if (s.hasMsg3RrcReq)
+                    {
+                        ++msg3AfterWake;
+                    }
+                }
+            }
+
+            bool sawDirectIdleToConnected = false;
+            bool sawConnectingToConnected = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(250))
+                {
+                    if (tr.oldState == EmtcRrcState::RRC_IDLE &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawDirectIdleToConnected = true;
+                    }
+                    if (tr.oldState == EmtcRrcState::RRC_CONNECTING &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawConnectingToConnected = true;
+                    }
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_NE(oldRnti, 0u, "1a: Initial attach must assign a non-zero C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(stateInIdle,
+                                  EmtcRrcState::RRC_IDLE,
+                                  "1a: Inactivity timeout must transition UE to RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(rrcRntiInIdle,
+                                  0u,
+                                  "1a: UE RRC must release C-RNTI (0) upon entering RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiInIdle,
+                                  0u,
+                                  "1a: UE PHY must clear C-RNTI (0) upon entering RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAtWake,
+                EmtcRrcState::RRC_CONNECTING,
+                "1a: MO SendUlData from RRC_IDLE must enter RRC_CONNECTING, not teleport to CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(rrcRntiAtWake,
+                                  0u,
+                                  "1a: C-RNTI must stay 0 immediately after SendUlData before RACH");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAtWake,
+                                  rachSuccessBeforeWake,
+                                  "1a: eNB RACH success count must not increment in 0 ms");
+            NS_TEST_EXPECT_MSG_EQ(stateAfterWake,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "1a: UE must reach RRC_CONNECTED after OTA 4-step RACH");
+            NS_TEST_EXPECT_MSG_NE(rrcRntiAfterWake,
+                                  0u,
+                                  "1a: UE must acquire a valid C-RNTI after RACH");
+            NS_TEST_EXPECT_MSG_NE(rrcRntiAfterWake,
+                                  oldRnti,
+                                  "1a: OTA RACH wake-up must allocate a fresh C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiAfterWake,
+                                  rrcRntiAfterWake,
+                                  "1a: UE PHY RNTI must match newly allocated RRC C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAfterWake,
+                                  rachSuccessBeforeWake + 1,
+                                  "1a: eNB must record 1 OTA RACH completion for MO wake-up");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAfterWake,
+                                        rachAttemptsBeforeWake + 1,
+                                        "1a: UE MAC must perform >= 1 RACH attempt for MO wake-up");
+            NS_TEST_EXPECT_MSG_GT(lastRachDelayAfterWake,
+                                  Seconds(0.0),
+                                  "1a: OTA RACH access delay must be strictly positive");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(prachAfterWake,
+                                        1u,
+                                        "1a: UE must transmit Msg1 UL_PRACH on MO wake-up");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(msg3AfterWake,
+                                        1u,
+                                        "1a: UE must transmit Msg3 RRC_CONN_REQUEST on MO wake-up");
+            NS_TEST_EXPECT_MSG_EQ(sawDirectIdleToConnected,
+                                  false,
+                                  "1a: Direct RRC_IDLE -> RRC_CONNECTED teleport is forbidden");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingToConnected,
+                                  true,
+                                  "1a: UE must transition RRC_CONNECTING -> RRC_CONNECTED");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(enbUlRx.size(),
+                                        1u,
+                                        "1a: Queued MO UL packet must be delivered after RACH");
+            if (!enbUlRx.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(enbUlRx[0].rnti,
+                                      rrcRntiAfterWake,
+                                      "1a: Delivered UL packet must use the new RACH C-RNTI");
+                NS_TEST_EXPECT_MSG_EQ(enbUlRx[0].bytes,
+                                      64u,
+                                      "1a: Delivered MO UL packet size must match 64 bytes");
+            }
+        }
+
+        // Part 1b: AttachViaRach -> RRC_IDLE -> T3324 -> RRC_PSM (RNTI=0) -> MO SendUlData ->
+        //          2nd 4-step OTA RACH and UL packet delivery.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+            std::vector<EnbUlPacketRecord> enbUlRx;
+
+            EmtcRrcState firstState = EmtcRrcState::RRC_IDLE;
+            uint16_t firstRnti = 0;
+            uint64_t rachSuccessAfterInitial = 0;
+
+            EmtcRrcState stateInIdle = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rrcRntiInIdle = 999;
+            uint16_t phyRntiInIdle = 999;
+
+            EmtcRrcState stateInPsm = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rrcRntiInPsm = 999;
+            uint16_t phyRntiInPsm = 999;
+            bool isInPsmBeforeWake = false;
+            bool isReachableInPsm = true;
+
+            uint64_t rachSuccessBeforeWake = 0;
+            uint32_t rachAttemptsBeforeWake = 0;
+            EmtcRrcState stateAtWake = EmtcRrcState::RRC_PSM;
+            uint16_t rrcRntiAtWake = 999;
+            bool isInPsmAtWake = true;
+            bool isReachableAtWake = false;
+            uint64_t rachSuccessAtWake = 999;
+
+            EmtcRrcState stateAfterWake = EmtcRrcState::RRC_PSM;
+            uint16_t rrcRntiAfterWake = 0;
+            uint16_t phyRntiAfterWake = 0;
+            uint64_t rachSuccessAfterWake = 0;
+            uint32_t rachAttemptsAfterWake = 0;
+            Time lastRachDelayAfterWake = Seconds(0.0);
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1020,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev, MilliSeconds(200), Seconds(5.0), MilliSeconds(250));
+                helper->AttachViaRach(ueDevs, enbDev, MilliSeconds(100), MilliSeconds(0));
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                enbDev->GetRrc()->SetUlPacketRxCallback(
+                    MakeBoundCallback(&OnEnbUlPacketRx, &enbUlRx));
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(250), [&]() {
+                    firstState = ueDev->GetRrc()->GetState();
+                    firstRnti = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAfterInitial = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(450), [&]() {
+                    stateInIdle = ueDev->GetRrc()->GetState();
+                    rrcRntiInIdle = ueDev->GetRrc()->GetRnti();
+                    phyRntiInIdle = ueDev->GetPhy()->GetRnti();
+                });
+
+                Simulator::Schedule(MilliSeconds(650), [&]() {
+                    stateInPsm = ueDev->GetRrc()->GetState();
+                    rrcRntiInPsm = ueDev->GetRrc()->GetRnti();
+                    phyRntiInPsm = ueDev->GetPhy()->GetRnti();
+                    isInPsmBeforeWake = ueDev->GetRrc()->GetPowerSavingModel()->IsInPsm();
+                    isReachableInPsm = ueDev->GetRrc()->GetPowerSavingModel()->IsReachableForDl();
+                });
+
+                Simulator::Schedule(MilliSeconds(700), [&]() {
+                    rachSuccessBeforeWake = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsBeforeWake = ueDev->GetMac()->GetRachAttempts();
+
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(64));
+
+                    stateAtWake = ueDev->GetRrc()->GetState();
+                    rrcRntiAtWake = ueDev->GetRrc()->GetRnti();
+                    isInPsmAtWake = ueDev->GetRrc()->GetPowerSavingModel()->IsInPsm();
+                    isReachableAtWake = ueDev->GetRrc()->GetPowerSavingModel()->IsReachableForDl();
+                    rachSuccessAtWake = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(900), [&]() {
+                    stateAfterWake = ueDev->GetRrc()->GetState();
+                    rrcRntiAfterWake = ueDev->GetRrc()->GetRnti();
+                    phyRntiAfterWake = ueDev->GetPhy()->GetRnti();
+                    rachSuccessAfterWake = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAfterWake = ueDev->GetMac()->GetRachAttempts();
+                    lastRachDelayAfterWake = ueDev->GetRrc()->GetLastRachDelay();
+                });
+
+                Simulator::Stop(MilliSeconds(920));
+                Simulator::Run();
+            }
+
+            uint32_t prachAfterWake = 0;
+            uint32_t msg3AfterWake = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(700))
+                {
+                    if (s.signalType == EmtcSignalType::UL_PRACH)
+                    {
+                        ++prachAfterWake;
+                    }
+                    if (s.hasMsg3RrcReq)
+                    {
+                        ++msg3AfterWake;
+                    }
+                }
+            }
+
+            bool sawDirectTeleport = false;
+            bool sawConnectingToConnected = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(700))
+                {
+                    if ((tr.oldState == EmtcRrcState::RRC_PSM ||
+                         tr.oldState == EmtcRrcState::RRC_IDLE) &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawDirectTeleport = true;
+                    }
+                    if (tr.oldState == EmtcRrcState::RRC_CONNECTING &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawConnectingToConnected = true;
+                    }
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(firstState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "1b: Initial AttachViaRach must connect UE");
+            NS_TEST_EXPECT_MSG_NE(firstRnti, 0u, "1b: Initial RACH must allocate a C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAfterInitial,
+                                  1u,
+                                  "1b: Initial RACH must record 1 eNB RACH completion");
+            NS_TEST_EXPECT_MSG_EQ(stateInIdle,
+                                  EmtcRrcState::RRC_IDLE,
+                                  "1b: UE must transition to RRC_IDLE after inactivity timer");
+            NS_TEST_EXPECT_MSG_EQ(rrcRntiInIdle,
+                                  0u,
+                                  "1b: UE RRC must release C-RNTI on RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiInIdle,
+                                  0u,
+                                  "1b: UE PHY must clear C-RNTI on RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(stateInPsm,
+                                  EmtcRrcState::RRC_PSM,
+                                  "1b: UE must enter RRC_PSM after T3324 expiry");
+            NS_TEST_EXPECT_MSG_EQ(rrcRntiInPsm,
+                                  0u,
+                                  "1b: UE RRC must keep C-RNTI released (0) in RRC_PSM");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiInPsm,
+                                  0u,
+                                  "1b: UE PHY must keep C-RNTI cleared (0) in RRC_PSM");
+            NS_TEST_EXPECT_MSG_EQ(isInPsmBeforeWake, true, "1b: Power model must be in PSM sleep");
+            NS_TEST_EXPECT_MSG_EQ(isReachableInPsm,
+                                  false,
+                                  "1b: UE must be unreachable for DL in PSM sleep");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAtWake,
+                EmtcRrcState::RRC_CONNECTING,
+                "1b: MO SendUlData from RRC_PSM must enter RRC_CONNECTING, not teleport to CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(rrcRntiAtWake,
+                                  0u,
+                                  "1b: C-RNTI must remain 0 immediately upon MO wake-up from PSM");
+            NS_TEST_EXPECT_MSG_EQ(isInPsmAtWake,
+                                  false,
+                                  "1b: MO wake-up must exit PSM sleep so radio can run RACH");
+            NS_TEST_EXPECT_MSG_EQ(isReachableAtWake,
+                                  true,
+                                  "1b: MO wake-up must enable DL RX to receive RAR and Msg4");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAtWake,
+                                  rachSuccessBeforeWake,
+                                  "1b: eNB RACH success count must not advance in 0 ms");
+            NS_TEST_EXPECT_MSG_EQ(stateAfterWake,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "1b: UE must reach RRC_CONNECTED after 2nd OTA 4-step RACH");
+            NS_TEST_EXPECT_MSG_NE(rrcRntiAfterWake,
+                                  0u,
+                                  "1b: 2nd RACH must assign a non-zero C-RNTI");
+            NS_TEST_EXPECT_MSG_NE(rrcRntiAfterWake,
+                                  firstRnti,
+                                  "1b: 2nd RACH after PSM must allocate a new C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiAfterWake,
+                                  rrcRntiAfterWake,
+                                  "1b: UE PHY RNTI must match new RRC C-RNTI after PSM wake-up");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAfterWake,
+                                  rachSuccessBeforeWake + 1,
+                                  "1b: eNB must record 2nd OTA RACH completion after PSM wake-up");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAfterWake,
+                                        rachAttemptsBeforeWake + 1,
+                                        "1b: UE MAC must issue >= 1 new RACH attempt from PSM");
+            NS_TEST_EXPECT_MSG_GT(lastRachDelayAfterWake,
+                                  Seconds(0.0),
+                                  "1b: PSM wake-up RACH delay must be strictly positive");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(prachAfterWake,
+                                        1u,
+                                        "1b: PSM wake-up must transmit Msg1 UL_PRACH over the air");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                msg3AfterWake,
+                1u,
+                "1b: PSM wake-up must transmit Msg3 RRC_CONN_REQUEST over the air");
+            NS_TEST_EXPECT_MSG_EQ(sawDirectTeleport,
+                                  false,
+                                  "1b: Direct RRC_PSM/RRC_IDLE -> RRC_CONNECTED teleport forbidden");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingToConnected,
+                                  true,
+                                  "1b: PSM wake-up must transition RRC_CONNECTING -> RRC_CONNECTED");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(enbUlRx.size(),
+                                        1u,
+                                        "1b: Queued MO UL packet must arrive at eNB after PSM RACH");
+            if (!enbUlRx.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(enbUlRx[0].rnti,
+                                      rrcRntiAfterWake,
+                                      "1b: Delivered UL packet must match post-PSM C-RNTI");
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: Verify removal of the m_servingEnbMac 0 ms out-of-band UE->eNB pointer:
+     *        (2a) blocked-UL MO wake-up from PSM neither teleports to RRC_CONNECTED nor flips
+     *             eNB DL reachability/triggers spontaneous Paging out-of-band, and
+     *        (2b) local eDRX sleep -> PTW wake-up does not invoke eNB SetUeDlReachability or
+     *             trigger out-of-band Paging/teleport.
+     */
+    void VerifyNoOutOfBandEnbBackdoorUnderRadioBlockage()
+    {
+        // Part 2a: Blocked-UL MO wake-up from RRC_PSM.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+            std::vector<DlPagingRecord> dlPagings;
+
+            EmtcRrcState stateAt400 = EmtcRrcState::RRC_PSM;
+            EmtcRrcState finalState = EmtcRrcState::RRC_CONNECTED;
+            uint16_t finalRnti = 999;
+            uint64_t dlGrantsAt350 = 0;
+            uint64_t dlGrantsAtEnd = 999;
+            std::size_t pagingCountAt350 = 0;
+            std::size_t pagingCountAtEnd = 999;
+            uint64_t rachSuccessAtEnd = 999;
+            uint32_t rachAttemptsAtEnd = 0;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1040,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev, MilliSeconds(150), Seconds(10.0), MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                uint16_t oldRnti = ueDev->GetRrc()->GetRnti();
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                auto dlPagingCb = MakeBoundCallback(&OnDlChannelPagingTx, &dlPagings);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlPagingCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb, dlPagingCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlPagingCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(350), [&, oldRnti]() {
+                    // Mark UE unreachable on eNB, buffer DL data, and sever UL radio channel.
+                    enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                    enbDev->GetRrc()->SendDlDataToRnti(oldRnti, Create<Packet>(64));
+                    enbDev->GetPhy()->GetUlSpectrumPhy()->SetExtraRxLossDb(150.0);
+                    dlGrantsAt350 = enbDev->GetMac()->GetTotalDlGrants();
+                    pagingCountAt350 = dlPagings.size();
+                });
+
+                Simulator::Schedule(MilliSeconds(400), [&]() {
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(64));
+                    stateAt400 = ueDev->GetRrc()->GetState();
+                });
+
+                Simulator::Schedule(MilliSeconds(3550), [&]() {
+                    finalState = ueDev->GetRrc()->GetState();
+                    finalRnti = ueDev->GetRrc()->GetRnti();
+                    dlGrantsAtEnd = enbDev->GetMac()->GetTotalDlGrants();
+                    pagingCountAtEnd = dlPagings.size();
+                    rachSuccessAtEnd = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAtEnd = ueDev->GetMac()->GetRachAttempts();
+                });
+
+                Simulator::Stop(MilliSeconds(3600));
+                Simulator::Run();
+            }
+
+            bool everConnectedAfter400 = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(400) && tr.newState == EmtcRrcState::RRC_CONNECTED)
+                {
+                    everConnectedAfter400 = true;
+                }
+            }
+            uint32_t ulPrachAfter400 = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(400) && s.signalType == EmtcSignalType::UL_PRACH)
+                {
+                    ++ulPrachAfter400;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAt400,
+                EmtcRrcState::RRC_CONNECTING,
+                "2a: Blocked-UL MO wake-up must enter RRC_CONNECTING, not RRC_CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(everConnectedAfter400,
+                                  false,
+                                  "2a: UE must never reach RRC_CONNECTED under 150 dB UL blockage");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulPrachAfter400,
+                                        1u,
+                                        "2a: UE must transmit OTA PRACH attempts during wake-up");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAtEnd,
+                                        1u,
+                                        "2a: UE MAC must log RACH attempts under blocked UL");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAtEnd,
+                                  0u,
+                                  "2a: eNB must record 0 RACH completions under 150 dB UL outage");
+            NS_TEST_EXPECT_MSG_NE(finalState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "2a: UE must not be RRC_CONNECTED after RACH exhaustion");
+            NS_TEST_EXPECT_MSG_NE(finalState,
+                                  EmtcRrcState::RRC_CONNECTING,
+                                  "2a: UE must leave RRC_CONNECTING after RACH exhaustion");
+            NS_TEST_EXPECT_MSG_EQ(finalRnti,
+                                  0u,
+                                  "2a: C-RNTI must remain 0 after failed MO RACH");
+            NS_TEST_EXPECT_MSG_EQ(
+                pagingCountAtEnd,
+                pagingCountAt350,
+                "2a: UE must not invoke m_servingEnbMac->SetUeDlReachability out-of-band to trigger Paging");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrantsAtEnd,
+                dlGrantsAt350,
+                "2a: UE must not flip eNB DL reachability out-of-band in 0 ms under UL blockage");
+        }
+
+        // Part 2b: Local eDRX sleep -> PTW transition must not poke eNB MAC out-of-band.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<DlPagingRecord> dlPagings;
+
+            bool inEdrxAt400 = false;
+            bool reachableAt850 = false;
+            EmtcRrcState stateAt850 = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiAt850 = 999;
+            std::size_t pagingAt400 = 0;
+            std::size_t pagingAt850 = 999;
+            uint64_t dlGrantsAt400 = 0;
+            uint64_t dlGrantsAt850 = 999;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1060,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnableEdrx(ueDev,
+                                       MilliSeconds(600),
+                                       MilliSeconds(150),
+                                       MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                uint16_t oldRnti = ueDev->GetRrc()->GetRnti();
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto dlPagingCb = MakeBoundCallback(&OnDlChannelPagingTx, &dlPagings);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlPagingCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, dlPagingCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlPagingCb);
+                });
+
+                // t=150 ms: RRC_IDLE + PTW [150..300 ms]; t=300 ms: EDRX_SLEEP [300..750 ms];
+                // t=750 ms: next PTW [750..900 ms].
+                Simulator::Schedule(MilliSeconds(400), [&, oldRnti]() {
+                    inEdrxAt400 = ueDev->GetRrc()->GetPowerSavingModel()->IsInEdrxSleep();
+                    enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                    enbDev->GetRrc()->SendDlDataToRnti(oldRnti, Create<Packet>(64));
+                    pagingAt400 = dlPagings.size();
+                    dlGrantsAt400 = enbDev->GetMac()->GetTotalDlGrants();
+                });
+
+                Simulator::Schedule(MilliSeconds(850), [&]() {
+                    reachableAt850 = ueDev->GetRrc()->GetPowerSavingModel()->IsReachableForDl();
+                    stateAt850 = ueDev->GetRrc()->GetState();
+                    rntiAt850 = ueDev->GetRrc()->GetRnti();
+                    pagingAt850 = dlPagings.size();
+                    dlGrantsAt850 = enbDev->GetMac()->GetTotalDlGrants();
+                });
+
+                Simulator::Stop(MilliSeconds(880));
+                Simulator::Run();
+            }
+
+            bool everConnectedAfter400 = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(400) && tr.newState == EmtcRrcState::RRC_CONNECTED)
+                {
+                    everConnectedAfter400 = true;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(inEdrxAt400, true, "2b: UE must be in eDRX sleep at t=400 ms");
+            NS_TEST_EXPECT_MSG_EQ(reachableAt850,
+                                  true,
+                                  "2b: UE must enter next eDRX PTW (reachable) by t=850 ms");
+            NS_TEST_EXPECT_MSG_EQ(
+                pagingAt850,
+                pagingAt400,
+                "2b: Local eDRX PTW wake-up must not call m_servingEnbMac->SetUeDlReachability to emit 0 ms Paging");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrantsAt850,
+                dlGrantsAt400,
+                "2b: Local eDRX PTW wake-up must not flip eNB DL reachability out-of-band");
+            NS_TEST_EXPECT_MSG_EQ(stateAt850,
+                                  EmtcRrcState::RRC_IDLE,
+                                  "2b: UE must stay in RRC_IDLE without out-of-band teleport");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt850, 0u, "2b: C-RNTI must stay released (0) in RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(everConnectedAfter400,
+                                  false,
+                                  "2b: UE must not teleport to RRC_CONNECTED during eDRX cycle");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Verify MT Paging reception in RRC_IDLE (with m_rnti == 0) triggers
+     *        4-step OTA RACH (TS 36.331 Sec. 5.3.2 & 5.3.3) instead of 0 ms RRC_CONNECTED
+     *        teleport, and fails cleanly without connecting when UL is blocked.
+     */
+    void VerifyPagingWakeupFromIdleUsesRachNotTeleport()
+    {
+        // Part 3a: Healthy UL+DL channel, explicit SendPaging(imsi, 0) in RRC_IDLE.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+
+            uint16_t oldRnti = 0;
+            EmtcRrcState stateAt250 = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiAt250 = 999;
+            uint64_t rachSuccessBefore = 0;
+            uint32_t rachAttemptsBefore = 0;
+
+            EmtcRrcState stateAt292 = EmtcRrcState::RRC_IDLE;
+            uint16_t rntiAt292 = 999;
+            uint64_t rachSuccessAt292 = 999;
+
+            EmtcRrcState stateAt390 = EmtcRrcState::RRC_IDLE;
+            uint16_t rntiAt390 = 0;
+            uint16_t phyRntiAt390 = 0;
+            uint64_t rachSuccessAt390 = 0;
+            uint32_t rachAttemptsAt390 = 0;
+            Time lastRachDelayAt390 = Seconds(0.0);
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1080,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev, Seconds(2.0), Seconds(10.0), MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                oldRnti = ueDev->GetRrc()->GetRnti();
+                uint64_t imsi = ueDev->GetImsi();
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(250), [&]() {
+                    stateAt250 = ueDev->GetRrc()->GetState();
+                    rntiAt250 = ueDev->GetRrc()->GetRnti();
+                    rachSuccessBefore = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsBefore = ueDev->GetMac()->GetRachAttempts();
+                });
+
+                // Transmit OTA Paging addressed by IMSI only (rnti=0) at t=290 ms -> decoded ~291 ms.
+                Simulator::Schedule(MilliSeconds(290), [enbDev, imsi]() {
+                    enbDev->GetMac()->SendPaging(imsi, 0);
+                });
+
+                // Sample 1 ms after Paging decode (before ~15-20 ms 4-step RACH can complete).
+                Simulator::Schedule(MilliSeconds(292), [&]() {
+                    stateAt292 = ueDev->GetRrc()->GetState();
+                    rntiAt292 = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAt292 = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(390), [&]() {
+                    stateAt390 = ueDev->GetRrc()->GetState();
+                    rntiAt390 = ueDev->GetRrc()->GetRnti();
+                    phyRntiAt390 = ueDev->GetPhy()->GetRnti();
+                    rachSuccessAt390 = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAt390 = ueDev->GetMac()->GetRachAttempts();
+                    lastRachDelayAt390 = ueDev->GetRrc()->GetLastRachDelay();
+                });
+
+                Simulator::Stop(MilliSeconds(410));
+                Simulator::Run();
+            }
+
+            uint32_t prachAfterPaging = 0;
+            uint32_t msg3AfterPaging = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(290))
+                {
+                    if (s.signalType == EmtcSignalType::UL_PRACH)
+                    {
+                        ++prachAfterPaging;
+                    }
+                    if (s.hasMsg3RrcReq)
+                    {
+                        ++msg3AfterPaging;
+                    }
+                }
+            }
+
+            bool sawDirectIdleToConnected = false;
+            bool sawConnectingToConnected = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(290))
+                {
+                    if (tr.oldState == EmtcRrcState::RRC_IDLE &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawDirectIdleToConnected = true;
+                    }
+                    if (tr.oldState == EmtcRrcState::RRC_CONNECTING &&
+                        tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawConnectingToConnected = true;
+                    }
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(stateAt250,
+                                  EmtcRrcState::RRC_IDLE,
+                                  "3a: UE must be in RRC_IDLE before Paging");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt250,
+                                  0u,
+                                  "3a: UE must hold C-RNTI 0 in RRC_IDLE before Paging");
+            NS_TEST_EXPECT_MSG_EQ(
+                stateAt292,
+                EmtcRrcState::RRC_CONNECTING,
+                "3a: Paging RX in RRC_IDLE must enter RRC_CONNECTING, not teleport to CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt292,
+                                  0u,
+                                  "3a: C-RNTI must stay 0 before Paging-triggered RACH completes");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAt292,
+                                  rachSuccessBefore,
+                                  "3a: RACH cannot complete within 1 ms of Paging RX");
+            NS_TEST_EXPECT_MSG_EQ(stateAt390,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "3a: UE must enter RRC_CONNECTED after Paging-triggered RACH");
+            NS_TEST_EXPECT_MSG_NE(rntiAt390, 0u, "3a: Paging RACH must assign a non-zero C-RNTI");
+            NS_TEST_EXPECT_MSG_NE(rntiAt390,
+                                  oldRnti,
+                                  "3a: Paging RACH must allocate a fresh C-RNTI");
+            NS_TEST_EXPECT_MSG_EQ(phyRntiAt390,
+                                  rntiAt390,
+                                  "3a: UE PHY RNTI must match new C-RNTI after Paging RACH");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAt390,
+                                  rachSuccessBefore + 1,
+                                  "3a: eNB must record 1 RACH completion for Paging wake-up");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAt390,
+                                        rachAttemptsBefore + 1,
+                                        "3a: UE MAC must perform RACH attempt after Paging");
+            NS_TEST_EXPECT_MSG_GT(lastRachDelayAt390,
+                                  Seconds(0.0),
+                                  "3a: Paging wake-up RACH delay must be strictly positive");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(prachAfterPaging,
+                                        1u,
+                                        "3a: Paging RX must trigger OTA UL_PRACH transmission");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(msg3AfterPaging,
+                                        1u,
+                                        "3a: Paging RX must trigger OTA Msg3 RRC_CONN_REQUEST");
+            NS_TEST_EXPECT_MSG_EQ(sawDirectIdleToConnected,
+                                  false,
+                                  "3a: Direct RRC_IDLE -> RRC_CONNECTED on Paging is forbidden");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingToConnected,
+                                  true,
+                                  "3a: Paging wake-up must transition RRC_CONNECTING -> RRC_CONNECTED");
+        }
+
+        // Part 3b: Blocked UL channel during explicit Paging RX -> attempts RACH, never connects.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+
+            EmtcRrcState finalState = EmtcRrcState::RRC_CONNECTED;
+            uint16_t finalRnti = 999;
+            uint64_t rachSuccessAtEnd = 999;
+            uint32_t rachAttemptsAtEnd = 0;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1100,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev, Seconds(5.0), Seconds(10.0), MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                uint64_t imsi = ueDev->GetImsi();
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(250), [enbDev]() {
+                    enbDev->GetPhy()->GetUlSpectrumPhy()->SetExtraRxLossDb(150.0);
+                });
+                Simulator::Schedule(MilliSeconds(290), [enbDev, imsi]() {
+                    enbDev->GetMac()->SendPaging(imsi, 0);
+                });
+                Simulator::Schedule(MilliSeconds(3450), [&]() {
+                    finalState = ueDev->GetRrc()->GetState();
+                    finalRnti = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAtEnd = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAtEnd = ueDev->GetMac()->GetRachAttempts();
+                });
+
+                Simulator::Stop(MilliSeconds(3500));
+                Simulator::Run();
+            }
+
+            bool sawConnectingAfter290 = false;
+            bool everConnectedAfter290 = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(290))
+                {
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTING)
+                    {
+                        sawConnectingAfter290 = true;
+                    }
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        everConnectedAfter290 = true;
+                    }
+                }
+            }
+            uint32_t ulPrachAfter290 = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(290) && s.signalType == EmtcSignalType::UL_PRACH)
+                {
+                    ++ulPrachAfter290;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingAfter290,
+                                  true,
+                                  "3b: Paging RX under UL outage must enter RRC_CONNECTING");
+            NS_TEST_EXPECT_MSG_EQ(everConnectedAfter290,
+                                  false,
+                                  "3b: Paging RX must never reach RRC_CONNECTED under UL blockage");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulPrachAfter290,
+                                        1u,
+                                        "3b: UE must transmit OTA PRACH attempts upon Paging RX");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAtEnd,
+                                        1u,
+                                        "3b: UE MAC must record RACH attempts upon Paging RX");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAtEnd,
+                                  0u,
+                                  "3b: eNB must record 0 RACH completions under UL outage");
+            NS_TEST_EXPECT_MSG_NE(finalState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "3b: UE must not be RRC_CONNECTED after failed Paging RACH");
+            NS_TEST_EXPECT_MSG_NE(finalState,
+                                  EmtcRrcState::RRC_CONNECTING,
+                                  "3b: UE must exit RRC_CONNECTING after RACH exhaustion");
+            NS_TEST_EXPECT_MSG_EQ(finalRnti,
+                                  0u,
+                                  "3b: C-RNTI must stay 0 after failed Paging RACH");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Verify periodic TAU on T3412 expiry performs real over-the-air radio
+     *        signaling (RACH/RRC establishment + UL TX) consuming real TX time and energy,
+     *        returns to PSM with C-RNTI released afterward, and cannot connect when UL is blocked.
+     */
+    void VerifyPeriodicTauOtaSignalingAndEnergy()
+    {
+        // Part 4a: Healthy channel: Connected -> IDLE (150 ms) -> PSM (350 ms) -> T3412 TAU
+        //          (950 ms) -> OTA RACH + TX energy -> return to PSM (by 1500 ms).
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+
+            EmtcRrcState stateBeforeTau = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiBeforeTau = 999;
+            bool isInPsmBeforeTau = false;
+            double txTimeBeforeTau = 0.0;
+            uint64_t rachSuccessBeforeTau = 0;
+            uint32_t rachAttemptsBeforeTau = 0;
+
+            double txTimeAfterTau = 0.0;
+            uint64_t rachSuccessAfterTau = 0;
+            uint32_t rachAttemptsAfterTau = 0;
+
+            EmtcRrcState statePostTauPsm = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiPostTauPsm = 999;
+            bool isInPsmPostTau = false;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1120,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                // Inactivity=150 ms -> IDLE at 150 ms; T3324=200 ms -> PSM at 350 ms;
+                // T3412=800 ms -> periodic TAU at 150 + 800 = 950 ms.
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(200),
+                                      MilliSeconds(800),
+                                      MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(850), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    stateBeforeTau = ueDev->GetRrc()->GetState();
+                    rntiBeforeTau = ueDev->GetRrc()->GetRnti();
+                    isInPsmBeforeTau = ps->IsInPsm();
+                    txTimeBeforeTau =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessBeforeTau = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsBeforeTau = ueDev->GetMac()->GetRachAttempts();
+                });
+
+                Simulator::Schedule(MilliSeconds(1150), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    txTimeAfterTau =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAfterTau = enbDev->GetMac()->GetRachSuccessCount();
+                    rachAttemptsAfterTau = ueDev->GetMac()->GetRachAttempts();
+                });
+
+                Simulator::Schedule(MilliSeconds(1500), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    statePostTauPsm = ueDev->GetRrc()->GetState();
+                    rntiPostTauPsm = ueDev->GetRrc()->GetRnti();
+                    isInPsmPostTau = ps->IsInPsm();
+                });
+
+                Simulator::Stop(MilliSeconds(1520));
+                Simulator::Run();
+            }
+
+            uint32_t ulPrachInTau = 0;
+            uint32_t ulPuschInTau = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(949) && s.at <= MilliSeconds(1150))
+                {
+                    if (s.signalType == EmtcSignalType::UL_PRACH)
+                    {
+                        ++ulPrachInTau;
+                    }
+                    if (s.signalType == EmtcSignalType::UL_PUSCH)
+                    {
+                        ++ulPuschInTau;
+                    }
+                }
+            }
+
+            bool sawConnectingInTau = false;
+            bool sawConnectedInTau = false;
+            bool sawDirectTeleportInTau = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(949) && tr.at <= MilliSeconds(1150))
+                {
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTING)
+                    {
+                        sawConnectingInTau = true;
+                    }
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawConnectedInTau = true;
+                        if (tr.oldState == EmtcRrcState::RRC_PSM ||
+                            tr.oldState == EmtcRrcState::RRC_IDLE)
+                        {
+                            sawDirectTeleportInTau = true;
+                        }
+                    }
+                }
+            }
+
+            const double deltaTxTimeSec = txTimeAfterTau - txTimeBeforeTau;
+
+            NS_TEST_EXPECT_MSG_EQ(stateBeforeTau,
+                                  EmtcRrcState::RRC_PSM,
+                                  "4a: UE must be in RRC_PSM before T3412 expiry");
+            NS_TEST_EXPECT_MSG_EQ(rntiBeforeTau, 0u, "4a: C-RNTI must be 0 in RRC_PSM before TAU");
+            NS_TEST_EXPECT_MSG_EQ(isInPsmBeforeTau,
+                                  true,
+                                  "4a: Power model must be in PSM_SLEEP before T3412 expiry");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulPrachInTau,
+                1u,
+                "4a: Periodic TAU on T3412 expiry must transmit OTA Msg1 UL_PRACH");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulPuschInTau,
+                1u,
+                "4a: Periodic TAU on T3412 expiry must transmit OTA UL_PUSCH (Msg3/TAU)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                rachSuccessAfterTau,
+                rachSuccessBeforeTau + 1,
+                "4a: Periodic TAU must complete OTA RACH/RRC establishment at eNB");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                rachAttemptsAfterTau,
+                rachAttemptsBeforeTau + 1,
+                "4a: Periodic TAU must execute UE MAC RACH attempt");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                deltaTxTimeSec,
+                0.001,
+                "4a: Periodic TAU must consume real UL TX radio time and TX energy (>= 1 ms)");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingInTau,
+                                  true,
+                                  "4a: Periodic TAU must enter RRC_CONNECTING");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectedInTau,
+                                  true,
+                                  "4a: Periodic TAU must establish RRC_CONNECTED via RACH");
+            NS_TEST_EXPECT_MSG_EQ(
+                sawDirectTeleportInTau,
+                false,
+                "4a: Periodic TAU must not teleport directly from PSM/IDLE to RRC_CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(statePostTauPsm,
+                                  EmtcRrcState::RRC_PSM,
+                                  "4a: UE must return to RRC_PSM after TAU + inactivity + T3324");
+            NS_TEST_EXPECT_MSG_EQ(isInPsmPostTau,
+                                  true,
+                                  "4a: Power model must re-enter PSM_SLEEP after TAU cycle");
+            NS_TEST_EXPECT_MSG_EQ(rntiPostTauPsm,
+                                  0u,
+                                  "4a: UE must release C-RNTI again upon returning to PSM after TAU");
+        }
+
+        // Part 4b: Blocked UL channel during T3412 TAU expiry -> attempts PRACH & consumes TX
+        //          energy, but never teleports to RRC_CONNECTED.
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+
+            double txTimeBeforeTau = 0.0;
+            double txTimeAfterTau = 0.0;
+            uint64_t rachSuccessBeforeTau = 0;
+            uint64_t rachSuccessAfterTau = 999;
+            uint16_t rntiAtEnd = 999;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1140,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(200),
+                                      MilliSeconds(800),
+                                      MilliSeconds(150));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(850), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    enbDev->GetPhy()->GetUlSpectrumPhy()->SetExtraRxLossDb(150.0);
+                    txTimeBeforeTau =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessBeforeTau = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(1330), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    txTimeAfterTau =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAfterTau = enbDev->GetMac()->GetRachSuccessCount();
+                    rntiAtEnd = ueDev->GetRrc()->GetRnti();
+                });
+
+                Simulator::Stop(MilliSeconds(1350));
+                Simulator::Run();
+            }
+
+            uint32_t ulPrachAfterTau = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(949) && s.signalType == EmtcSignalType::UL_PRACH)
+                {
+                    ++ulPrachAfterTau;
+                }
+            }
+            bool sawConnectingAfterTau = false;
+            bool everConnectedAfterTau = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(949))
+                {
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTING)
+                    {
+                        sawConnectingAfterTau = true;
+                    }
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        everConnectedAfterTau = true;
+                    }
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulPrachAfterTau,
+                                        1u,
+                                        "4b: Blocked-UL TAU must still transmit OTA PRACH attempts");
+            NS_TEST_EXPECT_MSG_GT(txTimeAfterTau,
+                                  txTimeBeforeTau,
+                                  "4b: Blocked-UL TAU PRACH attempts must consume real TX energy");
+            NS_TEST_EXPECT_MSG_EQ(sawConnectingAfterTau,
+                                  true,
+                                  "4b: Blocked-UL TAU must enter RRC_CONNECTING");
+            NS_TEST_EXPECT_MSG_EQ(everConnectedAfterTau,
+                                  false,
+                                  "4b: Blocked-UL TAU must never teleport to RRC_CONNECTED");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAfterTau,
+                                  rachSuccessBeforeTau,
+                                  "4b: eNB must record 0 RACH completions under UL outage");
+            NS_TEST_EXPECT_MSG_EQ(rntiAtEnd, 0u, "4b: C-RNTI must stay 0 during blocked-UL TAU");
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: Verify 3GPP TS 24.301 T3412/T3324 concurrency: both timers start on
+     *        entering RRC_IDLE so T3412 <= T3324 never waits an extra T3412 after T3324, and
+     *        full-stack OTA TAU executes on T3412 expiry both when T3412 < T3324 and T3412 == T3324.
+     */
+    void VerifyT3412LessOrEqualT3324NoExtraWait()
+    {
+        // Part 5a: Standalone EmtcPowerSavingModel with T3412 == T3324.
+        // Inactivity=100 ms -> IDLE at 100 ms; T3324=300 ms, T3412=300 ms -> TAU at 400 ms
+        // (NOT 100 + 300 + 300 = 700 ms).
+        {
+            std::vector<Time> tauTimes;
+            {
+                Ptr<EmtcPowerSavingModel> psModel = CreateObject<EmtcPowerSavingModel>();
+                SimGuard simGuard;
+                simGuard.toDispose.push_back(psModel);
+
+                psModel->SetPsmEnabled(true);
+                psModel->SetInactivityTimer(MilliSeconds(100));
+                psModel->SetT3324(MilliSeconds(300));
+                psModel->SetT3412(MilliSeconds(300));
+                psModel->SetTauWakeupCallback(MakeBoundCallback(
+                    +[](std::vector<Time>* out) { out->push_back(Simulator::Now()); },
+                    &tauTimes));
+                psModel->EnterConnected();
+
+                Simulator::Stop(MilliSeconds(900));
+                Simulator::Run();
+            }
+
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(tauTimes.size(),
+                                        1u,
+                                        "5a: T3412 == T3324 must fire periodic TAU callback");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                tauTimes[0].GetSeconds(),
+                0.400,
+                0.002,
+                "5a: When T3412 == T3324 (300 ms), T3412 must expire at t_idle + T3412 (0.4 s), "
+                "not wait an extra T3412 (0.7 s)");
+        }
+
+        // Part 5b: Standalone EmtcPowerSavingModel with T3412 < T3324.
+        // Inactivity=100 ms -> IDLE at 100 ms; T3324=500 ms, T3412=250 ms -> TAU at 350 ms
+        // (BEFORE T3324 at 600 ms, and NOT 850 ms), without entering PSM first.
+        {
+            std::vector<Time> tauTimes;
+            bool enteredPsmBeforeFirstTau = false;
+            {
+                Ptr<EmtcPowerSavingModel> psModel = CreateObject<EmtcPowerSavingModel>();
+                SimGuard simGuard;
+                simGuard.toDispose.push_back(psModel);
+
+                psModel->SetPsmEnabled(true);
+                psModel->SetInactivityTimer(MilliSeconds(100));
+                psModel->SetT3324(MilliSeconds(500));
+                psModel->SetT3412(MilliSeconds(250));
+                psModel->SetTauWakeupCallback(MakeBoundCallback(
+                    +[](std::vector<Time>* out) { out->push_back(Simulator::Now()); },
+                    &tauTimes));
+
+                auto psStateCb = MakeBoundCallback(
+                    +[](const std::vector<Time>* taus,
+                        bool* psmBeforeTau,
+                        uint8_t /*oldS*/,
+                        uint8_t newS,
+                        double /*energyJ*/) {
+                        if (static_cast<EmtcPowerState>(newS) == EmtcPowerState::PSM_SLEEP &&
+                            taus->empty())
+                        {
+                            *psmBeforeTau = true;
+                        }
+                    },
+                    &tauTimes,
+                    &enteredPsmBeforeFirstTau);
+                psModel->TraceConnectWithoutContext("PowerStateChange", psStateCb);
+                simGuard.cleanups.push_back([psModel, psStateCb]() {
+                    psModel->TraceDisconnectWithoutContext("PowerStateChange", psStateCb);
+                });
+
+                psModel->EnterConnected();
+
+                Simulator::Stop(MilliSeconds(1000));
+                Simulator::Run();
+            }
+
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(tauTimes.size(),
+                                        1u,
+                                        "5b: T3412 < T3324 must fire periodic TAU callback");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                tauTimes[0].GetSeconds(),
+                0.350,
+                0.002,
+                "5b: When T3412 (250 ms) < T3324 (500 ms), T3412 must expire at t_idle + T3412 "
+                "(0.35 s), not wait for T3324 or an extra T3412");
+            NS_TEST_EXPECT_MSG_EQ(
+                enteredPsmBeforeFirstTau,
+                false,
+                "5b: When T3412 < T3324, UE must trigger TAU before T3324 puts it into PSM");
+        }
+
+        // Part 5c: Standalone EmtcPowerSavingModel regression check for T3412 > T3324.
+        // Inactivity=100 ms -> IDLE at 100 ms; T3324=200 ms -> PSM at 300 ms;
+        // T3412=700 ms -> TAU at 800 ms.
+        {
+            std::vector<Time> tauTimes;
+            bool inPsmAt500 = false;
+            {
+                Ptr<EmtcPowerSavingModel> psModel = CreateObject<EmtcPowerSavingModel>();
+                SimGuard simGuard;
+                simGuard.toDispose.push_back(psModel);
+
+                psModel->SetPsmEnabled(true);
+                psModel->SetInactivityTimer(MilliSeconds(100));
+                psModel->SetT3324(MilliSeconds(200));
+                psModel->SetT3412(MilliSeconds(700));
+                psModel->SetTauWakeupCallback(MakeBoundCallback(
+                    +[](std::vector<Time>* out) { out->push_back(Simulator::Now()); },
+                    &tauTimes));
+                psModel->EnterConnected();
+
+                Simulator::Schedule(MilliSeconds(500), [&]() { inPsmAt500 = psModel->IsInPsm(); });
+
+                Simulator::Stop(MilliSeconds(1000));
+                Simulator::Run();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(inPsmAt500,
+                                  true,
+                                  "5c: When T3412 > T3324, UE must sleep in PSM between T3324 and T3412");
+            NS_TEST_ASSERT_MSG_GT_OR_EQ(tauTimes.size(),
+                                        1u,
+                                        "5c: T3412 > T3324 must fire periodic TAU callback");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                tauTimes[0].GetSeconds(),
+                0.800,
+                0.002,
+                "5c: When T3412 (700 ms) > T3324 (200 ms), T3412 must expire at t_idle + T3412 (0.8 s)");
+        }
+
+        // Part 5d: Full-stack UE+eNB with T3412 < T3324 (T3412=250 ms, T3324=500 ms, Inactivity=100 ms).
+        // T3412 expires at t=350 ms while UE is in RRC_IDLE (before T3324 at 600 ms) and must
+        // execute real OTA TAU RACH + TX energy within [349 ms, 480 ms].
+        {
+            std::vector<RrcTransition> transitions;
+            std::vector<UlSignalRecord> ulSignals;
+
+            EmtcRrcState stateAt300 = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiAt300 = 999;
+            bool inPsmAt300 = true;
+            double txTimeAt300 = 0.0;
+            uint64_t rachSuccessAt300 = 0;
+
+            double txTimeAt480 = 0.0;
+            uint64_t rachSuccessAt480 = 0;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1160,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(500),
+                                      MilliSeconds(250),
+                                      MilliSeconds(100));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([ueDev, helper, stateCb, ulCb]() {
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(300), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    stateAt300 = ueDev->GetRrc()->GetState();
+                    rntiAt300 = ueDev->GetRrc()->GetRnti();
+                    inPsmAt300 = ps->IsInPsm();
+                    txTimeAt300 =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAt300 = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(480), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    txTimeAt480 =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAt480 = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Stop(MilliSeconds(500));
+                Simulator::Run();
+            }
+
+            uint32_t ulPrachInWindow = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(349) && s.at <= MilliSeconds(480) &&
+                    s.signalType == EmtcSignalType::UL_PRACH)
+                {
+                    ++ulPrachInWindow;
+                }
+            }
+            bool sawConnecting = false;
+            bool sawConnected = false;
+            for (const auto& tr : transitions)
+            {
+                if (tr.at >= MilliSeconds(349) && tr.at <= MilliSeconds(480))
+                {
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTING)
+                    {
+                        sawConnecting = true;
+                    }
+                    if (tr.newState == EmtcRrcState::RRC_CONNECTED)
+                    {
+                        sawConnected = true;
+                    }
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(stateAt300,
+                                  EmtcRrcState::RRC_IDLE,
+                                  "5d: UE must be in RRC_IDLE at t=300 ms before T3412=250 ms");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt300, 0u, "5d: C-RNTI must be 0 in RRC_IDLE");
+            NS_TEST_EXPECT_MSG_EQ(inPsmAt300,
+                                  false,
+                                  "5d: UE must not be in PSM at t=300 ms (T3324=500 ms)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulPrachInWindow,
+                1u,
+                "5d: Full-stack T3412 < T3324 must transmit OTA UL_PRACH at t_idle + T3412 (350 ms)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                rachSuccessAt480,
+                rachSuccessAt300 + 1,
+                "5d: Full-stack T3412 < T3324 must complete OTA TAU RACH before T3324");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                txTimeAt480 - txTimeAt300,
+                0.001,
+                "5d: Full-stack T3412 < T3324 TAU must consume real UL TX time/energy");
+            NS_TEST_EXPECT_MSG_EQ(sawConnecting,
+                                  true,
+                                  "5d: Full-stack T3412 < T3324 TAU must enter RRC_CONNECTING");
+            NS_TEST_EXPECT_MSG_EQ(sawConnected,
+                                  true,
+                                  "5d: Full-stack T3412 < T3324 TAU must establish RRC_CONNECTED");
+        }
+
+        // Part 5e: Full-stack UE+eNB with T3412 == T3324 (T3412=300 ms, T3324=300 ms, Inactivity=100 ms).
+        // T3412 expires at t=400 ms (NOT 700 ms) and executes real OTA TAU within [399 ms, 550 ms].
+        {
+            std::vector<UlSignalRecord> ulSignals;
+            double txTimeAt350 = 0.0;
+            uint64_t rachSuccessAt350 = 0;
+            double txTimeAt550 = 0.0;
+            uint64_t rachSuccessAt550 = 0;
+
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+                Ptr<EmtcUeNetDevice> ueDev;
+                SimGuard simGuard;
+
+                BuildSingleUeCell(1180,
+                                  enbDev,
+                                  ueDev,
+                                  helper,
+                                  enbNodes,
+                                  ueNodes,
+                                  enbDevs,
+                                  ueDevs);
+
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(300),
+                                      MilliSeconds(300),
+                                      MilliSeconds(100));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                auto ulCb = MakeBoundCallback(&OnUlChannelTx, &ulSignals);
+                helper->GetUlChannel()->TraceConnectWithoutContext("TxSigParams", ulCb);
+                simGuard.cleanups.push_back([helper, ulCb]() {
+                    helper->GetUlChannel()->TraceDisconnectWithoutContext("TxSigParams", ulCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(350), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    txTimeAt350 =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAt350 = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Schedule(MilliSeconds(550), [&]() {
+                    auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                    txTimeAt550 =
+                        ps->GetEnergySummary()
+                            .timeInStateSec[static_cast<std::size_t>(EmtcPowerState::TX)];
+                    rachSuccessAt550 = enbDev->GetMac()->GetRachSuccessCount();
+                });
+
+                Simulator::Stop(MilliSeconds(570));
+                Simulator::Run();
+            }
+
+            uint32_t ulPrachInWindow = 0;
+            for (const auto& s : ulSignals)
+            {
+                if (s.at >= MilliSeconds(399) && s.at <= MilliSeconds(550) &&
+                    s.signalType == EmtcSignalType::UL_PRACH)
+                {
+                    ++ulPrachInWindow;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulPrachInWindow,
+                1u,
+                "5e: Full-stack T3412 == T3324 must transmit OTA UL_PRACH at 400 ms (not 700 ms)");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                rachSuccessAt550,
+                rachSuccessAt350 + 1,
+                "5e: Full-stack T3412 == T3324 must complete OTA TAU RACH by 550 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                txTimeAt550 - txTimeAt350,
+                0.001,
+                "5e: Full-stack T3412 == T3324 TAU must consume real UL TX time/energy");
+        }
+    }
+
+    /**
+     * @brief Verify TS 36.331 Sec. 5.3.8.3 RLC reset on RRC release so post-IDLE/RACH DL SDUs
+     *        from a fresh eNB dlRlc (m_nextSduId=1) are not dropped as stale duplicates.
+     */
+    void VerifyPostIdleRachDlRlcReset()
+    {
+        uint64_t dlRxPreIdle = 0;
+        EmtcRrcState stateIdle = EmtcRrcState::RRC_CONNECTED;
+        EmtcRrcState statePostWakeup = EmtcRrcState::RRC_IDLE;
+        uint16_t postWakeupRnti = 0;
+        uint64_t dlRxPostWakeup = 0;
+        uint64_t dupDropsPostWakeup = 999;
+
+        {
+            NodeContainer enbNodes;
+            NodeContainer ueNodes;
+            NetDeviceContainer enbDevs;
+            NetDeviceContainer ueDevs;
+            Ptr<EmtcHelper> helper;
+            Ptr<EmtcEnbNetDevice> enbDev;
+            Ptr<EmtcUeNetDevice> ueDev;
+            SimGuard simGuard;
+
+            BuildSingleUeCell(1190,
+                              enbDev,
+                              ueDev,
+                              helper,
+                              enbNodes,
+                              ueNodes,
+                              enbDevs,
+                              ueDevs);
+
+            EmtcHelper::EnablePsm(ueDev, Seconds(2.0), Seconds(10.0), MilliSeconds(150));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            const uint16_t initialRnti = ueDev->GetRrc()->GetRnti();
+            const uint64_t imsi = ueDev->GetImsi();
+
+            // Deliver 2 DL packets while RRC_CONNECTED (populates UE m_dlRlc sduIds 1 and 2).
+            Simulator::Schedule(MilliSeconds(10), [enbDev, initialRnti]() {
+                enbDev->GetRrc()->SendDlDataToRnti(initialRnti, Create<Packet>(32));
+            });
+            Simulator::Schedule(MilliSeconds(35), [enbDev, initialRnti]() {
+                enbDev->GetRrc()->SendDlDataToRnti(initialRnti, Create<Packet>(32));
+            });
+
+            // Wait for both DL packets to arrive and inactivity timer (150 ms) to enter RRC_IDLE.
+            Simulator::Schedule(MilliSeconds(350), [&]() {
+                dlRxPreIdle = ueDev->GetRrc()->GetDlRlc()->GetRxSduCount();
+                stateIdle = ueDev->GetRrc()->GetState();
+            });
+
+            // Wake UE from RRC_IDLE via OTA Paging + 4-step RACH (eNB creates fresh dlRlc sduId=1).
+            Simulator::Schedule(MilliSeconds(380), [enbDev, imsi]() {
+                enbDev->GetMac()->SendPaging(imsi, 0);
+            });
+
+            // Send 2 fresh DL packets after OTA RACH reconnect.
+            Simulator::Schedule(MilliSeconds(500), [enbDev, ueDev]() {
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                if (rnti != 0)
+                {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(32));
+                }
+            });
+            Simulator::Schedule(MilliSeconds(530), [enbDev, ueDev]() {
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                if (rnti != 0)
+                {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(32));
+                }
+            });
+
+            Simulator::Schedule(MilliSeconds(620), [&]() {
+                statePostWakeup = ueDev->GetRrc()->GetState();
+                postWakeupRnti = ueDev->GetRrc()->GetRnti();
+                dlRxPostWakeup = ueDev->GetRrc()->GetDlRlc()->GetRxSduCount();
+                dupDropsPostWakeup = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+            });
+
+            Simulator::Stop(MilliSeconds(640));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(dlRxPreIdle,
+                              2u,
+                              "6: Both pre-IDLE DL SDUs must be delivered before RRC release");
+        NS_TEST_EXPECT_MSG_EQ(stateIdle,
+                              EmtcRrcState::RRC_IDLE,
+                              "6: UE must enter RRC_IDLE after inactivity timeout");
+        NS_TEST_EXPECT_MSG_EQ(statePostWakeup,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "6: UE must reconnect via OTA RACH after paging");
+        NS_TEST_EXPECT_MSG_NE(postWakeupRnti,
+                              0u,
+                              "6: UE must hold a valid C-RNTI after OTA RACH wakeup");
+        NS_TEST_EXPECT_MSG_EQ(
+            dlRxPostWakeup,
+            4u,
+            "6: Both post-IDLE DL SDUs must be delivered (UE dlRlc reset on RRC release)");
+        NS_TEST_EXPECT_MSG_EQ(
+            dupDropsPostWakeup,
+            0u,
+            "6: Fresh post-wakeup DL SDUs must not be dropped as stale duplicates");
+    }
+
+    void DoRun() override
+    {
+        VerifyRntiReleaseOnIdleAndPsmAndMoRachWakeup();
+        VerifyNoOutOfBandEnbBackdoorUnderRadioBlockage();
+        VerifyPagingWakeupFromIdleUsesRachNotTeleport();
+        VerifyPeriodicTauOtaSignalingAndEnergy();
+        VerifyT3412LessOrEqualT3324NoExtraWait();
+        VerifyPostIdleRachDlRlcReset();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -8608,6 +10568,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcRsrpPerReAndEnbTxPowerBudgetTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcSibBlerMpdcchGateAndDlCtrlHarqIsolationTestCase(),
                     TestCase::Duration::QUICK);
+        AddTestCase(new EmtcPsmIdleRachAndOtaTauTestCase(), TestCase::Duration::QUICK);
     }
 };
 

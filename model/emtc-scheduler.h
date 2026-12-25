@@ -111,6 +111,12 @@ class EmtcScheduler : public Object
                             uint64_t startSf,
                             uint64_t endSf);
 
+    /**
+     * @brief Clear per-UE local timeline reservations when a C-RNTI is retired.
+     * @param rnti Retired UE C-RNTI.
+     */
+    void RemoveUe(uint16_t rnti);
+
   protected:
     /**
      * @brief Order candidate UEs for scheduling priority (overridden by RR, PF, CE-Aware subclasses).

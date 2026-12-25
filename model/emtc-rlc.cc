@@ -277,6 +277,33 @@ EmtcRlc::SetRxSduCallback(RxSduCallback cb)
     m_rxSduCb = cb;
 }
 
+void
+EmtcRlc::ResetForRrcRelease(bool preserveTxQueue)
+{
+    NS_LOG_FUNCTION(this << preserveTxQueue);
+    m_rxReassembly.clear();
+    m_deliveredSduSet.clear();
+    m_deliveredSduOrder.clear();
+
+    if (!preserveTxQueue)
+    {
+        m_txQueue.clear();
+        m_queuedBytes = 0;
+        m_nextSduId = 1;
+        return;
+    }
+
+    m_queuedBytes = 0;
+    uint32_t nextId = 1;
+    for (auto& entry : m_txQueue)
+    {
+        entry.sduId = nextId++;
+        entry.nextOffset = 0;
+        m_queuedBytes += entry.totalSize;
+    }
+    m_nextSduId = nextId;
+}
+
 uint64_t
 EmtcRlc::GetTxSduCount() const
 {

@@ -181,6 +181,13 @@ EmtcScheduler::ReserveNarrowbands(EmtcDirection dir,
     MarkNarrowbandsBusy(dir, startNb, numNbs, startSf, endSf, false, 1, 1);
 }
 
+void
+EmtcScheduler::RemoveUe(uint16_t rnti)
+{
+    m_ueLocalDlBusySf.erase(rnti);
+    m_ueLocalUlBusySf.erase(rnti);
+}
+
 bool
 EmtcScheduler::IsUeFreeForWindow(uint16_t rnti,
                                  EmtcDirection dir,

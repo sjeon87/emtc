@@ -298,7 +298,17 @@ EmtcHarqEntity::ClearRxSoftBuffer(uint8_t processId)
     }
     m_rxProcesses[processId].combinedSinrLinear = 0.0;
     m_rxProcesses[processId].retxCount = 0;
+    m_rxProcesses[processId].lastNdi = false;
     m_rxProcesses[processId].hasPendingSoftBuffer = false;
+}
+
+void
+EmtcHarqEntity::ClearAllRxSoftBuffers()
+{
+    for (uint8_t i = 0; i < m_numProcesses; ++i)
+    {
+        ClearRxSoftBuffer(i);
+    }
 }
 
 EmtcHarqStats

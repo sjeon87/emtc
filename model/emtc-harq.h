@@ -210,6 +210,12 @@ class EmtcHarqEntity : public Object
     void ClearRxSoftBuffer(uint8_t processId);
 
     /**
+     * @brief Clear all RX soft-combining buffers across every configured HARQ process
+     *        (3GPP TS 36.321 Sec. 5.9 / TS 36.331 Sec. 5.3.8.3).
+     */
+    void ClearAllRxSoftBuffers();
+
+    /**
      * @brief Get accumulated HARQ statistics.
      * @return EmtcHarqStats copy.
      */

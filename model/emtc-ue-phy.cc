@@ -155,6 +155,10 @@ EmtcUePhy::SetRnti(uint16_t rnti)
         {
             CancelPendingUlTransmissions();
             m_closedLoopTaUs = 0.0;
+            if (m_dlHarqEntity)
+            {
+                m_dlHarqEntity->ClearAllRxSoftBuffers();
+            }
         }
         m_authorizedDlGrants.clear();
         for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
