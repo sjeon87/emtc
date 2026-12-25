@@ -131,11 +131,12 @@ EmtcCommon::GetNarrowbandStartPrb(uint8_t nbIndex, uint16_t systemPrbs)
                                         << " out of range for systemPrbs=" << validPrbs);
 
     // 3GPP TS 36.211 Section 6.2.7:
-    // i_0 = floor(N_RB / 2) - 6 * floor(N_NB / 2)
-    // For odd N_RB (15, 75), skip center DC PRB when nbIndex >= numNbs / 2.
-    uint16_t i0 = (validPrbs / 2) - EMTC_PRBS_PER_NARROWBAND * (numNbs / 2);
+    // i_0 = floor(N_RB / 2) - 6 * N_NB / 2 = floor(N_RB / 2) - 3 * N_NB.
+    // For odd N_RB (15, 25, 75), skip center DC PRB when nbIndex >= N_NB / 2.
+    uint16_t i0 =
+        static_cast<uint16_t>((validPrbs / 2) - (EMTC_PRBS_PER_NARROWBAND * numNbs) / 2);
     uint16_t startPrb = static_cast<uint16_t>(EMTC_PRBS_PER_NARROWBAND * nbIndex + i0);
-    if ((validPrbs % 2 == 1) && (nbIndex >= (numNbs / 2)))
+    if ((validPrbs % 2 == 1) && (2 * nbIndex >= numNbs))
     {
         startPrb += 1;
     }

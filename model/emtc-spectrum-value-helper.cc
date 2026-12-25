@@ -81,10 +81,11 @@ EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(double centerFreqHz,
 
     for (uint16_t prb : activePrbs)
     {
-        if (prb < numPrbs)
-        {
-            (*txPsd)[prb] = psdWattsPerHz;
-        }
+        NS_ABORT_MSG_IF(prb >= numPrbs,
+                        "Active PRB index " << prb
+                                            << " out of range for system bandwidth numPrbs="
+                                            << numPrbs);
+        (*txPsd)[prb] = psdWattsPerHz;
     }
     return txPsd;
 }
