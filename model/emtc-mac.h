@@ -370,7 +370,8 @@ class EmtcUeMac : public Object
     EmtcCeMode m_ceMode{EmtcCeMode::CE_MODE_A};
     uint8_t m_pendingPreambleId{0};
     uint8_t m_attemptsAtCurrentCe{0};
-    uint32_t m_totalRachAttempts{0};
+    uint32_t m_procedureRachAttempts{0}; ///< Preamble attempts within current RACH procedure
+    uint32_t m_totalRachAttempts{0};     ///< Cumulative preamble attempts across all procedures
     Time m_rachStartTime{Seconds(0.0)};
     EventId m_rarTimeoutEvent;
     EventId m_contentionTimeoutEvent;

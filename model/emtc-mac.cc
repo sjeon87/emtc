@@ -999,7 +999,7 @@ EmtcUeMac::StartRandomAccess(std::optional<EmtcCeLevel> forcedCeLevel)
 
     m_activeDlGrants.clear();
     m_rachStartTime = Simulator::Now();
-    m_totalRachAttempts = 0;
+    m_procedureRachAttempts = 0;
     m_attemptsAtCurrentCe = 0;
 
     if (forcedCeLevel.has_value())
@@ -1041,6 +1041,7 @@ EmtcUeMac::SendNextRachPreamble()
     m_ceMode = cfg.ceMode;
 
     ++m_attemptsAtCurrentCe;
+    ++m_procedureRachAttempts;
     ++m_totalRachAttempts;
 
     uint32_t offset = m_rng->GetInteger(0, std::max<uint32_t>(1, cfg.numPreambles) - 1);
@@ -1101,7 +1102,7 @@ EmtcUeMac::OnRarWindowTimeout()
                                0,
                                m_ceLevel,
                                m_ceMode,
-                               m_totalRachAttempts,
+                               m_procedureRachAttempts,
                                Simulator::Now() - m_rachStartTime);
             }
             return;
@@ -1377,7 +1378,7 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
                            m_rnti,
                            m_ceLevel,
                            m_ceMode,
-                           m_totalRachAttempts,
+                           m_procedureRachAttempts,
                            Simulator::Now() - m_rachStartTime);
         }
         break;

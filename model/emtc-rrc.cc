@@ -297,7 +297,6 @@ EmtcUeRrc::DoDispose()
     }
     m_mac = nullptr;
     m_phy = nullptr;
-    m_servingEnbMac = nullptr;
     m_dlRlc = nullptr;
     m_ulRlc = nullptr;
     m_dlHarq = nullptr;
@@ -386,7 +385,6 @@ EmtcUeRrc::ConnectDirectly(uint16_t rnti,
                            Ptr<EmtcEnbMac> enbMac)
 {
     m_rnti = rnti;
-    m_servingEnbMac = enbMac;
     if (m_dlHarq && enbMac)
     {
         EmtcDuplexMode duplex = m_phy ? m_phy->GetDuplexMode() : EmtcDuplexMode::HD_FDD;
@@ -412,7 +410,15 @@ void
 EmtcUeRrc::StartRandomAccessConnection(Ptr<EmtcEnbMac> enbMac,
                                        std::optional<EmtcCeLevel> forcedCeLevel)
 {
-    m_servingEnbMac = enbMac;
+    (void)enbMac;
+    if (m_state == EmtcRrcState::RRC_CONNECTING)
+    {
+        return;
+    }
+    if (m_powerModel)
+    {
+        m_powerModel->WakeUpForMoData();
+    }
     TransitionRrcState(EmtcRrcState::RRC_CONNECTING);
     if (m_mac)
     {
@@ -428,33 +434,14 @@ EmtcUeRrc::SendUlData(Ptr<Packet> packet)
         return false;
     }
 
-    // Mobile-Originated UL data wakes UE from PSM / RRC_IDLE immediately.
-    if (m_state == EmtcRrcState::RRC_PSM || m_state == EmtcRrcState::RRC_IDLE)
-    {
-        if (m_powerModel)
-        {
-            m_powerModel->WakeUpForMoData();
-        }
-        if (m_rnti != 0)
-        {
-            if (m_mac)
-            {
-                m_mac->SetConnected(m_rnti, m_mac->GetCurrentCeMode(), m_mac->GetCurrentCeLevel());
-            }
-            if (m_servingEnbMac)
-            {
-                m_servingEnbMac->SetUeDlReachability(m_rnti, true);
-            }
-            TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
-        }
-        else if (m_servingEnbMac)
-        {
-            StartRandomAccessConnection(m_servingEnbMac);
-        }
-    }
-
     bool ok = m_ulRlc->EnqueueSdu(packet);
-    if (ok && m_mac)
+
+    // 3GPP TS 36.331 Sec. 5.3.3: MO UL data in RRC_PSM or RRC_IDLE establishes RRC over OTA RACH.
+    if (ok && (m_state == EmtcRrcState::RRC_PSM || m_state == EmtcRrcState::RRC_IDLE))
+    {
+        StartRandomAccessConnection();
+    }
+    else if (ok && m_state == EmtcRrcState::RRC_CONNECTED && m_mac)
     {
         m_mac->NotifyUlDataQueued();
     }
@@ -547,10 +534,6 @@ EmtcUeRrc::TransitionRrcState(EmtcRrcState newState)
                                        << m_t318Duration.GetMilliSeconds()
                                        << " ms for OTA SIB31 re-acquisition");
                 m_t318Event = Simulator::Schedule(m_t318Duration, &EmtcUeRrc::OnT318Expiry, this);
-                if (m_servingEnbMac && m_rnti != 0)
-                {
-                    m_servingEnbMac->SetUeUlSyncStatus(m_rnti, false);
-                }
             }
         }
     }
@@ -597,28 +580,26 @@ EmtcUeRrc::OnRachResult(bool success,
     }
     else
     {
-        TransitionRrcState(EmtcRrcState::RRC_IDLE);
+        ReleaseRrcConnection();
+        if (m_state != EmtcRrcState::RRC_OUT_OF_COVERAGE)
+        {
+            TransitionRrcState(EmtcRrcState::RRC_IDLE);
+        }
+        if (m_powerModel)
+        {
+            m_powerModel->EnterIdle();
+        }
     }
 }
 
 void
 EmtcUeRrc::OnPagingRx()
 {
-    if (m_state == EmtcRrcState::RRC_IDLE && m_rnti != 0)
+    // 3GPP TS 36.331 Sec. 5.3.2 & 5.3.3: MT Paging in RRC_IDLE initiates RRC connection
+    // establishment over the air via 4-step RACH.
+    if (m_state == EmtcRrcState::RRC_IDLE)
     {
-        if (m_powerModel)
-        {
-            m_powerModel->EnterConnected();
-        }
-        if (m_mac)
-        {
-            m_mac->SetConnected(m_rnti, m_mac->GetCurrentCeMode(), m_mac->GetCurrentCeLevel());
-        }
-        if (m_servingEnbMac)
-        {
-            m_servingEnbMac->SetUeDlReachability(m_rnti, true);
-        }
-        TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
+        StartRandomAccessConnection();
     }
 }
 
@@ -627,10 +608,7 @@ EmtcUeRrc::OnReachabilityChange(bool reachableForDl, bool inPsm)
 {
     if (inPsm)
     {
-        if (m_mac)
-        {
-            m_mac->SetIdle();
-        }
+        ReleaseRrcConnection();
         if (m_state != EmtcRrcState::RRC_OUT_OF_COVERAGE)
         {
             TransitionRrcState(EmtcRrcState::RRC_PSM);
@@ -640,11 +618,6 @@ EmtcUeRrc::OnReachabilityChange(bool reachableForDl, bool inPsm)
     {
         TransitionRrcState(EmtcRrcState::RRC_IDLE);
     }
-
-    if (m_servingEnbMac && m_rnti != 0)
-    {
-        m_servingEnbMac->SetUeDlReachability(m_rnti, reachableForDl);
-    }
 }
 
 void
@@ -652,10 +625,8 @@ EmtcUeRrc::OnInactivityTimeout()
 {
     if (m_state == EmtcRrcState::RRC_CONNECTED)
     {
-        if (m_mac)
-        {
-            m_mac->SetIdle();
-        }
+        // 3GPP TS 36.331 Sec. 5.3.8: release C-RNTI and MAC/PHY connection on RRC_IDLE entry.
+        ReleaseRrcConnection();
         TransitionRrcState(EmtcRrcState::RRC_IDLE);
     }
 }
@@ -663,21 +634,17 @@ EmtcUeRrc::OnInactivityTimeout()
 void
 EmtcUeRrc::OnTauWakeup()
 {
-    if (m_state == EmtcRrcState::RRC_PSM)
+    // 3GPP TS 24.301 Sec. 5.5.3.2 & TS 36.331 Sec. 5.3.3: periodic TAU on T3412 expiry
+    // establishes an RRC connection over the air via 4-step RACH (from RRC_PSM or RRC_IDLE).
+    if (m_state == EmtcRrcState::RRC_PSM || m_state == EmtcRrcState::RRC_IDLE)
     {
-        TransitionRrcState(EmtcRrcState::RRC_IDLE);
+        StartRandomAccessConnection();
     }
 }
 
 void
-EmtcUeRrc::ReleaseConnectionOnNtnRlf()
+EmtcUeRrc::ReleaseRrcConnection()
 {
-    const uint16_t oldRnti = m_rnti;
-    if (m_servingEnbMac && oldRnti != 0)
-    {
-        m_servingEnbMac->SetUeUlSyncStatus(oldRnti, false);
-        m_servingEnbMac->SetUeDlReachability(oldRnti, false);
-    }
     m_rnti = 0;
     if (m_mac)
     {
@@ -687,6 +654,12 @@ EmtcUeRrc::ReleaseConnectionOnNtnRlf()
     {
         m_phy->SetRnti(0);
     }
+}
+
+void
+EmtcUeRrc::ReleaseConnectionOnNtnRlf()
+{
+    ReleaseRrcConnection();
     if (m_powerModel &&
         (m_state == EmtcRrcState::RRC_CONNECTED || m_state == EmtcRrcState::RRC_CONNECTING))
     {
@@ -724,11 +697,6 @@ EmtcUeRrc::OnNtnSyncStatusChange(bool isVisible, bool isUlSynced)
                                << m_t318Duration.GetMilliSeconds()
                                << " ms for OTA SIB31 re-acquisition");
         m_t318Event = Simulator::Schedule(m_t318Duration, &EmtcUeRrc::OnT318Expiry, this);
-    }
-
-    if (m_servingEnbMac && m_rnti != 0)
-    {
-        m_servingEnbMac->SetUeUlSyncStatus(m_rnti, isVisible && isUlSynced);
     }
 }
 

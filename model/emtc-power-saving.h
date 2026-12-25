@@ -79,12 +79,14 @@ class EmtcPowerSavingModel : public Object
     void EnterConnected();
 
     /**
-     * @brief Transition into RRC_IDLE (starts T3324 if PSM enabled, or eDRX cycle if eDRX enabled).
+     * @brief Transition into RRC_IDLE (starts T3412 and T3324 concurrently if PSM enabled,
+     *        or eDRX cycle if eDRX enabled, per 3GPP TS 24.301).
      */
     void EnterIdle();
 
     /**
-     * @brief Wake the UE immediately from PSM or eDRX sleep (e.g., for Mobile-Originated UL data).
+     * @brief Wake the UE immediately from PSM or eDRX sleep and suspend idle timers to allow
+     *        over-the-air RACH/RRC connection establishment (until EnterConnected() on setup).
      */
     void WakeUpForMoData();
 

@@ -257,6 +257,7 @@ EmtcPowerSavingModel::EnterIdle()
 {
     NS_LOG_FUNCTION(this);
     m_isConnected = false;
+    m_activityEndEvent.Cancel();
     m_inactivityEvent.Cancel();
     m_t3324Event.Cancel();
     m_t3412Event.Cancel();
@@ -267,8 +268,16 @@ EmtcPowerSavingModel::EnterIdle()
 
     if (m_psmEnabled)
     {
-        m_t3324Event =
-            Simulator::Schedule(m_t3324ActiveTimer, &EmtcPowerSavingModel::OnT3324Expiry, this);
+        // 3GPP TS 24.301 Sec. 5.3.11 / Table 10.2.2: start T3412 and T3324 concurrently on
+        // RRC_IDLE entry; skip T3324 when T3412 <= T3324 so TAU runs directly at T3412 expiry.
+        m_t3412Event =
+            Simulator::Schedule(m_t3412ExtendedTau, &EmtcPowerSavingModel::OnT3412Expiry, this);
+        if (m_t3324ActiveTimer < m_t3412ExtendedTau)
+        {
+            m_t3324Event = Simulator::Schedule(m_t3324ActiveTimer,
+                                               &EmtcPowerSavingModel::OnT3324Expiry,
+                                               this);
+        }
     }
 
     if (m_edrxEnabled)
@@ -282,7 +291,15 @@ void
 EmtcPowerSavingModel::WakeUpForMoData()
 {
     NS_LOG_FUNCTION(this);
-    EnterConnected();
+    m_isConnected = false;
+    m_activityEndEvent.Cancel();
+    m_inactivityEvent.Cancel();
+    m_t3324Event.Cancel();
+    m_t3412Event.Cancel();
+    m_ptwEvent.Cancel();
+    m_edrxCycleEvent.Cancel();
+
+    TransitionState(EmtcPowerState::RX);
 }
 
 void
@@ -308,26 +325,21 @@ EmtcPowerSavingModel::OnT3324Expiry()
     {
         return;
     }
+    m_activityEndEvent.Cancel();
     m_ptwEvent.Cancel();
     m_edrxCycleEvent.Cancel();
     TransitionState(EmtcPowerState::PSM_SLEEP);
-
-    Time remainingTau =
-        (m_t3412ExtendedTau > m_t3324ActiveTimer) ? (m_t3412ExtendedTau - m_t3324ActiveTimer)
-                                                  : m_t3412ExtendedTau;
-    m_t3412Event =
-        Simulator::Schedule(remainingTau, &EmtcPowerSavingModel::OnT3412Expiry, this);
 }
 
 void
 EmtcPowerSavingModel::OnT3412Expiry()
 {
     NS_LOG_FUNCTION(this);
-    if (m_isConnected)
+    if (m_isConnected || !m_psmEnabled)
     {
         return;
     }
-    // Periodic TAU wake-up: UE becomes reachable again and restarts T3324 / eDRX.
+    // Periodic TAU wake-up (TS 24.301): exit sleep and notify RRC to execute OTA TAU signaling.
     EnterIdle();
     if (!m_tauWakeupCb.IsNull())
     {
@@ -343,6 +355,7 @@ EmtcPowerSavingModel::OnPtwExpiry()
     {
         return;
     }
+    m_activityEndEvent.Cancel();
     TransitionState(EmtcPowerState::EDRX_SLEEP);
     Time sleepTime = (m_edrxCycle > m_pagingTimeWindow) ? (m_edrxCycle - m_pagingTimeWindow)
                                                         : MilliSeconds(10);

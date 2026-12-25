@@ -179,23 +179,24 @@ class EmtcUeRrc : public Object
      * @param rnti Assigned C-RNTI.
      * @param ceMode CE Mode A or B.
      * @param ceLevel CE level.
-     * @param enbMac Pointer to serving eNB MAC (to keep power-saving reachability in sync).
+     * @param enbMac Optional eNB MAC pointer read only during initial direct attach for HARQ
+     *               defaults.
      */
     void ConnectDirectly(uint16_t rnti,
                          EmtcCeMode ceMode,
                          EmtcCeLevel ceLevel,
-                         Ptr<EmtcEnbMac> enbMac);
+                         Ptr<EmtcEnbMac> enbMac = nullptr);
 
     /**
-     * @brief Connect via full 4-step CE-level RACH procedure.
-     * @param enbMac Pointer to serving eNB MAC (for reachability/sync notification after RACH).
+     * @brief Connect via full 4-step CE-level RACH procedure over the air.
+     * @param enbMac Unused compatibility parameter (RACH signaling runs solely over the air).
      * @param forcedCeLevel Optional explicit CE level override.
      */
-    void StartRandomAccessConnection(Ptr<EmtcEnbMac> enbMac,
+    void StartRandomAccessConnection(Ptr<EmtcEnbMac> enbMac = nullptr,
                                      std::optional<EmtcCeLevel> forcedCeLevel = std::nullopt);
 
     /**
-     * @brief Send an uplink IP packet (wakes UE from PSM/IDLE automatically for MO data).
+     * @brief Send an uplink IP packet, initiating 4-step OTA RACH when in RRC_IDLE or RRC_PSM.
      * @param packet IPv4/IPv6 packet.
      * @return True if queued into UL RLC.
      */
@@ -242,13 +243,16 @@ class EmtcUeRrc : public Object
      */
     void OnT318Expiry();
     /**
-     * @brief Release RRC/MAC/PHY connection state and mark UE unreachable at eNB upon NTN RLF.
+     * @brief Release local RRC/MAC/PHY connection resources and C-RNTI (TS 36.331 Sec. 5.3.8).
+     */
+    void ReleaseRrcConnection();
+    /**
+     * @brief Release local RRC/MAC/PHY connection state upon NTN RLF (TS 36.331 Sec. 5.3.11).
      */
     void ReleaseConnectionOnNtnRlf();
 
     Ptr<EmtcUeMac> m_mac;
     Ptr<EmtcUePhy> m_phy;
-    Ptr<EmtcEnbMac> m_servingEnbMac; ///< Used for reachability/sync signaling
     Ptr<EmtcPowerSavingModel> m_powerModel;
     Ptr<EmtcRlc> m_dlRlc;
     Ptr<EmtcRlc> m_ulRlc;
