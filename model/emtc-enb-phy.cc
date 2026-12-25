@@ -174,6 +174,17 @@ EmtcEnbPhy::TransmitOnDlChannel(Ptr<EmtcSpectrumSignalParameters> params)
     m_dlSpectrumPhy->StartTx(params);
 }
 
+Time
+EmtcEnbPhy::GetEffectiveFeederLinkDelay() const
+{
+    if (m_ntnModel && m_ntnModel->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL &&
+        m_ntnModel->GetPayloadType() == EmtcNtnPayloadType::TRANSPARENT)
+    {
+        return m_ntnModel->GetFeederLinkDelay();
+    }
+    return Seconds(0.0);
+}
+
 void
 EmtcEnbPhy::BroadcastSystemInfo()
 {
@@ -200,16 +211,9 @@ EmtcEnbPhy::BroadcastSystemInfo()
                                satPos.z * earthR / len);
             }
         }
-        uint8_t prevHarq = m_sib31.numHarqProcesses;
-        bool prevFb = m_sib31.defaultHarqFeedbackEnabled;
         m_sib31 = m_ntnModel->BuildSib31Config(m_dlSpectrumPhy->GetMobility(),
                                                refPt,
                                                m_dlCarrierFreqHz);
-        if (prevHarq > 0)
-        {
-            m_sib31.numHarqProcesses = prevHarq;
-        }
-        m_sib31.defaultHarqFeedbackEnabled = prevFb;
     }
 
     auto sib1 = Create<EmtcSib1BrMessage>();
@@ -248,9 +252,7 @@ EmtcEnbPhy::BroadcastSystemInfo()
     sig->ctrlMsgList.push_back(sib1);
     sig->ctrlMsgList.push_back(sib31Msg);
 
-    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                           ? m_sib31.feederLinkDelay
-                           : Seconds(0.0);
+    Time feederDelay = GetEffectiveFeederLinkDelay();
     if (feederDelay.IsStrictlyPositive())
     {
         Simulator::Schedule(feederDelay, &EmtcEnbPhy::TransmitOnDlChannel, this, sig);
@@ -272,9 +274,7 @@ EmtcEnbPhy::SendMpdcchDci(Ptr<EmtcMpdcchDciMessage> dci)
     const auto& grant = dci->grant;
     uint16_t reps = std::max<uint16_t>(1, grant.mpdcchRepetitions);
     uint8_t numNbs = GetNumNarrowbands();
-    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                           ? m_sib31.feederLinkDelay
-                           : Seconds(0.0);
+    Time feederDelay = GetEffectiveFeederLinkDelay();
     // 3GPP TS 36.213 Sec. 9.1.5: transmit MPDCCH on its reserved DL narrowband,
     // independent of the UL PUSCH narrowband carried in UL grants.
     uint8_t mpdcchBaseNb = grant.mpdcchStartNarrowband.value_or(grant.startNarrowband);
@@ -343,9 +343,7 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
 
     uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
     uint8_t numSystemNbs = GetNumNarrowbands();
-    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                           ? m_sib31.feederLinkDelay
-                           : Seconds(0.0);
+    Time feederDelay = GetEffectiveFeederLinkDelay();
     uint8_t prevNb = grant.startNarrowband;
 
     for (uint16_t r = 0; r < reps; ++r)
@@ -418,9 +416,7 @@ EmtcEnbPhy::SendDlControl(uint16_t rnti, Ptr<EmtcControlMessage> msg, uint16_t r
 
     // Transmit standalone non-HARQ DL control (TA Command, Paging) on DL_CONTROL (3GPP TS 36.321).
     uint16_t reps = std::max<uint16_t>(1, repetitions);
-    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                           ? m_sib31.feederLinkDelay
-                           : Seconds(0.0);
+    Time feederDelay = GetEffectiveFeederLinkDelay();
     std::vector<uint16_t> prbs =
         EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
     const uint64_t logicalSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
@@ -513,9 +509,7 @@ EmtcEnbPhy::HandleUlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params
         return;
     }
 
-    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                           ? m_sib31.feederLinkDelay
-                           : Seconds(0.0);
+    Time feederDelay = GetEffectiveFeederLinkDelay();
     if (feederDelay.IsStrictlyPositive())
     {
         Simulator::Schedule(feederDelay,

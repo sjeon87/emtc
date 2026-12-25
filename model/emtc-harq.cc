@@ -26,11 +26,13 @@ EmtcHarqEntity::GetTypeId()
                             .SetParent<Object>()
                             .SetGroupName("Emtc")
                             .AddConstructor<EmtcHarqEntity>()
-                            .AddAttribute("NumProcesses",
-                                          "Number of HARQ processes (1..32; up to 32 for Rel-17 NTN)",
-                                          UintegerValue(8),
-                                          MakeUintegerAccessor(&EmtcHarqEntity::m_numProcesses),
-                                          MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))
+                            .AddAttribute(
+                                "NumProcesses",
+                                "Number of LTE eMTC HARQ processes (1..10; CE Mode A: 8 FD-FDD / "
+                                "up to 10 HD-FDD, CE Mode B: 2)",
+                                UintegerValue(8),
+                                MakeUintegerAccessor(&EmtcHarqEntity::m_numProcesses),
+                                MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))
                             .AddAttribute("MaxRetx",
                                           "Maximum HARQ retransmissions before dropping TB",
                                           UintegerValue(3),

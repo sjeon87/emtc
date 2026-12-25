@@ -59,7 +59,7 @@ struct EmtcSpectrumSignalParameters : public SpectrumSignalParameters
     uint64_t imsi{0};                                    ///< Optional UE IMSI (for PRACH tracing)
     uint8_t narrowbandIndex{0};                          ///< Active narrowband index in this subframe
     std::vector<uint16_t> activePrbs;                    ///< PRBs occupied in this subframe
-    uint8_t harqProcessId{0};                            ///< HARQ process ID (0..31)
+    uint8_t harqProcessId{0};                            ///< HARQ process ID (0..9)
     bool ndi{true};                                      ///< New Data Indicator for HARQ combining
     uint8_t mcs{0};                                      ///< MCS index
     uint16_t tbsBytes{0};                                ///< Transport block size in bytes

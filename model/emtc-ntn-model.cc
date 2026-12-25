@@ -100,7 +100,7 @@ EmtcNtnModel::GetTypeId()
                           MakeDoubleAccessor(&EmtcNtnModel::m_oscillatorAccuracyPpm),
                           MakeDoubleChecker<double>(0.0))
             .AddAttribute("UlSyncValidityDuration",
-                          "Rel-17 T430 UL synchronization / ephemeris validity duration",
+                          "Rel-17 TS 36.331 T317 UL synchronization / ephemeris validity duration",
                           TimeValue(Seconds(60.0)),
                           MakeTimeAccessor(&EmtcNtnModel::SetUlSyncValidityDuration,
                                            &EmtcNtnModel::GetUlSyncValidityDuration),
@@ -259,15 +259,9 @@ EmtcNtnModel::BuildSib31Config(Ptr<const MobilityModel> satMobility,
 {
     EmtcNtnSib31Config sib31;
     sib31.ntnEnabled = (m_orbitType != EmtcNtnOrbitType::TERRESTRIAL);
-    sib31.orbitType = m_orbitType;
-    sib31.payloadType = m_payloadType;
     sib31.ephemerisEpoch = Simulator::Now();
     sib31.ulSyncValidityDuration = m_ulSyncValidityDuration;
     sib31.minElevationAngleDeg = m_minElevationAngleDeg;
-    sib31.feederLinkDelay =
-        (m_payloadType == EmtcNtnPayloadType::TRANSPARENT) ? m_feederLinkDelay : Seconds(0.0);
-    sib31.feederLinkDopplerHz =
-        (m_payloadType == EmtcNtnPayloadType::TRANSPARENT) ? m_feederLinkDopplerHz : 0.0;
     sib31.earthFixedCell = m_earthFixedCell;
     sib31.referencePointEcef = refPointEcef;
     sib31.maxUlContTxDurationMs = m_maxUlContTxDurationMs;
@@ -275,8 +269,6 @@ EmtcNtnModel::BuildSib31Config(Ptr<const MobilityModel> satMobility,
 
     if (!sib31.ntnEnabled || !satMobility)
     {
-        sib31.numHarqProcesses = 8;
-        sib31.defaultHarqFeedbackEnabled = true;
         return sib31;
     }
 
@@ -287,9 +279,12 @@ EmtcNtnModel::BuildSib31Config(Ptr<const MobilityModel> satMobility,
 
     // Common TA corresponds to the round-trip propagation delay to the reference point
     // (plus feeder link RTT for transparent payloads).
+    const double feederDelaySec = (m_payloadType == EmtcNtnPayloadType::TRANSPARENT)
+                                      ? m_feederLinkDelay.GetSeconds()
+                                      : 0.0;
     Vector rel = satPos - refPointEcef;
     double refDist = rel.GetLength();
-    double oneWayRefSec = refDist / EMTC_SPEED_OF_LIGHT_MPS + sib31.feederLinkDelay.GetSeconds();
+    double oneWayRefSec = refDist / EMTC_SPEED_OF_LIGHT_MPS + feederDelaySec;
     sib31.commonTaSec = 2.0 * oneWayRefSec;
 
     if (refDist > 0.0)
@@ -310,20 +305,8 @@ EmtcNtnModel::BuildSib31Config(Ptr<const MobilityModel> satMobility,
 
     // K_mac covers feeder link RTT for transparent payloads (0 for regenerative).
     sib31.kMacMs = (m_payloadType == EmtcNtnPayloadType::TRANSPARENT)
-                       ? static_cast<uint16_t>(
-                             std::ceil(2.0 * sib31.feederLinkDelay.GetSeconds() * 1000.0))
+                       ? static_cast<uint16_t>(std::ceil(2.0 * feederDelaySec * 1000.0))
                        : 0;
-
-    // Recommended HARQ process count based on orbit RTT (Rel-17 supports up to 32).
-    if (m_orbitType == EmtcNtnOrbitType::GEO || refRttMs >= 200.0)
-    {
-        sib31.numHarqProcesses = 32;
-    }
-    else
-    {
-        sib31.numHarqProcesses = 16;
-    }
-    sib31.defaultHarqFeedbackEnabled = true;
 
     NS_LOG_INFO("Built SIB31: commonTa=" << sib31.commonTaSec * 1000.0
                                          << " ms, kCellOffset=" << sib31.kCellOffsetMs
@@ -351,6 +334,9 @@ EmtcNtnModel::ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
                       0.5 * sib31.commonTaDriftRateSecPerSec2 * dt * dt;
     res.taUeSpecificSec = trueTotalTaSec - res.taCommonSec;
 
+    const double feederDopplerHz =
+        (m_payloadType == EmtcNtnPayloadType::TRANSPARENT) ? m_feederLinkDopplerHz : 0.0;
+
     if (!m_preCompensationEnabled)
     {
         // Without GNSS pre-compensation, UE only applies zero/nominal TA and zero Doppler comp:
@@ -358,7 +344,7 @@ EmtcNtnModel::ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
         res.totalTaSec = res.taCommonSec;
         res.residualTimingErrorUs = res.taUeSpecificSec * 1e6;
         res.precompDopplerHz = 0.0;
-        res.residualFreqOffsetHz = linkState.dopplerShiftHz + sib31.feederLinkDopplerHz;
+        res.residualFreqOffsetHz = linkState.dopplerShiftHz + feederDopplerHz;
         return res;
     }
 
@@ -379,7 +365,7 @@ EmtcNtnModel::ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
     double driftErrHz = 0.05 * linkState.dopplerRateHzPerSec * effectiveContSec;
 
     res.precompDopplerHz = -linkState.dopplerShiftHz;
-    res.residualFreqOffsetHz = gnssDopplerErrHz + loErrHz + driftErrHz + sib31.feederLinkDopplerHz;
+    res.residualFreqOffsetHz = gnssDopplerErrHz + loErrHz + driftErrHz + feederDopplerHz;
     return res;
 }
 

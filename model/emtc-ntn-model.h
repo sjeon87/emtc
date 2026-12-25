@@ -60,7 +60,7 @@ struct EmtcNtnPrecompResult
  * - LEO (600/1200 km) and GEO (35,786 km) satellite-to-UE geometry using ns-3
  *   GeocentricEcefMobilityModel and LeoCircularOrbitMobilityModel
  * - Transparent (feeder + service link) vs Regenerative (service link only) payload delay
- * - SIB31 broadcast generation (ephemeris, Common TA, drift rate, K_offset, K_mac, T430)
+ * - SIB31 broadcast generation (ephemeris, Common TA, drift rate, K_offset, K_mac, T317)
  * - GNSS-assisted UE timing advance & Doppler pre-compensation with configurable residual error
  * - Rel-17 maximum continuous UL transmission segmentation (default 256 ms + re-sync gap)
  */
@@ -191,7 +191,7 @@ class EmtcNtnModel : public Object
     double m_gnssPositionErrorStdMeters{10.0};  ///< 1-sigma GNSS position accuracy (m)
     double m_gnssVelocityErrorStdMps{0.5};      ///< 1-sigma GNSS velocity accuracy (m/s)
     double m_oscillatorAccuracyPpm{0.05};       ///< UE local oscillator residual drift (ppm)
-    Time m_ulSyncValidityDuration{Seconds(60)}; ///< T430 UL sync validity timer
+    Time m_ulSyncValidityDuration{Seconds(60)}; ///< T317 UL sync validity timer (TS 36.331)
     uint16_t m_maxUlContTxDurationMs{256};      ///< Rel-17 max continuous UL tx duration (ms)
     uint16_t m_ulResyncGapMs{8};                ///< Re-sync gap after 256 ms UL tx (ms)
     uint16_t m_kOffsetMarginMs{2};              ///< Safety margin added above ceil(RTT) (ms)

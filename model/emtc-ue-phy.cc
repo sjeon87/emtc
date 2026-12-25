@@ -83,11 +83,6 @@ EmtcUePhy::GetTypeId()
                           TimeValue(MilliSeconds(1)),
                           MakeTimeAccessor(&EmtcUePhy::m_hdFddSwitchGuard),
                           MakeTimeChecker(Seconds(0.0)))
-            .AddAttribute("Sib31ReacqDuration",
-                          "Duration required to re-acquire SIB31 after T430 expiry",
-                          TimeValue(MilliSeconds(80)),
-                          MakeTimeAccessor(&EmtcUePhy::m_sib31ReacqDuration),
-                          MakeTimeChecker(MilliSeconds(10)))
             .AddTraceSource(
                 "DlPhyRx",
                 "DL PDSCH decoding result (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)",
@@ -124,7 +119,7 @@ void
 EmtcUePhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
-    m_sib31ReacqEvent.Cancel();
+    m_t317ExpiryEvent.Cancel();
     m_dlAccumulators.clear();
     m_authorizedDlGrants.clear();
     m_authorizedRarGrants.clear();
@@ -222,16 +217,49 @@ EmtcUePhy::SetPowerSavingModel(Ptr<EmtcPowerSavingModel> powerModel)
 void
 EmtcUePhy::ApplySib31Config(const EmtcNtnSib31Config& sib31)
 {
-    m_sib31 = sib31;
-    m_lastSib31SyncTime = Simulator::Now();
-    if (m_reacquiringSib31)
+    NS_LOG_FUNCTION(this);
+    m_t317ExpiryEvent.Cancel();
+
+    if (!sib31.ntnEnabled)
     {
-        m_reacquiringSib31 = false;
-        m_sib31ReacqEvent.Cancel();
-        if (!m_ntnSyncStatusCb.IsNull())
+        m_sib31 = sib31;
+        m_t317Expired = false;
+        m_t317ExpiryTime = Seconds(0.0);
+        return;
+    }
+
+    const Time now = Simulator::Now();
+    // 3GPP TS 36.331 Sec. 5.2.2.25: T317 runs for ulSyncValidityDuration from epochTime-r17.
+    const Time expiryTime = sib31.ephemerisEpoch + sib31.ulSyncValidityDuration;
+    const bool wasSynced = m_sib31.ntnEnabled && !m_t317Expired;
+    const bool prevVisible = m_lastVisible;
+
+    m_sib31 = sib31;
+    m_t317ExpiryTime = expiryTime;
+
+    EmtcNtnLinkState link = GetCurrentNtnLinkState();
+    m_lastVisible = link.isVisible;
+
+    if (expiryTime <= now)
+    {
+        m_t317Expired = true;
+        if (wasSynced)
         {
-            m_ntnSyncStatusCb(m_lastVisible, true);
+            ++m_t317ExpiryCount;
+            if (!m_ntnSyncStatusCb.IsNull())
+            {
+                m_ntnSyncStatusCb(m_lastVisible, false);
+            }
         }
+        return;
+    }
+
+    m_t317Expired = false;
+    m_t317ExpiryEvent = Simulator::Schedule(expiryTime - now, &EmtcUePhy::OnT317Expiry, this);
+
+    if ((!wasSynced || !prevVisible) && !m_ntnSyncStatusCb.IsNull())
+    {
+        m_ntnSyncStatusCb(m_lastVisible, m_lastVisible);
     }
 }
 
@@ -276,7 +304,7 @@ EmtcUePhy::IsUlSynchronized() const
         }
         return true;
     }
-    if (m_reacquiringSib31)
+    if (m_t317Expired)
     {
         return false;
     }
@@ -285,8 +313,7 @@ EmtcUePhy::IsUlSynchronized() const
     {
         return false;
     }
-    Time elapsed = Simulator::Now() - m_lastSib31SyncTime;
-    return elapsed <= m_sib31.ulSyncValidityDuration;
+    return Simulator::Now() < m_t317ExpiryTime;
 }
 
 double
@@ -314,9 +341,9 @@ EmtcUePhy::GetHdFddConflictDropCount() const
 }
 
 uint64_t
-EmtcUePhy::GetT430ReacqCount() const
+EmtcUePhy::GetT317ExpiryCount() const
 {
-    return m_t430ReacqCount;
+    return m_t317ExpiryCount;
 }
 
 uint64_t
@@ -344,7 +371,7 @@ EmtcUePhy::SetNtnSyncStatusCallback(NtnSyncStatusCallback cb)
 }
 
 bool
-EmtcUePhy::CheckT430AndVisibility(EmtcNtnLinkState& outLinkState)
+EmtcUePhy::CheckT317AndVisibility(EmtcNtnLinkState& outLinkState)
 {
     outLinkState = GetCurrentNtnLinkState();
     if (!m_sib31.ntnEnabled)
@@ -374,31 +401,19 @@ EmtcUePhy::CheckT430AndVisibility(EmtcNtnLinkState& outLinkState)
         m_lastVisible = true;
         if (!m_ntnSyncStatusCb.IsNull())
         {
-            m_ntnSyncStatusCb(true, !m_reacquiringSib31);
+            m_ntnSyncStatusCb(true, !m_t317Expired && Simulator::Now() < m_t317ExpiryTime);
         }
     }
 
-    if (m_reacquiringSib31)
+    if (m_t317Expired)
     {
         return false;
     }
 
-    Time elapsed = Simulator::Now() - m_lastSib31SyncTime;
-    if (elapsed > m_sib31.ulSyncValidityDuration)
+    if (Simulator::Now() >= m_t317ExpiryTime)
     {
-        // T430 expired: pause UL transmissions and re-acquire SIB31 ephemeris.
-        m_reacquiringSib31 = true;
-        ++m_t430ReacqCount;
-        NS_LOG_INFO("UE IMSI=" << m_imsi << " T430 expired at t=" << Simulator::Now().GetSeconds()
-                               << "s; re-acquiring SIB31 for "
-                               << m_sib31ReacqDuration.GetMilliSeconds() << " ms");
-        if (!m_ntnSyncStatusCb.IsNull())
-        {
-            m_ntnSyncStatusCb(true, false);
-        }
-        m_sib31ReacqEvent = Simulator::Schedule(m_sib31ReacqDuration,
-                                                &EmtcUePhy::CompleteSib31Reacquisition,
-                                                this);
+        m_t317ExpiryEvent.Cancel();
+        OnT317Expiry();
         return false;
     }
 
@@ -406,13 +421,25 @@ EmtcUePhy::CheckT430AndVisibility(EmtcNtnLinkState& outLinkState)
 }
 
 void
-EmtcUePhy::CompleteSib31Reacquisition()
+EmtcUePhy::OnT317Expiry()
 {
-    m_reacquiringSib31 = false;
-    m_lastSib31SyncTime = Simulator::Now();
+    NS_LOG_FUNCTION(this);
+    if (!m_sib31.ntnEnabled)
+    {
+        return;
+    }
+
+    m_t317Expired = true;
+    ++m_t317ExpiryCount;
+
+    EmtcNtnLinkState link = GetCurrentNtnLinkState();
+    m_lastVisible = link.isVisible;
+
+    NS_LOG_INFO("UE IMSI=" << m_imsi << " T317 expired at t=" << Simulator::Now().GetSeconds()
+                           << "s; suspending UL transmissions until real OTA SIB31 is decoded");
     if (!m_ntnSyncStatusCb.IsNull())
     {
-        m_ntnSyncStatusCb(m_lastVisible, true);
+        m_ntnSyncStatusCb(m_lastVisible, false);
     }
 }
 
@@ -477,12 +504,13 @@ EmtcUePhy::SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t n
     }
 
     EmtcNtnLinkState linkState;
-    if (!CheckT430AndVisibility(linkState))
+    if (!CheckT317AndVisibility(linkState))
     {
         return;
     }
 
-    double elapsedSinceSyncSec = (Simulator::Now() - m_lastSib31SyncTime).GetSeconds();
+    double elapsedSinceSyncSec =
+        std::max(0.0, (Simulator::Now() - m_sib31.ephemerisEpoch).GetSeconds());
     EmtcNtnPrecompResult precomp;
     if (m_ntnModel && m_sib31.ntnEnabled)
     {
@@ -542,7 +570,7 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
     }
 
     EmtcNtnLinkState linkState;
-    if (!CheckT430AndVisibility(linkState))
+    if (!CheckT317AndVisibility(linkState))
     {
         return false;
     }
@@ -595,7 +623,8 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
 
     uint8_t prevNb = grant.startNarrowband;
     uint32_t cumulativeGapMs = 0;
-    double elapsedSinceSyncSec = (now - m_lastSib31SyncTime).GetSeconds();
+    double elapsedSinceSyncSec =
+        std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
 
     for (uint16_t r = 0; r < reps; ++r)
     {
@@ -694,7 +723,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     }
 
     EmtcNtnLinkState linkState;
-    if (!CheckT430AndVisibility(linkState))
+    if (!CheckT317AndVisibility(linkState))
     {
         return false;
     }
@@ -730,7 +759,8 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     EmtcNtnPrecompResult precomp;
     if (m_ntnModel && m_sib31.ntnEnabled)
     {
-        double elapsedSinceSyncSec = (now - m_lastSib31SyncTime).GetSeconds();
+        double elapsedSinceSyncSec =
+        std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
         precomp = m_ntnModel->ComputeUePrecompensation(linkState,
                                                        m_sib31,
                                                        m_ulCarrierFreqHz,

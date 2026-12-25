@@ -178,6 +178,11 @@ class EmtcEnbPhy : public EmtcPhy
 
     void SubframeTick();
     void TransmitOnDlChannel(Ptr<EmtcSpectrumSignalParameters> params);
+    /**
+     * @brief Get one-way feeder link delay for transparent NTN payloads from attached EmtcNtnModel.
+     * @return One-way feeder link delay (zero for terrestrial or regenerative payloads).
+     */
+    Time GetEffectiveFeederLinkDelay() const;
     void HandleUlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                double rawSinrLinear,
                                double rxPowerDbm);

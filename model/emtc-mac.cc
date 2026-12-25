@@ -33,7 +33,8 @@ EmtcEnbMac::GetTypeId()
             .SetGroupName("Emtc")
             .AddConstructor<EmtcEnbMac>()
             .AddAttribute("DefaultHarqProcesses",
-                          "Default HARQ process count per UE (1..32; up to 32 in Rel-17 NTN)",
+                          "Default LTE eMTC HARQ process count per UE (1..10; CE Mode A: 8 FD-FDD "
+                          "/ up to 10 HD-FDD, CE Mode B: 2)",
                           UintegerValue(8),
                           MakeUintegerAccessor(&EmtcEnbMac::m_defaultHarqProcesses),
                           MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))
@@ -129,6 +130,24 @@ EmtcEnbMac::ConfigureHarqDefaults(uint8_t numProcesses, uint8_t maxRetx, bool fe
     m_defaultHarqFeedbackEnabled = feedbackEnabled;
 }
 
+uint8_t
+EmtcEnbMac::GetDefaultHarqProcesses() const
+{
+    return m_defaultHarqProcesses;
+}
+
+uint8_t
+EmtcEnbMac::GetDefaultHarqMaxRetx() const
+{
+    return m_defaultHarqMaxRetx;
+}
+
+bool
+EmtcEnbMac::IsDefaultHarqFeedbackEnabled() const
+{
+    return m_defaultHarqFeedbackEnabled;
+}
+
 void
 EmtcEnbMac::SetRachCeConfigs(const std::vector<EmtcRachCeLevelConfig>& configs)
 {
@@ -169,14 +188,14 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
     info.dlSinrDb = (ceMode == EmtcCeMode::CE_MODE_B) ? -8.0 : 12.0;
     info.ulSinrDb = (ceMode == EmtcCeMode::CE_MODE_B) ? -8.0 : 12.0;
 
-    uint8_t numHarq = m_defaultHarqProcesses;
+    // 3GPP TS 36.213 / TR 36.763: cap HARQ processes by UE CE mode and duplex mode
+    // (CE Mode A FD-FDD: 8, CE Mode A HD-FDD: up to 10, CE Mode B: 2).
+    const uint8_t maxModeHarq = EmtcCommon::GetMaxHarqProcesses(ceMode, duplex);
+    uint8_t numHarq = std::clamp<uint8_t>(m_defaultHarqProcesses, 1, maxModeHarq);
     bool fbEnabled = m_defaultHarqFeedbackEnabled;
     if (m_phy && m_phy->GetSib31Config().ntnEnabled)
     {
-        const auto& sib31 = m_phy->GetSib31Config();
-        info.kOffsetMs = sib31.kCellOffsetMs;
-        numHarq = std::max(numHarq, sib31.numHarqProcesses);
-        fbEnabled = sib31.defaultHarqFeedbackEnabled;
+        info.kOffsetMs = m_phy->GetSib31Config().kCellOffsetMs;
     }
 
     auto dlHarq = CreateObject<EmtcHarqEntity>();
@@ -730,7 +749,6 @@ EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double comb
     const auto& ceCfg = m_rachCeConfigs[ceIdx];
 
     uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
-    const auto& sib31 = m_phy->GetSib31Config();
 
     EmtcSchedulingGrant msg4Grant;
     msg4Grant.rnti = ue.tempCRnti;
@@ -756,11 +774,9 @@ EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double comb
     msg4->imsi = msg->imsi;
     msg4->rnti = ue.tempCRnti;
     msg4->ceMode = ue.ceMode;
-    msg4->numHarqProcesses =
-        sib31.ntnEnabled ? std::max(m_defaultHarqProcesses, sib31.numHarqProcesses)
-                         : m_defaultHarqProcesses;
-    msg4->harqFeedbackEnabled =
-        sib31.ntnEnabled ? sib31.defaultHarqFeedbackEnabled : m_defaultHarqFeedbackEnabled;
+    const uint8_t maxModeHarq = EmtcCommon::GetMaxHarqProcesses(ue.ceMode, ue.duplexMode);
+    msg4->numHarqProcesses = std::clamp<uint8_t>(m_defaultHarqProcesses, 1, maxModeHarq);
+    msg4->harqFeedbackEnabled = m_defaultHarqFeedbackEnabled;
     msg4->kUeOffsetMs = 0;
 
     if (m_scheduler)
@@ -1291,7 +1307,10 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
 
         if (m_dlHarq)
         {
-            m_dlHarq->Configure(msg4->numHarqProcesses, 3, msg4->harqFeedbackEnabled);
+            EmtcDuplexMode duplex = m_phy ? m_phy->GetDuplexMode() : EmtcDuplexMode::HD_FDD;
+            uint8_t maxModeHarq = EmtcCommon::GetMaxHarqProcesses(msg4->ceMode, duplex);
+            uint8_t nHarq = std::clamp<uint8_t>(msg4->numHarqProcesses, 1, maxModeHarq);
+            m_dlHarq->Configure(nHarq, 3, msg4->harqFeedbackEnabled);
         }
         if (!m_bsrEvent.IsPending())
         {

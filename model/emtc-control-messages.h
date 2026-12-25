@@ -30,7 +30,7 @@ class EmtcControlMessage : public SimpleRefCount<EmtcControlMessage>
     enum class MessageType : uint8_t
     {
         SIB1_BR = 0,          ///< SIB1-BR cell & CE RACH configuration
-        SIB31_NTN = 1,        ///< Rel-17 SIB31 NTN ephemeris, Common TA, K_offset, K_mac, T430
+        SIB31_NTN = 1,        ///< Rel-17 SIB31 NTN ephemeris, Common TA, K_offset, K_mac, T317
         MPDCCH_DL_DCI = 2,    ///< DCI Format 6-1A / 6-1B (DL assignment)
         MPDCCH_UL_DCI = 3,    ///< DCI Format 6-0A / 6-0B (UL grant)
         RACH_PREAMBLE = 4,    ///< Msg1 PRACH preamble with CE level
@@ -88,7 +88,7 @@ class EmtcSib1BrMessage : public EmtcControlMessage
 
 /**
  * @ingroup emtc
- * @brief Rel-17 SIB31 NTN broadcast message carrying ephemeris, Common TA, K_offset, K_mac, T430.
+ * @brief Rel-17 SIB31 NTN broadcast message carrying ephemeris, Common TA, K_offset, K_mac, T317.
  */
 class EmtcSib31NtnMessage : public EmtcControlMessage
 {
@@ -180,7 +180,7 @@ class EmtcRrcConnSetupMessage : public EmtcControlMessage
     uint64_t imsi{0};                        ///< Contention resolution UE identity
     uint16_t rnti{0};                        ///< Confirmed C-RNTI
     EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A}; ///< Assigned CE mode
-    uint8_t numHarqProcesses{8};             ///< Configured HARQ process count (up to 32)
+    uint8_t numHarqProcesses{8};             ///< Configured HARQ process count (up to 10)
     bool harqFeedbackEnabled{true};          ///< HARQ feedback enabled/disabled
     uint16_t kUeOffsetMs{0};                 ///< UE-specific K_offset addition (ms)
 };
@@ -195,7 +195,7 @@ class EmtcHarqFeedbackMessage : public EmtcControlMessage
     EmtcHarqFeedbackMessage();
 
     uint16_t rnti{0};           ///< UE C-RNTI
-    uint8_t harqProcessId{0};   ///< HARQ process ID (0..31)
+    uint8_t harqProcessId{0};   ///< HARQ process ID (0..9)
     bool ack{true};             ///< True = ACK, false = NACK
     double measuredSinrDb{0.0}; ///< Combined SINR observed for TB (dB)
 };

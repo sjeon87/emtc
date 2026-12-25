@@ -38,7 +38,7 @@ namespace ns3
  * - MPDCCH/PDSCH repetition accumulation and HARQ soft combining
  * - SIB1-BR and Rel-17 SIB31 reception and DL RSRP/SINR measurement
  * - NTN GNSS-assisted TA and Doppler pre-compensation with configurable residual errors
- * - Rel-17 T430 UL synchronization validity timer & SIB31 re-acquisition
+ * - Rel-17 TS 36.331 T317 UL synchronization validity timer & real OTA SIB31 re-acquisition
  * - Rel-17 256 ms maximum continuous UL transmission segmentation with re-sync gaps
  * - Elevation angle visibility check & radio link failure notification
  */
@@ -51,7 +51,7 @@ class EmtcUePhy : public EmtcPhy
         Callback<void, uint8_t, bool, Ptr<PacketBurst>, double, double, uint16_t>;
     /// Callback invoked on decoded DL control messages (SIB1-BR, SIB31, MPDCCH DCI, RAR, Msg4, TA, Paging)
     using DlCtrlRxCallback = Callback<void, Ptr<EmtcControlMessage>, double, double>;
-    /// Callback invoked when NTN elevation visibility or T430 sync status changes: (isVisible, isUlSynced)
+    /// Callback invoked when NTN elevation visibility or T317 sync status changes: (isVisible, isUlSynced)
     using NtnSyncStatusCallback = Callback<void, bool, bool>;
 
     /**
@@ -128,7 +128,7 @@ class EmtcUePhy : public EmtcPhy
      * @param grant UL scheduling grant (in eNB reference timeline).
      * @param burst Data packet burst (may be null for Msg3-only PUSCH).
      * @param ctrlMsgs Optional control messages carried on PUSCH (e.g., Msg3, BSR).
-     * @return True if scheduled causally, false if dropped due to visibility/T430/non-causal K_offset.
+     * @return True if scheduled causally, false if dropped due to visibility/T317/non-causal K_offset.
      */
     bool SendUlData(const EmtcSchedulingGrant& grant,
                     Ptr<PacketBurst> burst,
@@ -160,7 +160,7 @@ class EmtcUePhy : public EmtcPhy
     EmtcNtnPrecompResult GetLastPrecompResult() const;
 
     /**
-     * @brief Check if UE currently has valid UL synchronization (T430 not expired and satellite visible).
+     * @brief Check if UE currently has valid UL synchronization (T317 not expired and satellite visible).
      * @return True if UL synchronized.
      */
     bool IsUlSynchronized() const;
@@ -180,7 +180,11 @@ class EmtcUePhy : public EmtcPhy
     // Diagnostic counters
     uint64_t GetNonCausalDropCount() const;
     uint64_t GetHdFddConflictDropCount() const;
-    uint64_t GetT430ReacqCount() const;
+    /**
+     * @brief Get count of TS 36.331 T317 UL synchronization validity timer expirations.
+     * @return Number of T317 expirations.
+     */
+    uint64_t GetT317ExpiryCount() const;
     uint64_t GetUlResyncGapCount() const;
 
     // Upper-layer callback setters
@@ -210,8 +214,16 @@ class EmtcUePhy : public EmtcPhy
                                double rawSinrLinear,
                                double rxPowerDbm);
     void TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params);
-    bool CheckT430AndVisibility(EmtcNtnLinkState& outLinkState);
-    void CompleteSib31Reacquisition();
+    /**
+     * @brief Verify NTN satellite visibility and TS 36.331 T317 UL sync validity before UL TX.
+     * @param outLinkState Populated with instantaneous NTN link state.
+     * @return True if UL transmission is permitted, false if blocked by visibility or T317 expiry.
+     */
+    bool CheckT317AndVisibility(EmtcNtnLinkState& outLinkState);
+    /**
+     * @brief Proactive handler invoked when TS 36.331 T317 UL sync validity timer expires.
+     */
+    void OnT317Expiry();
 
     /**
      * @brief Remove expired unconsumed MPDCCH DL grant authorizations.
@@ -230,14 +242,13 @@ class EmtcUePhy : public EmtcPhy
     Ptr<EmtcHarqEntity> m_dlHarqEntity;      ///< DL RX HARQ soft buffer
     Ptr<EmtcPowerSavingModel> m_powerModel;  ///< Power saving & energy tracker
 
-    EmtcNtnSib31Config m_sib31;              ///< Last received Rel-17 SIB31 NTN config
+    EmtcNtnSib31Config m_sib31;           ///< Last received Rel-17 SIB31 NTN config
     mutable EmtcNtnPrecompResult m_lastPrecomp;
-    Time m_lastSib31SyncTime{Seconds(0.0)};  ///< Timestamp of last SIB31 sync
-    bool m_reacquiringSib31{false};          ///< True during T430 re-acquisition pause
-    Time m_sib31ReacqDuration{MilliSeconds(80)}; ///< Time required to re-acquire SIB31
-    EventId m_sib31ReacqEvent;
+    Time m_t317ExpiryTime{Seconds(0.0)};  ///< Absolute expiry time of TS 36.331 T317 timer
+    bool m_t317Expired{false};            ///< True after T317 expiry until fresh OTA SIB31 decode
+    EventId m_t317ExpiryEvent;            ///< Proactive T317 expiry event
     bool m_lastVisible{true};
-    double m_closedLoopTaUs{0.0};            ///< Closed-loop TA command offset (us)
+    double m_closedLoopTaUs{0.0};         ///< Closed-loop TA command offset (us)
 
     // HD-FDD active TX/RX window tracking
     Time m_txBusyUntil{Seconds(0.0)};
@@ -252,7 +263,7 @@ class EmtcUePhy : public EmtcPhy
     // Counters
     uint64_t m_nonCausalDrops{0};
     uint64_t m_hdFddConflictDrops{0};
-    uint64_t m_t430ReacqCount{0};
+    uint64_t m_t317ExpiryCount{0}; ///< Number of TS 36.331 T317 expirations
     uint64_t m_ulResyncGapCount{0};
 
     /// Key: (signalType, rnti, harqProcId, logicalSubframe)

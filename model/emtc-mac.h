@@ -34,7 +34,7 @@ namespace ns3
  *
  * Manages:
  * - 4-step CE-level RACH procedure (Msg1 reception -> Msg2 RAR -> Msg3 -> Msg4)
- * - Per-UE DL/UL HARQ entities (1..32 processes, Rel-17 HARQ feedback disabling)
+ * - Per-UE DL/UL HARQ entities (1..10 LTE eMTC processes, Rel-17 HARQ feedback disabling)
  * - Integration with pluggable EmtcScheduler (RR, PF, CE-Aware)
  * - BSR / CQI reception, link adaptation, and TA command scheduling (with K_mac)
  * - Paging delivery for IDLE / eDRX UEs
@@ -65,11 +65,29 @@ class EmtcEnbMac : public Object
 
     /**
      * @brief Configure default HARQ parameters for newly admitted UEs.
-     * @param numProcesses Number of HARQ processes (1..32).
+     * @param numProcesses Number of HARQ processes (1..10; clamped per UE CE/duplex mode).
      * @param maxRetx Max HARQ retransmissions.
      * @param feedbackEnabled Default HARQ feedback enabled flag.
      */
     void ConfigureHarqDefaults(uint8_t numProcesses, uint8_t maxRetx, bool feedbackEnabled);
+
+    /**
+     * @brief Get configured default HARQ process count before per-UE CE/duplex clamping.
+     * @return Default HARQ process count (1..10).
+     */
+    uint8_t GetDefaultHarqProcesses() const;
+
+    /**
+     * @brief Get configured default maximum HARQ retransmissions.
+     * @return Default max retransmissions.
+     */
+    uint8_t GetDefaultHarqMaxRetx() const;
+
+    /**
+     * @brief Check if HARQ ACK/NACK feedback is enabled by default for newly admitted UEs.
+     * @return True if HARQ feedback is enabled by default.
+     */
+    bool IsDefaultHarqFeedbackEnabled() const;
 
     /**
      * @brief Configure RACH CE0..CE3 levels at eNB MAC and PHY.
@@ -105,7 +123,7 @@ class EmtcEnbMac : public Object
     void SetUeDlReachability(uint16_t rnti, bool reachableForDl);
 
     /**
-     * @brief Update UE UL synchronization state (T430 / elevation visibility).
+     * @brief Update UE UL synchronization state (T317 / elevation visibility).
      * @param rnti UE C-RNTI.
      * @param ulSynced True if UL synchronized.
      */

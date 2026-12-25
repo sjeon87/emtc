@@ -359,6 +359,17 @@ EmtcCommon::GetTbsBytes(uint8_t mcs,
     return static_cast<uint16_t>(GetTbsBits(mcs, numPrbs, cat, ceMode, dir) / 8);
 }
 
+uint8_t
+EmtcCommon::GetMaxHarqProcesses(EmtcCeMode ceMode, EmtcDuplexMode duplexMode)
+{
+    if (ceMode == EmtcCeMode::CE_MODE_B)
+    {
+        return EMTC_CE_MODE_B_MAX_HARQ_PROCESSES;
+    }
+    return (duplexMode == EmtcDuplexMode::HD_FDD) ? EMTC_CE_MODE_A_HD_FDD_MAX_HARQ_PROCESSES
+                                                  : EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES;
+}
+
 uint16_t
 EmtcCommon::GetMaxRepetitions(EmtcCeMode ceMode)
 {

@@ -33,11 +33,11 @@ enum class EmtcHarqTxState : uint8_t
 
 /**
  * @ingroup emtc
- * @brief Descriptor for one TX HARQ process (supports up to 32 processes and Rel-17 feedback disabling).
+ * @brief Descriptor for one TX HARQ process (supports up to 10 LTE eMTC processes and Rel-17 feedback disabling).
  */
 struct EmtcHarqTxProcess
 {
-    uint8_t processId{0};                         ///< HARQ process index (0..31)
+    uint8_t processId{0};                         ///< HARQ process index (0..9)
     EmtcHarqTxState state{EmtcHarqTxState::IDLE}; ///< Current state
     bool feedbackEnabled{true};                   ///< Rel-17 HARQ feedback enabled/disabled flag
     bool ndi{true};                               ///< Current NDI toggle
@@ -55,7 +55,7 @@ struct EmtcHarqTxProcess
  */
 struct EmtcHarqRxProcess
 {
-    uint8_t processId{0};             ///< HARQ process index (0..31)
+    uint8_t processId{0};             ///< HARQ process index (0..9)
     double combinedSinrLinear{0.0};   ///< Accumulated linear SINR across retransmissions
     uint8_t retxCount{0};             ///< Retransmission attempts accumulated
     bool lastNdi{false};              ///< Last observed NDI
@@ -79,7 +79,8 @@ struct EmtcHarqStats
 
 /**
  * @ingroup emtc
- * @brief Per-UE, per-direction HARQ manager supporting 1..32 processes and Rel-17 NTN
+ * @brief Per-UE, per-direction HARQ manager supporting 1..10 LTE eMTC processes
+ *        (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2) and Rel-17 NTN
  *        per-process HARQ feedback disabling.
  */
 class EmtcHarqEntity : public Object
@@ -95,8 +96,8 @@ class EmtcHarqEntity : public Object
     ~EmtcHarqEntity() override;
 
     /**
-     * @brief Configure the number of HARQ processes (1..32) and max retransmissions.
-     * @param numProcesses Number of processes (e.g., 8 TN, 16 LEO, 32 GEO).
+     * @brief Configure the number of HARQ processes (1..10) and max retransmissions.
+     * @param numProcesses Number of processes (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2).
      * @param maxRetx Max HARQ retransmissions per TB.
      * @param defaultFeedbackEnabled Default HARQ feedback enabled flag for all processes.
      */
@@ -117,7 +118,7 @@ class EmtcHarqEntity : public Object
 
     /**
      * @brief Get configured number of HARQ processes.
-     * @return Process count (1..32).
+     * @return Process count (1..10).
      */
     uint8_t GetNumProcesses() const;
 

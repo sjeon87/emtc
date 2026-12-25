@@ -48,8 +48,17 @@ constexpr double EMTC_NORMAL_CP_US = 4.69;
 /// LTE OFDM symbol useful duration (1 / 15 kHz = 66.67 us).
 constexpr double EMTC_OFDM_SYMBOL_US = 66.67;
 
-/// Maximum HARQ processes in Rel-17 IoT-NTN (TS 36.321 / TR 36.763).
-constexpr uint8_t EMTC_MAX_HARQ_PROCESSES = 32;
+/// Maximum HARQ processes in LTE eMTC (TS 36.213 / TR 36.763: CE Mode A HD-FDD max 10).
+constexpr uint8_t EMTC_MAX_HARQ_PROCESSES = 10;
+
+/// Maximum HARQ processes in LTE eMTC CE Mode A FD-FDD (TS 36.213).
+constexpr uint8_t EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES = 8;
+
+/// Maximum HARQ processes in LTE eMTC CE Mode A HD-FDD (TS 36.213).
+constexpr uint8_t EMTC_CE_MODE_A_HD_FDD_MAX_HARQ_PROCESSES = 10;
+
+/// Maximum HARQ processes in LTE eMTC CE Mode B (TS 36.213).
+constexpr uint8_t EMTC_CE_MODE_B_MAX_HARQ_PROCESSES = 2;
 
 /// Maximum Cat-M1 transport block size in bits (Rel-13 TS 36.213).
 constexpr uint16_t EMTC_CAT_M1_MAX_TBS_BITS = 1000;
@@ -240,31 +249,25 @@ struct EmtcRachCeLevelConfig
 
 /**
  * @ingroup emtc
- * @brief Rel-17 SIB31 NTN broadcast parameters (TS 36.331 / TR 36.763).
+ * @brief Rel-17 SIB31 NTN broadcast parameters (3GPP TS 36.331 Sec. 6.3.1 / TR 36.763).
  */
 struct EmtcNtnSib31Config
 {
-    bool ntnEnabled{false};                                  ///< Whether NTN mode is active
-    EmtcNtnOrbitType orbitType{EmtcNtnOrbitType::TERRESTRIAL}; ///< Orbit type
-    EmtcNtnPayloadType payloadType{EmtcNtnPayloadType::TRANSPARENT}; ///< Transparent vs Regenerative
-    Vector satPositionEcef{0.0, 0.0, 0.0};                   ///< Broadcast satellite ECEF position (m)
-    Vector satVelocityEcef{0.0, 0.0, 0.0};                   ///< Broadcast satellite ECEF velocity (m/s)
-    Time ephemerisEpoch{Seconds(0.0)};                       ///< Reference epoch for ephemeris
-    double commonTaSec{0.0};                                 ///< Common Timing Advance N_TA,common (s)
-    double commonTaDriftSecPerSec{0.0};                      ///< Common TA drift rate (s/s)
-    double commonTaDriftRateSecPerSec2{0.0};                 ///< Common TA drift variation (s/s^2)
-    uint16_t kCellOffsetMs{0};                               ///< Cell-specific K_offset (ms)
-    uint16_t kMacMs{0};                                      ///< K_mac MAC CE activation offset (ms)
-    Time ulSyncValidityDuration{Seconds(60.0)};              ///< T430 UL sync validity duration
-    double minElevationAngleDeg{10.0};                       ///< Minimum operational elevation angle (deg)
-    Time feederLinkDelay{Seconds(0.0)};                      ///< One-way feeder link delay (s) for transparent
-    double feederLinkDopplerHz{0.0};                         ///< Residual feeder link Doppler (Hz)
-    bool earthFixedCell{true};                               ///< True for Earth-fixed, false for Earth-moving
-    Vector referencePointEcef{0.0, 0.0, 0.0};                ///< Cell reference point ECEF (m)
-    uint16_t maxUlContTxDurationMs{256};                     ///< Rel-17 max continuous UL tx duration (ms)
-    uint16_t ulResyncGapMs{8};                               ///< Re-sync gap after max continuous UL tx (ms)
-    uint8_t numHarqProcesses{16};                            ///< Configured HARQ processes (up to 32)
-    bool defaultHarqFeedbackEnabled{true};                   ///< Default HARQ feedback mode
+    bool ntnEnabled{false};                     ///< Whether NTN mode is active
+    Vector satPositionEcef{0.0, 0.0, 0.0};      ///< Broadcast satellite ECEF position (m)
+    Vector satVelocityEcef{0.0, 0.0, 0.0};      ///< Broadcast satellite ECEF velocity (m/s)
+    Time ephemerisEpoch{Seconds(0.0)};          ///< Reference epoch for ephemeris (epochTime-r17)
+    double commonTaSec{0.0};                    ///< Common Timing Advance N_TA,common (s)
+    double commonTaDriftSecPerSec{0.0};         ///< Common TA drift rate (s/s)
+    double commonTaDriftRateSecPerSec2{0.0};    ///< Common TA drift variation (s/s^2)
+    uint16_t kCellOffsetMs{0};                  ///< Cell-specific K_offset (ms)
+    uint16_t kMacMs{0};                         ///< K_mac MAC CE activation offset (ms)
+    Time ulSyncValidityDuration{Seconds(60.0)}; ///< T317 UL sync validity duration (TS 36.331)
+    double minElevationAngleDeg{10.0};          ///< Minimum operational elevation angle (deg)
+    bool earthFixedCell{true};                  ///< True for Earth-fixed, false for Earth-moving
+    Vector referencePointEcef{0.0, 0.0, 0.0};   ///< Cell reference point ECEF (m)
+    uint16_t maxUlContTxDurationMs{256};        ///< Rel-17 max continuous UL tx duration (ms)
+    uint16_t ulResyncGapMs{8};                  ///< Re-sync gap after max continuous UL tx (ms)
 };
 
 /**
@@ -276,7 +279,7 @@ struct EmtcSchedulingGrant
     uint16_t rnti{0};                              ///< Target UE C-RNTI or T-C-RNTI
     EmtcDirection direction{EmtcDirection::DOWNLINK}; ///< DL assignment or UL grant
     EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};      ///< CE Mode A or B
-    uint8_t harqProcessId{0};                      ///< HARQ process ID (0..31)
+    uint8_t harqProcessId{0};                      ///< HARQ process ID (0..9)
     bool ndi{true};                                ///< New Data Indicator (true = new TB)
     uint8_t rv{0};                                 ///< Redundancy version (0..3)
     uint8_t mcs{0};                                ///< MCS index (0..15 for Cat-M1, up to 24 for Cat-M2)
@@ -456,6 +459,16 @@ class EmtcCommon
     static uint8_t GetMaxMcs(EmtcUeCategory cat,
                              EmtcCeMode ceMode,
                              EmtcDirection dir = EmtcDirection::DOWNLINK);
+
+    /**
+     * @brief Get maximum supported HARQ process count for an eMTC CE mode and duplex mode
+     *        per 3GPP TS 36.213 Sec. 7.1 / 8.0 and TR 36.763.
+     * @param ceMode CE Mode A or B.
+     * @param duplexMode Duplex mode (HD-FDD or FD-FDD).
+     * @return Maximum HARQ processes (8 for CE Mode A FD-FDD, 10 for CE Mode A HD-FDD,
+     *         2 for CE Mode B).
+     */
+    static uint8_t GetMaxHarqProcesses(EmtcCeMode ceMode, EmtcDuplexMode duplexMode);
 
     /**
      * @brief Get maximum allowed repetitions for a CE mode (TS 36.213).

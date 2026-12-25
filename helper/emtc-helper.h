@@ -119,8 +119,8 @@ class EmtcHelper : public Object
     void SetUeCapabilities(EmtcUeCategory cat, EmtcDuplexMode duplex);
 
     /**
-     * @brief Configure default HARQ parameters (1..32 processes, max retx, feedback toggle).
-     * @param numProcesses Number of HARQ processes.
+     * @brief Configure default HARQ parameters (1..10 LTE eMTC processes, max retx, feedback toggle).
+     * @param numProcesses Number of HARQ processes (clamped per UE CE mode and duplex mode).
      * @param maxRetx Max HARQ retransmissions.
      * @param feedbackEnabled Default HARQ feedback enabled flag.
      */
