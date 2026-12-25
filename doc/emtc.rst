@@ -63,8 +63,8 @@ Rel-17 eMTC NTN (IoT-NTN) Extensions
   (ephemeris state vector, Common TA + drift rate, ``K_cell_offset``, ``K_mac``, ``T317``)
   and models UE GNSS-assisted Timing Advance and Doppler pre-compensation with configurable
   GNSS/oscillator residual errors and OFDM ICI/ISI penalties.
-* **Long-RTT HARQ & UL Segmentation**: Supports LTE eMTC HARQ process limits (**8** in CE
-  Mode A FD-FDD, up to **10** in CE Mode A HD-FDD, **2** in CE Mode B), per-process
+* **Long-RTT HARQ & UL Segmentation**: Supports LTE eMTC HARQ process limits (up to **10**
+  for DL CE Mode A HD-FDD, **8** for DL CE Mode A FD-FDD and UL CE Mode A, **2** for CE Mode B), per-process
   **HARQ feedback disabling** to eliminate GEO HARQ stalling, ``K_offset`` causal UL
   scheduling, ``K_mac``-delayed TA commands, ``T317``/``T318`` UL synchronization validity
   timers with real over-the-air SIB31 re-acquisition, elevation-angle visibility/RLF

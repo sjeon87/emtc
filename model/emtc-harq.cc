@@ -28,8 +28,8 @@ EmtcHarqEntity::GetTypeId()
                             .AddConstructor<EmtcHarqEntity>()
                             .AddAttribute(
                                 "NumProcesses",
-                                "Number of LTE eMTC HARQ processes (1..10; CE Mode A: 8 FD-FDD / "
-                                "up to 10 HD-FDD, CE Mode B: 2)",
+                                "Number of LTE eMTC HARQ processes (1..10; CE Mode A: up to 10 "
+                                "DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2)",
                                 UintegerValue(8),
                                 MakeUintegerAccessor(&EmtcHarqEntity::m_numProcesses),
                                 MakeUintegerChecker<uint8_t>(1, EMTC_MAX_HARQ_PROCESSES))

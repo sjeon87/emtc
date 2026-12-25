@@ -390,8 +390,9 @@ EmtcUeRrc::ConnectDirectly(uint16_t rnti,
     if (m_dlHarq && enbMac)
     {
         EmtcDuplexMode duplex = m_phy ? m_phy->GetDuplexMode() : EmtcDuplexMode::HD_FDD;
-        uint8_t maxModeHarq = EmtcCommon::GetMaxHarqProcesses(ceMode, duplex);
-        uint8_t nHarq = std::clamp<uint8_t>(enbMac->GetDefaultHarqProcesses(), 1, maxModeHarq);
+        uint8_t maxDlHarq =
+            EmtcCommon::GetMaxHarqProcesses(ceMode, duplex, EmtcDirection::DOWNLINK);
+        uint8_t nHarq = std::clamp<uint8_t>(enbMac->GetDefaultHarqProcesses(), 1, maxDlHarq);
         m_dlHarq->Configure(nHarq,
                             enbMac->GetDefaultHarqMaxRetx(),
                             enbMac->IsDefaultHarqFeedbackEnabled());
@@ -436,7 +437,6 @@ EmtcUeRrc::SendUlData(Ptr<Packet> packet)
         }
         if (m_rnti != 0)
         {
-            TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
             if (m_mac)
             {
                 m_mac->SetConnected(m_rnti, m_mac->GetCurrentCeMode(), m_mac->GetCurrentCeLevel());
@@ -445,6 +445,7 @@ EmtcUeRrc::SendUlData(Ptr<Packet> packet)
             {
                 m_servingEnbMac->SetUeDlReachability(m_rnti, true);
             }
+            TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
         }
         else if (m_servingEnbMac)
         {
@@ -527,6 +528,32 @@ EmtcUeRrc::TransitionRrcState(EmtcRrcState newState)
         m_state = newState;
         m_stateTrace(m_imsi, static_cast<uint8_t>(old), static_cast<uint8_t>(newState));
     }
+
+    // 3GPP TS 36.331 Sec. 7.3: if UE enters RRC_CONNECTED while NTN T317 is already expired
+    // (e.g., waking from RRC_IDLE / RRC_PSM) and the satellite is visible, start T318 now.
+    if (m_state == EmtcRrcState::RRC_CONNECTED && m_phy && !m_t318Event.IsPending())
+    {
+        const bool ntnActive =
+            m_phy->GetSib31Config().ntnEnabled ||
+            (m_phy->GetNtnModel() &&
+             m_phy->GetNtnModel()->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL);
+        if (ntnActive && !m_phy->IsUlSynchronized())
+        {
+            const EmtcNtnLinkState link = m_phy->GetCurrentNtnLinkState();
+            if (link.isVisible)
+            {
+                NS_LOG_INFO("UE IMSI=" << m_imsi
+                                       << " entered RRC_CONNECTED with expired T317; starting T318="
+                                       << m_t318Duration.GetMilliSeconds()
+                                       << " ms for OTA SIB31 re-acquisition");
+                m_t318Event = Simulator::Schedule(m_t318Duration, &EmtcUeRrc::OnT318Expiry, this);
+                if (m_servingEnbMac && m_rnti != 0)
+                {
+                    m_servingEnbMac->SetUeUlSyncStatus(m_rnti, false);
+                }
+            }
+        }
+    }
 }
 
 void
@@ -587,11 +614,11 @@ EmtcUeRrc::OnPagingRx()
         {
             m_mac->SetConnected(m_rnti, m_mac->GetCurrentCeMode(), m_mac->GetCurrentCeLevel());
         }
-        TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
         if (m_servingEnbMac)
         {
             m_servingEnbMac->SetUeDlReachability(m_rnti, true);
         }
+        TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
     }
 }
 
@@ -604,7 +631,10 @@ EmtcUeRrc::OnReachabilityChange(bool reachableForDl, bool inPsm)
         {
             m_mac->SetIdle();
         }
-        TransitionRrcState(EmtcRrcState::RRC_PSM);
+        if (m_state != EmtcRrcState::RRC_OUT_OF_COVERAGE)
+        {
+            TransitionRrcState(EmtcRrcState::RRC_PSM);
+        }
     }
     else if (reachableForDl && m_state == EmtcRrcState::RRC_PSM)
     {
@@ -640,6 +670,31 @@ EmtcUeRrc::OnTauWakeup()
 }
 
 void
+EmtcUeRrc::ReleaseConnectionOnNtnRlf()
+{
+    const uint16_t oldRnti = m_rnti;
+    if (m_servingEnbMac && oldRnti != 0)
+    {
+        m_servingEnbMac->SetUeUlSyncStatus(oldRnti, false);
+        m_servingEnbMac->SetUeDlReachability(oldRnti, false);
+    }
+    m_rnti = 0;
+    if (m_mac)
+    {
+        m_mac->ReleaseConnection();
+    }
+    else if (m_phy)
+    {
+        m_phy->SetRnti(0);
+    }
+    if (m_powerModel &&
+        (m_state == EmtcRrcState::RRC_CONNECTED || m_state == EmtcRrcState::RRC_CONNECTING))
+    {
+        m_powerModel->EnterIdle();
+    }
+}
+
+void
 EmtcUeRrc::OnNtnSyncStatusChange(bool isVisible, bool isUlSynced)
 {
     if (!isVisible)
@@ -648,10 +703,7 @@ EmtcUeRrc::OnNtnSyncStatusChange(bool isVisible, bool isUlSynced)
         if (m_state != EmtcRrcState::RRC_OUT_OF_COVERAGE)
         {
             ++m_ntnRlfCount;
-            if (m_mac)
-            {
-                m_mac->SetIdle();
-            }
+            ReleaseConnectionOnNtnRlf();
             TransitionRrcState(EmtcRrcState::RRC_OUT_OF_COVERAGE);
         }
     }
@@ -661,20 +713,8 @@ EmtcUeRrc::OnNtnSyncStatusChange(bool isVisible, bool isUlSynced)
         m_t318Event.Cancel();
         if (m_state == EmtcRrcState::RRC_OUT_OF_COVERAGE)
         {
-            if (m_rnti != 0)
-            {
-                if (m_mac)
-                {
-                    m_mac->SetConnected(m_rnti,
-                                        m_mac->GetCurrentCeMode(),
-                                        m_mac->GetCurrentCeLevel());
-                }
-                TransitionRrcState(EmtcRrcState::RRC_CONNECTED);
-            }
-            else
-            {
-                TransitionRrcState(EmtcRrcState::RRC_IDLE);
-            }
+            // Post-RLF RRC connection was released; camp in RRC_IDLE ready for RACH.
+            TransitionRrcState(EmtcRrcState::RRC_IDLE);
         }
     }
     else if (m_state == EmtcRrcState::RRC_CONNECTED && !m_t318Event.IsPending())
@@ -707,14 +747,8 @@ EmtcUeRrc::OnT318Expiry()
     ++m_ntnRlfCount;
     NS_LOG_INFO("UE IMSI=" << m_imsi << " T318 expired at t=" << Simulator::Now().GetSeconds()
                            << "s without OTA SIB31 re-acquisition; declaring NTN RLF");
-    if (m_mac)
-    {
-        m_mac->SetIdle();
-    }
-    if (m_servingEnbMac && m_rnti != 0)
-    {
-        m_servingEnbMac->SetUeUlSyncStatus(m_rnti, false);
-    }
+    // 3GPP TS 36.331 Sec. 7.3 / 5.3.11 / 5.3.12: release RRC connection and C-RNTI on T318 RLF.
+    ReleaseConnectionOnNtnRlf();
     TransitionRrcState(EmtcRrcState::RRC_OUT_OF_COVERAGE);
 }
 

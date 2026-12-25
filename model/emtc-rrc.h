@@ -241,6 +241,10 @@ class EmtcUeRrc : public Object
      * @brief Handle TS 36.331 T318 expiry when valid OTA SIB31 is not re-acquired in time.
      */
     void OnT318Expiry();
+    /**
+     * @brief Release RRC/MAC/PHY connection state and mark UE unreachable at eNB upon NTN RLF.
+     */
+    void ReleaseConnectionOnNtnRlf();
 
     Ptr<EmtcUeMac> m_mac;
     Ptr<EmtcUePhy> m_phy;

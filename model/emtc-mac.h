@@ -299,6 +299,12 @@ class EmtcUeMac : public Object
     void SetIdle();
 
     /**
+     * @brief Release the active RRC/MAC connection state (e.g., on NTN RLF), clearing RNTI,
+     *        cancelling RACH/BSR timers, and flushing active DL/UL HARQ grant buffers.
+     */
+    void ReleaseConnection();
+
+    /**
      * @brief Initiate 4-step random access using RSRP-based CE level selection (CE0..CE3).
      * @param forcedCeLevel Optional explicit CE level override (std::nullopt = select by RSRP).
      */

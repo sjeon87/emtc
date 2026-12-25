@@ -25,7 +25,7 @@ satellites), without modifying `src/lte`.
   - Direct integration with ns-3 built-in `ThreeGppNTN*PropagationLossModel` and `ConstantSpeedPropagationDelayModel`
   - SIB31 broadcast (ephemeris, Common TA + drift, `K_cell_offset`, `K_mac`, `T317`)
   - GNSS-assisted TA and Doppler pre-compensation with residual CFO/TA modeling
-  - LTE eMTC HARQ limits (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2), per-process HARQ feedback disabling, `K_offset` causal scheduling, `K_mac` TA commands, `T317`/`T318` timers with real OTA SIB31 re-acquisition, elevation RLF, and 256 ms max continuous UL transmission segmentation
+  - LTE eMTC HARQ limits (CE Mode A: up to 10 DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2), per-process HARQ feedback disabling, `K_offset` causal scheduling, `K_mac` TA commands, `T317`/`T318` timers with real OTA SIB31 re-acquisition, elevation RLF, and 256 ms max continuous UL transmission segmentation
 
 ## Usage
 

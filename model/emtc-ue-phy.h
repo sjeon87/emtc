@@ -213,6 +213,25 @@ class EmtcUePhy : public EmtcPhy
     void HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                double rawSinrLinear,
                                double rxPowerDbm);
+    /**
+     * @brief Schedule or immediately execute an UL RF subframe transmission while tracking its
+     *        pending EventId so T317 expiry or visibility loss can abort in-flight bundles.
+     *
+     * @param delay Delay from Simulator::Now() until RF transmission start.
+     * @param params UL spectrum signal parameters.
+     */
+    void ScheduleUlTransmission(Time delay, Ptr<EmtcSpectrumSignalParameters> params);
+    /**
+     * @brief Trampoline invoked when a tracked deferred UL transmission event fires.
+     *
+     * @param seq Monotonic sequence ID in m_pendingUlTxEvents.
+     * @param params UL spectrum signal parameters.
+     */
+    void OnScheduledUlTransmission(uint64_t seq, Ptr<EmtcSpectrumSignalParameters> params);
+    /**
+     * @brief Cancel all pending scheduled UL RF transmissions (e.g., on T317 expiry or RLF).
+     */
+    void CancelPendingUlTransmissions();
     void TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params);
     /**
      * @brief Verify NTN satellite visibility and TS 36.331 T317 UL sync validity before UL TX.
@@ -249,6 +268,8 @@ class EmtcUePhy : public EmtcPhy
     EventId m_t317ExpiryEvent;            ///< Proactive T317 expiry event
     bool m_lastVisible{true};
     double m_closedLoopTaUs{0.0};         ///< Closed-loop TA command offset (us)
+    uint64_t m_nextUlTxEventSeq{0};       ///< Monotonic key generator for pending UL TX events
+    std::map<uint64_t, EventId> m_pendingUlTxEvents; ///< Tracked deferred UL RF TX events
 
     // HD-FDD active TX/RX window tracking
     Time m_txBusyUntil{Seconds(0.0)};

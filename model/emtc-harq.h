@@ -80,7 +80,7 @@ struct EmtcHarqStats
 /**
  * @ingroup emtc
  * @brief Per-UE, per-direction HARQ manager supporting 1..10 LTE eMTC processes
- *        (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2) and Rel-17 NTN
+ *        (CE Mode A: up to 10 DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2) and Rel-17 NTN
  *        per-process HARQ feedback disabling.
  */
 class EmtcHarqEntity : public Object
@@ -97,7 +97,7 @@ class EmtcHarqEntity : public Object
 
     /**
      * @brief Configure the number of HARQ processes (1..10) and max retransmissions.
-     * @param numProcesses Number of processes (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2).
+     * @param numProcesses Number of processes (CE Mode A: up to 10 DL HD-FDD / 8 FD-FDD and UL, CE Mode B: 2).
      * @param maxRetx Max HARQ retransmissions per TB.
      * @param defaultFeedbackEnabled Default HARQ feedback enabled flag for all processes.
      */

@@ -120,6 +120,7 @@ EmtcUePhy::DoDispose()
 {
     NS_LOG_FUNCTION(this);
     m_t317ExpiryEvent.Cancel();
+    CancelPendingUlTransmissions();
     m_dlAccumulators.clear();
     m_authorizedDlGrants.clear();
     m_authorizedRarGrants.clear();
@@ -149,6 +150,10 @@ EmtcUePhy::SetRnti(uint16_t rnti)
 {
     if (rnti != m_rnti)
     {
+        if (rnti == 0 && m_rnti != 0)
+        {
+            CancelPendingUlTransmissions();
+        }
         m_authorizedDlGrants.clear();
         for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
         {
@@ -243,21 +248,26 @@ EmtcUePhy::ApplySib31Config(const EmtcNtnSib31Config& sib31)
     if (expiryTime <= now)
     {
         m_t317Expired = true;
+        CancelPendingUlTransmissions();
         if (wasSynced)
         {
             ++m_t317ExpiryCount;
-            if (!m_ntnSyncStatusCb.IsNull())
-            {
-                m_ntnSyncStatusCb(m_lastVisible, false);
-            }
+        }
+        if ((wasSynced || prevVisible != m_lastVisible) && !m_ntnSyncStatusCb.IsNull())
+        {
+            m_ntnSyncStatusCb(m_lastVisible, false);
         }
         return;
     }
 
     m_t317Expired = false;
+    if (!m_lastVisible)
+    {
+        CancelPendingUlTransmissions();
+    }
     m_t317ExpiryEvent = Simulator::Schedule(expiryTime - now, &EmtcUePhy::OnT317Expiry, this);
 
-    if ((!wasSynced || !prevVisible) && !m_ntnSyncStatusCb.IsNull())
+    if ((!wasSynced || prevVisible != m_lastVisible) && !m_ntnSyncStatusCb.IsNull())
     {
         m_ntnSyncStatusCb(m_lastVisible, m_lastVisible);
     }
@@ -385,6 +395,7 @@ EmtcUePhy::CheckT317AndVisibility(EmtcNtnLinkState& outLinkState)
 
     if (!outLinkState.isVisible)
     {
+        CancelPendingUlTransmissions();
         if (m_lastVisible)
         {
             m_lastVisible = false;
@@ -431,6 +442,7 @@ EmtcUePhy::OnT317Expiry()
 
     m_t317Expired = true;
     ++m_t317ExpiryCount;
+    CancelPendingUlTransmissions();
 
     EmtcNtnLinkState link = GetCurrentNtnLinkState();
     m_lastVisible = link.isVisible;
@@ -478,10 +490,56 @@ EmtcUePhy::PruneStaleAuthorizedGrants(uint64_t currentLogicalSf)
 }
 
 void
+EmtcUePhy::ScheduleUlTransmission(Time delay, Ptr<EmtcSpectrumSignalParameters> params)
+{
+    if (delay.IsStrictlyPositive())
+    {
+        const uint64_t seq = ++m_nextUlTxEventSeq;
+        m_pendingUlTxEvents[seq] = Simulator::Schedule(delay,
+                                                       &EmtcUePhy::OnScheduledUlTransmission,
+                                                       this,
+                                                       seq,
+                                                       params);
+    }
+    else
+    {
+        TransmitOnUlChannel(params);
+    }
+}
+
+void
+EmtcUePhy::OnScheduledUlTransmission(uint64_t seq, Ptr<EmtcSpectrumSignalParameters> params)
+{
+    m_pendingUlTxEvents.erase(seq);
+    TransmitOnUlChannel(params);
+}
+
+void
+EmtcUePhy::CancelPendingUlTransmissions()
+{
+    if (m_pendingUlTxEvents.empty())
+    {
+        return;
+    }
+    std::map<uint64_t, EventId> pending;
+    pending.swap(m_pendingUlTxEvents);
+    for (auto& kv : pending)
+    {
+        kv.second.Cancel();
+    }
+}
+
+void
 EmtcUePhy::TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params)
 {
     if (!m_ulSpectrumPhy || !params)
     {
+        return;
+    }
+    EmtcNtnLinkState linkState;
+    if (!CheckT317AndVisibility(linkState))
+    {
+        CancelPendingUlTransmissions();
         return;
     }
     Time now = Simulator::Now();
@@ -548,14 +606,7 @@ EmtcUePhy::SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t n
                                                                          prbs);
         sig->ctrlMsgList.push_back(preambleMsg);
 
-        if (r == 0)
-        {
-            TransmitOnUlChannel(sig);
-        }
-        else
-        {
-            Simulator::Schedule(MilliSeconds(r), &EmtcUePhy::TransmitOnUlChannel, this, sig);
-        }
+        ScheduleUlTransmission(MilliSeconds(r), sig);
     }
 }
 
@@ -698,14 +749,7 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
         }
 
         Time delay = (txStartTime - now) + MilliSeconds(r + cumulativeGapMs);
-        if (delay.IsStrictlyPositive())
-        {
-            Simulator::Schedule(delay, &EmtcUePhy::TransmitOnUlChannel, this, sig);
-        }
-        else
-        {
-            TransmitOnUlChannel(sig);
-        }
+        ScheduleUlTransmission(delay, sig);
     }
 
     return true;
@@ -760,7 +804,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     if (m_ntnModel && m_sib31.ntnEnabled)
     {
         double elapsedSinceSyncSec =
-        std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
+            std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
         precomp = m_ntnModel->ComputeUePrecompensation(linkState,
                                                        m_sib31,
                                                        m_ulCarrierFreqHz,
@@ -801,14 +845,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
         }
 
         Time delay = (txStartTime - now) + MilliSeconds(r);
-        if (delay.IsStrictlyPositive())
-        {
-            Simulator::Schedule(delay, &EmtcUePhy::TransmitOnUlChannel, this, sig);
-        }
-        else
-        {
-            TransmitOnUlChannel(sig);
-        }
+        ScheduleUlTransmission(delay, sig);
     }
 
     return true;
@@ -849,6 +886,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                                                m_dlCarrierFreqHz);
         if (!dlLink.isVisible)
         {
+            CancelPendingUlTransmissions();
             if (m_lastVisible)
             {
                 m_lastVisible = false;

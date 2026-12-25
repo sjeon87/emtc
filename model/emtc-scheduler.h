@@ -63,7 +63,7 @@ struct EmtcSchedulerUeInfo
  * - Decoupled DL/UL UE local timeline conflict avoidance (allowing simultaneous DL+UL in FD-FDD
  *   while enforcing same-direction exclusion and HD-FDD Type B 1-subframe TX/RX switching guards)
  * - Cat-M1 (1 narrowband / 6 PRBs) and Cat-M2 (up to 4 narrowbands / 24 PRBs) allocation
- * - LTE eMTC HARQ (CE Mode A: 8 FD-FDD / up to 10 HD-FDD, CE Mode B: 2) and Rel-17 feedback disabling
+ * - LTE eMTC HARQ (CE Mode A: up to 10 DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2) and Rel-17 feedback disabling
  */
 class EmtcScheduler : public Object
 {

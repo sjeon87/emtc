@@ -48,13 +48,13 @@ constexpr double EMTC_NORMAL_CP_US = 4.69;
 /// LTE OFDM symbol useful duration (1 / 15 kHz = 66.67 us).
 constexpr double EMTC_OFDM_SYMBOL_US = 66.67;
 
-/// Maximum HARQ processes in LTE eMTC (TS 36.213 / TR 36.763: CE Mode A HD-FDD max 10).
+/// Maximum HARQ processes in LTE eMTC (TS 36.213 Sec. 7 / TR 36.763: CE Mode A HD-FDD DL max 10).
 constexpr uint8_t EMTC_MAX_HARQ_PROCESSES = 10;
 
-/// Maximum HARQ processes in LTE eMTC CE Mode A FD-FDD (TS 36.213).
+/// Maximum HARQ processes in LTE eMTC CE Mode A FD-FDD (DL/UL) and HD-FDD UL (TS 36.212 / 36.213).
 constexpr uint8_t EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES = 8;
 
-/// Maximum HARQ processes in LTE eMTC CE Mode A HD-FDD (TS 36.213).
+/// Maximum DL HARQ processes in LTE eMTC CE Mode A HD-FDD (TS 36.213 ce-PDSCH-TenProcesses-r14).
 constexpr uint8_t EMTC_CE_MODE_A_HD_FDD_MAX_HARQ_PROCESSES = 10;
 
 /// Maximum HARQ processes in LTE eMTC CE Mode B (TS 36.213).
@@ -461,14 +461,22 @@ class EmtcCommon
                              EmtcDirection dir = EmtcDirection::DOWNLINK);
 
     /**
-     * @brief Get maximum supported HARQ process count for an eMTC CE mode and duplex mode
-     *        per 3GPP TS 36.213 Sec. 7.1 / 8.0 and TR 36.763.
+     * @brief Get maximum supported HARQ process count for an eMTC CE mode, duplex mode, and link
+     *        direction per 3GPP TS 36.212 Sec. 5.3.3.1.10, TS 36.213 Sec. 7 / 8.0, and TR 36.763.
+     *
+     * Rel-14 ce-PDSCH-TenProcesses-r14 (10 HARQ processes in CE Mode A HD-FDD) applies to DL
+     * PDSCH only; FDD UL DCI format 6-0A carries a 3-bit HARQ process number capping UL PUSCH
+     * at 8 processes for CE Mode A (both HD-FDD and FD-FDD) and 2 processes for CE Mode B.
+     *
      * @param ceMode CE Mode A or B.
      * @param duplexMode Duplex mode (HD-FDD or FD-FDD).
-     * @return Maximum HARQ processes (8 for CE Mode A FD-FDD, 10 for CE Mode A HD-FDD,
-     *         2 for CE Mode B).
+     * @param dir Link direction (Downlink or Uplink; defaults to Downlink).
+     * @return Maximum HARQ processes (10 for DL CE Mode A HD-FDD, 8 for DL CE Mode A FD-FDD
+     *         and UL CE Mode A, 2 for CE Mode B).
      */
-    static uint8_t GetMaxHarqProcesses(EmtcCeMode ceMode, EmtcDuplexMode duplexMode);
+    static uint8_t GetMaxHarqProcesses(EmtcCeMode ceMode,
+                                       EmtcDuplexMode duplexMode,
+                                       EmtcDirection dir = EmtcDirection::DOWNLINK);
 
     /**
      * @brief Get maximum allowed repetitions for a CE mode (TS 36.213).
