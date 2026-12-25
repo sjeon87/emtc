@@ -13585,6 +13585,1885 @@ class EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.321 Sec. 5.1.4 (RAR reception and multiplexing) and TS 36.213
+ *        Sec. 6.1.1 & Sec. 9.1.5 (eMTC RAR, Msg3, and Msg4 narrowband and repetition scheduling)
+ *        for simultaneous non-colliding RACH, UE PHY RAR accumulator isolation, and conflict-free
+ *        coexistence with pre-reserved and connected-UE narrowband allocations.
+ */
+class EmtcSimultaneousRachRarAndSchedulingTestCase : public TestCase
+{
+  public:
+    EmtcSimultaneousRachRarAndSchedulingTestCase()
+        : TestCase("eMTC simultaneous non-colliding RACH RAR accumulator isolation and "
+                   "conflict-free Msg2 Msg3 Msg4 scheduling")
+    {
+    }
+
+  private:
+    static constexpr double kDlFreqHz = 1.8e9;  ///< Downlink carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9; ///< Uplink carrier frequency (Hz)
+    static constexpr uint16_t kCellId = 1;      ///< Serving cell ID
+
+    /**
+     * @brief Captured DL control callback event from EmtcUePhy.
+     */
+    struct CapturedDlCtrlEvent
+    {
+        Time rxTime;                                          ///< Decode timestamp
+        EmtcControlMessage::MessageType msgType{
+            EmtcControlMessage::MessageType::RACH_RAR};       ///< Decoded message type
+        uint8_t rarPreambleId{255};                           ///< RAR preambleId (255 if N/A)
+        uint16_t rarTempCRnti{0};                             ///< RAR tempCRnti (0 if N/A)
+        uint8_t dciStartNb{255};                              ///< MPDCCH DCI startNarrowband
+        uint64_t dciDataStartSf{0};                           ///< MPDCCH DCI dataStartAbsSf
+        bool dciIsRar{false};                                 ///< MPDCCH DCI isRar flag
+        double combinedSinrDb{-200.0};                        ///< Reported combined SINR (dB)
+    };
+
+    /**
+     * @brief Captured physical-layer subframe transmission from a passive EmtcSpectrumPhy probe.
+     */
+    struct CapturedRfTx
+    {
+        Time startTime;                                       ///< Subframe RX start time
+        Time endTime;                                         ///< Subframe RX end time
+        EmtcSignalType signalType{EmtcSignalType::DL_PDSCH};  ///< Physical channel type
+        uint16_t rnti{0};                                     ///< Signal RNTI (0 for broadcast/RAR)
+        uint64_t imsi{0};                                     ///< Optional UE IMSI
+        uint8_t narrowbandIndex{0};                           ///< Active narrowband index
+        std::vector<uint16_t> activePrbs;                     ///< Occupied PRBs in this subframe
+        uint16_t repetitionIndex{0};                          ///< 0-based repetition index
+        uint16_t totalRepetitions{1};                         ///< Total repetitions in bundle
+        uint64_t logicalSubframe{0};                          ///< Scheduled bundle start subframe
+        bool isRar{false};                                    ///< True for RAR MPDCCH / PDSCH
+        std::vector<EmtcRachRarMessage> rarMsgs;              ///< Decoded RAR entries (if any)
+        std::vector<EmtcSchedulingGrant> dciGrants;           ///< Decoded DCI grants (if any)
+        bool hasPrach{false};                                 ///< True if PRACH preamble present
+        uint8_t prachPreambleId{255};                         ///< PRACH preamble ID
+        uint64_t prachStartAbsSf{0};                          ///< PRACH start subframe
+        bool hasMsg3{false};                                  ///< True if Msg3 RRC request present
+        uint16_t msg3TempCRnti{0};                            ///< Msg3 TC-RNTI
+        bool hasMsg4{false};                                  ///< True if Msg4 RRC setup present
+        uint16_t msg4Rnti{0};                                 ///< Msg4 confirmed C-RNTI
+    };
+
+    /**
+     * @brief RAII cell container ensuring all probes, helpers, and simulator state are disposed
+     *        before stack callback destinations go out of scope.
+     */
+    struct RachCellRig
+    {
+        NodeContainer enbNodes;              ///< eNB or satellite node container
+        NodeContainer ueNodes;               ///< UE node container
+        NetDeviceContainer enbDevs;          ///< Installed eNB devices
+        NetDeviceContainer ueDevs;           ///< Installed UE devices
+        Ptr<MultiModelSpectrumChannel> dlCh; ///< Downlink spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulCh; ///< Uplink spectrum channel
+        Ptr<EmtcSpectrumPhy> dlProbeSpec;    ///< Passive DL spectrum probe
+        Ptr<EmtcSpectrumPhy> ulProbeSpec;    ///< Passive UL spectrum probe
+        Ptr<EmtcHelper> helper;              ///< eMTC helper
+        Ptr<EmtcNtnHelper> ntnHelper;        ///< Optional NTN helper
+        Ptr<EmtcNtnModel> ntnModel;          ///< Optional NTN channel model
+
+        ~RachCellRig()
+        {
+            if (dlProbeSpec)
+            {
+                dlProbeSpec->SetRxEndCallback(
+                    MakeNullCallback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>());
+                dlProbeSpec->Dispose();
+                dlProbeSpec = nullptr;
+            }
+            if (ulProbeSpec)
+            {
+                ulProbeSpec->SetRxEndCallback(
+                    MakeNullCallback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>());
+                ulProbeSpec->Dispose();
+                ulProbeSpec = nullptr;
+            }
+            if (helper)
+            {
+                helper->Dispose();
+                helper = nullptr;
+            }
+            if (ntnHelper)
+            {
+                ntnHelper->Dispose();
+                ntnHelper = nullptr;
+            }
+            if (ntnModel)
+            {
+                ntnModel->Dispose();
+                ntnModel = nullptr;
+            }
+            dlCh = nullptr;
+            ulCh = nullptr;
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * @brief Compute deterministic DL pathloss (dB) yielding an exact per-subframe raw SNR (dB)
+     *        for a 43 dBm eNB and 7 dB NF UE with 0 dBi antennas.
+     *
+     * @param systemPrbs Carrier bandwidth in PRBs.
+     * @param targetRawSnrDb Desired raw per-subframe SNR in dB.
+     * @return Required propagation pathloss in dB.
+     */
+    static double ComputeDlLossForRawSnrDb(uint16_t systemPrbs, double targetRawSnrDb)
+    {
+        const double txPsdDbmPerHz =
+            43.0 - 10.0 * std::log10(static_cast<double>(systemPrbs) * EMTC_PRB_BANDWIDTH_HZ);
+        const double noiseDbmPerHz = EMTC_THERMAL_NOISE_DBM_PER_HZ + 7.0;
+        return txPsdDbmPerHz - noiseDbmPerHz - targetRawSnrDb;
+    }
+
+    /**
+     * @brief Record a spectrum signal observed on a passive DL or UL probe.
+     *
+     * @param dst Destination vector of captured RF subframe transmissions.
+     * @param params Received spectrum signal parameters.
+     * @param rawSinrLinear Unused raw SINR.
+     * @param rxPowerDbm Unused RX power.
+     */
+    static void OnProbeSpectrumRxEnd(std::vector<CapturedRfTx>* dst,
+                                     Ptr<const EmtcSpectrumSignalParameters> params,
+                                     double /*rawSinrLinear*/,
+                                     double /*rxPowerDbm*/)
+    {
+        if (!dst || !params)
+        {
+            return;
+        }
+        const Time endTime = Simulator::Now();
+        const Time startTime =
+            (endTime > params->duration) ? (endTime - params->duration) : Seconds(0.0);
+
+        CapturedRfTx rec;
+        rec.startTime = startTime;
+        rec.endTime = endTime;
+        rec.signalType = params->signalType;
+        rec.rnti = params->rnti;
+        rec.imsi = params->imsi;
+        rec.narrowbandIndex = params->narrowbandIndex;
+        rec.activePrbs = params->activePrbs;
+        rec.repetitionIndex = params->repetitionIndex;
+        rec.totalRepetitions = params->totalRepetitions;
+        rec.logicalSubframe = params->logicalSubframe;
+        rec.isRar = params->isRar;
+
+        for (const auto& msg : params->ctrlMsgList)
+        {
+            if (!msg)
+            {
+                continue;
+            }
+            switch (msg->GetMessageType())
+            {
+            case EmtcControlMessage::MessageType::RACH_RAR: {
+                auto rar = DynamicCast<EmtcRachRarMessage>(msg);
+                if (rar)
+                {
+                    rec.rarMsgs.push_back(*rar);
+                }
+                break;
+            }
+            case EmtcControlMessage::MessageType::MPDCCH_DL_DCI:
+            case EmtcControlMessage::MessageType::MPDCCH_UL_DCI: {
+                auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                if (dci)
+                {
+                    rec.dciGrants.push_back(dci->grant);
+                }
+                break;
+            }
+            case EmtcControlMessage::MessageType::RACH_PREAMBLE: {
+                auto prach = DynamicCast<EmtcRachPreambleMessage>(msg);
+                if (prach)
+                {
+                    rec.hasPrach = true;
+                    rec.prachPreambleId = prach->preambleId;
+                    rec.prachStartAbsSf = prach->startAbsSf;
+                }
+                break;
+            }
+            case EmtcControlMessage::MessageType::RRC_CONN_REQUEST: {
+                auto req = DynamicCast<EmtcRrcConnRequestMessage>(msg);
+                if (req)
+                {
+                    rec.hasMsg3 = true;
+                    rec.msg3TempCRnti = req->tempCRnti;
+                }
+                break;
+            }
+            case EmtcControlMessage::MessageType::RRC_CONN_SETUP: {
+                auto setup = DynamicCast<EmtcRrcConnSetupMessage>(msg);
+                if (setup)
+                {
+                    rec.hasMsg4 = true;
+                    rec.msg4Rnti = setup->rnti;
+                }
+                break;
+            }
+            default:
+                break;
+            }
+        }
+        dst->push_back(std::move(rec));
+    }
+
+    /**
+     * @brief Attach passive DL and UL spectrum probes co-located with the serving eNB/satellite.
+     *
+     * @param rig Cell harness owning channels and probes.
+     * @param enbMob Mobility model of the serving eNB or satellite.
+     * @param dlFreqHz DL carrier frequency (Hz).
+     * @param ulFreqHz UL carrier frequency (Hz).
+     * @param systemPrbs System bandwidth in PRBs.
+     * @param dlOut Destination for captured DL transmissions (must outlive @p rig).
+     * @param ulOut Destination for captured UL transmissions (must outlive @p rig).
+     */
+    static void AttachPassiveProbes(RachCellRig& rig,
+                                    Ptr<MobilityModel> enbMob,
+                                    double dlFreqHz,
+                                    double ulFreqHz,
+                                    uint16_t systemPrbs,
+                                    std::vector<CapturedRfTx>* dlOut,
+                                    std::vector<CapturedRfTx>* ulOut)
+    {
+        auto makeAnt = []() {
+            auto ant = CreateObject<IsotropicAntennaModel>();
+            ant->SetAttribute("Gain", DoubleValue(0.0));
+            return ant;
+        };
+
+        rig.dlProbeSpec = CreateObject<EmtcSpectrumPhy>();
+        rig.dlProbeSpec->SetMobility(enbMob);
+        rig.dlProbeSpec->SetChannel(rig.dlCh);
+        rig.dlProbeSpec->SetAntenna(makeAnt());
+        rig.dlProbeSpec->ConfigureSpectrum(dlFreqHz, systemPrbs, 7.0);
+        rig.dlProbeSpec->SetRxEndCallback(MakeBoundCallback(&OnProbeSpectrumRxEnd, dlOut));
+        rig.dlCh->AddRx(rig.dlProbeSpec);
+
+        rig.ulProbeSpec = CreateObject<EmtcSpectrumPhy>();
+        rig.ulProbeSpec->SetMobility(enbMob);
+        rig.ulProbeSpec->SetChannel(rig.ulCh);
+        rig.ulProbeSpec->SetAntenna(makeAnt());
+        rig.ulProbeSpec->ConfigureSpectrum(ulFreqHz, systemPrbs, 5.0);
+        rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(&OnProbeSpectrumRxEnd, ulOut));
+        rig.ulCh->AddRx(rig.ulProbeSpec);
+    }
+
+    /**
+     * @brief Check whether two PRB vectors share at least one PRB.
+     *
+     * @param a First PRB list.
+     * @param b Second PRB list.
+     * @return True if any PRB index appears in both vectors.
+     */
+    static bool SharesAnyPrb(const std::vector<uint16_t>& a, const std::vector<uint16_t>& b)
+    {
+        for (uint16_t pa : a)
+        {
+            if (std::find(b.begin(), b.end(), pa) != b.end())
+            {
+                return true;
+            }
+        }
+        return false;
+    }
+
+    /**
+     * @brief Count pairwise overlapping (PRB, time-window) collisions among filtered RF
+     *        transmissions (DL_MPDCCH/DL_PDSCH on DL, or UL_PUSCH on UL).
+     *
+     * @param txs Captured RF subframe transmissions.
+     * @param isDownlink True to check DL_MPDCCH and DL_PDSCH; false to check UL_PUSCH.
+     * @return Number of conflicting transmission pairs.
+     */
+    static uint32_t CountScheduledPrbTimeOverlaps(const std::vector<CapturedRfTx>& txs,
+                                                  bool isDownlink)
+    {
+        std::vector<const CapturedRfTx*> relevant;
+        for (const auto& tx : txs)
+        {
+            if (isDownlink)
+            {
+                if (tx.signalType == EmtcSignalType::DL_MPDCCH ||
+                    tx.signalType == EmtcSignalType::DL_PDSCH)
+                {
+                    relevant.push_back(&tx);
+                }
+            }
+            else
+            {
+                if (tx.signalType == EmtcSignalType::UL_PUSCH)
+                {
+                    relevant.push_back(&tx);
+                }
+            }
+        }
+
+        uint32_t overlaps = 0;
+        const Time eps = MicroSeconds(1);
+        for (std::size_t i = 0; i < relevant.size(); ++i)
+        {
+            for (std::size_t j = i + 1; j < relevant.size(); ++j)
+            {
+                const auto* a = relevant[i];
+                const auto* b = relevant[j];
+                if (a->startTime + eps < b->endTime && b->startTime + eps < a->endTime &&
+                    SharesAnyPrb(a->activePrbs, b->activePrbs))
+                {
+                    ++overlaps;
+                }
+            }
+        }
+        return overlaps;
+    }
+
+    /**
+     * @brief Validate TS 36.213 Sec. 6.1.1 & Sec. 9.1.5 timing and narrowband bounds across all
+     *        captured Msg2 RAR, Msg3 PUSCH, and Msg4 MPDCCH/PDSCH transmissions.
+     *
+     * @param label Sub-test label for assertion messages.
+     * @param dlTxs Captured DL RF transmissions.
+     * @param ulTxs Captured UL RF transmissions.
+     * @param systemPrbs System bandwidth in PRBs.
+     * @param expectedRarCount Minimum expected RAR entries delivered.
+     * @param kOffsetMs Expected Rel-17 NTN K_offset (0 for TN).
+     */
+    void VerifyRachTimingAndNarrowbandBounds(const std::string& label,
+                                             const std::vector<CapturedRfTx>& dlTxs,
+                                             const std::vector<CapturedRfTx>& ulTxs,
+                                             uint16_t systemPrbs,
+                                             uint32_t expectedRarCount,
+                                             uint16_t kOffsetMs = 0)
+    {
+        const uint8_t numNbs = EmtcCommon::GetNumNarrowbands(systemPrbs);
+
+        std::map<uint16_t, uint64_t> msg3EndByRnti;
+        for (const auto& tx : ulTxs)
+        {
+            if (tx.signalType == EmtcSignalType::UL_PUSCH)
+            {
+                NS_TEST_EXPECT_MSG_LT(static_cast<uint32_t>(tx.narrowbandIndex),
+                                      static_cast<uint32_t>(numNbs),
+                                      label << ": UL PUSCH narrowband out of range");
+                if (tx.hasMsg3)
+                {
+                    const uint64_t endSf = tx.logicalSubframe + tx.totalRepetitions - 1;
+                    msg3EndByRnti[tx.msg3TempCRnti] = endSf;
+                }
+            }
+        }
+
+        uint32_t totalRarEntries = 0;
+        std::map<uint16_t, uint64_t> msg4MpdcchEndByRnti;
+        uint32_t msg4DciCount = 0;
+        uint32_t msg4PdschCount = 0;
+
+        for (const auto& tx : dlTxs)
+        {
+            if (tx.signalType == EmtcSignalType::DL_MPDCCH ||
+                tx.signalType == EmtcSignalType::DL_PDSCH)
+            {
+                NS_TEST_EXPECT_MSG_LT(static_cast<uint32_t>(tx.narrowbandIndex),
+                                      static_cast<uint32_t>(numNbs),
+                                      label << ": DL narrowband out of range");
+            }
+
+            if (tx.signalType == EmtcSignalType::DL_MPDCCH)
+            {
+                for (const auto& g : tx.dciGrants)
+                {
+                    if (g.isRar || g.isMsg4)
+                    {
+                        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                            g.dataStartAbsSf,
+                            g.mpdcchEndAbsSf + 2,
+                            label << ": RAR/Msg4 PDSCH must start at >= mpdcchEnd + 2");
+                    }
+                    if (g.isMsg4)
+                    {
+                        ++msg4DciCount;
+                        msg4MpdcchEndByRnti[g.rnti] = g.mpdcchEndAbsSf;
+                        auto m3It = msg3EndByRnti.find(g.rnti);
+                        if (m3It != msg3EndByRnti.end())
+                        {
+                            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                                g.mpdcchStartAbsSf,
+                                m3It->second + 2,
+                                label << ": Msg4 MPDCCH must preserve >= 1 HD-FDD guard sf after "
+                                         "Msg3");
+                        }
+                    }
+                }
+            }
+
+            if (tx.signalType == EmtcSignalType::DL_PDSCH && tx.isRar && !tx.rarMsgs.empty())
+            {
+                const uint64_t rarEndSf = tx.logicalSubframe + tx.totalRepetitions - 1;
+                for (const auto& rar : tx.rarMsgs)
+                {
+                    ++totalRarEntries;
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        rar.msg3Grant.dataStartAbsSf,
+                        rarEndSf + 6 + kOffsetMs,
+                        label << ": TS 36.213 Sec. 6.1.1 Msg3 start must be >= rarEnd + 6 + "
+                                 "K_offset");
+                    NS_TEST_EXPECT_MSG_LT(static_cast<uint32_t>(rar.msg3Grant.startNarrowband),
+                                          static_cast<uint32_t>(numNbs),
+                                          label << ": Msg3 grant narrowband out of range");
+                }
+            }
+
+            if (tx.signalType == EmtcSignalType::DL_PDSCH && tx.hasMsg4)
+            {
+                ++msg4PdschCount;
+                auto dciIt = msg4MpdcchEndByRnti.find(tx.msg4Rnti);
+                if (dciIt != msg4MpdcchEndByRnti.end())
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        tx.logicalSubframe,
+                        dciIt->second + 2,
+                        label << ": Msg4 PDSCH must start at >= Msg4 mpdcchEnd + 2");
+                }
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(totalRarEntries,
+                                    expectedRarCount,
+                                    label << ": Expected RAR entry for every non-colliding UE");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(msg4DciCount,
+                                    expectedRarCount,
+                                    label << ": Expected Msg4 MPDCCH DCI for every UE");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(msg4PdschCount,
+                                    expectedRarCount,
+                                    label << ": Expected Msg4 PDSCH for every UE");
+    }
+
+    /**
+     * @brief Build a deterministic terrestrial multi-UE cell with explicit per-UE DL/UL pathloss
+     *        and passive DL/UL spectrum probes.
+     *
+     * @param rig Output RAII cell container.
+     * @param systemPrbs System bandwidth in PRBs (6 or 25).
+     * @param dlLossesDb Per-UE DL pathloss values in dB (size determines UE count).
+     * @param ulLossesDb Per-UE UL pathloss values in dB (must match @p dlLossesDb size).
+     * @param streamSeed Base RNG stream seed.
+     * @param dlOut Destination for DL probe capture.
+     * @param ulOut Destination for UL probe capture.
+     */
+    static void BuildDeterministicTnCell(RachCellRig& rig,
+                                         uint16_t systemPrbs,
+                                         const std::vector<double>& dlLossesDb,
+                                         const std::vector<double>& ulLossesDb,
+                                         int64_t streamSeed,
+                                         std::vector<CapturedRfTx>* dlOut,
+                                         std::vector<CapturedRfTx>* ulOut)
+    {
+        const uint32_t numUes = static_cast<uint32_t>(dlLossesDb.size());
+        rig.enbNodes.Create(1);
+        rig.ueNodes.Create(numUes);
+
+        MobilityHelper mob;
+        Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+        pos->Add(Vector(0.0, 0.0, 25.0));
+        for (uint32_t i = 0; i < numUes; ++i)
+        {
+            pos->Add(Vector(100.0 + 10.0 * static_cast<double>(i), 0.0, 1.5));
+        }
+        mob.SetPositionAllocator(pos);
+        mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+        mob.Install(rig.enbNodes);
+        mob.Install(rig.ueNodes);
+
+        Ptr<MobilityModel> enbMob = rig.enbNodes.Get(0)->GetObject<MobilityModel>();
+
+        rig.dlCh = CreateObject<MultiModelSpectrumChannel>();
+        auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+        dlLoss->SetDefaultLoss(100.0);
+
+        rig.ulCh = CreateObject<MultiModelSpectrumChannel>();
+        auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+        ulLoss->SetDefaultLoss(100.0);
+
+        for (uint32_t i = 0; i < numUes; ++i)
+        {
+            Ptr<MobilityModel> ueMob = rig.ueNodes.Get(i)->GetObject<MobilityModel>();
+            dlLoss->SetLoss(enbMob, ueMob, dlLossesDb[i], true);
+            ulLoss->SetLoss(enbMob, ueMob, ulLossesDb[i], true);
+        }
+        rig.dlCh->AddPropagationLossModel(dlLoss);
+        rig.ulCh->AddPropagationLossModel(ulLoss);
+
+        rig.helper = CreateObject<EmtcHelper>();
+        rig.helper->SetCarrierConfiguration(kDlFreqHz, kUlFreqHz, systemPrbs);
+        rig.helper->SetSchedulerType("ns3::EmtcRrScheduler");
+        rig.helper->SetChannels(rig.dlCh, rig.ulCh);
+        rig.helper->SetEnbAntennaGainDbi(0.0);
+        rig.helper->SetUeAntennaGainDbi(0.0);
+        rig.helper->SetEnbRadioParameters(43.0, 5.0);
+        rig.helper->SetUeRadioParameters(23.0, 7.0);
+        rig.helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+        rig.helper->SetHarqConfiguration(8, 3, true);
+
+        rig.enbDevs = rig.helper->InstallEnbDevice(rig.enbNodes);
+        rig.ueDevs = rig.helper->InstallUeDevice(rig.ueNodes);
+        rig.helper->AssignStreams(rig.enbDevs, streamSeed);
+        rig.helper->AssignStreams(rig.ueDevs, streamSeed + 50);
+
+        AttachPassiveProbes(rig, enbMob, kDlFreqHz, kUlFreqHz, systemPrbs, dlOut, ulOut);
+    }
+
+    /**
+     * @brief Sub-test 1: Verify EmtcUePhy isolates concurrent RA-RNTI (rnti=0) RAR MPDCCH and
+     *        RAR PDSCH accumulators and MPDCCH-to-PDSCH RAR grant authorizations across
+     *        narrowbands at identical logical subframes, and delivers multiplexed RAR PDUs
+     *        per 3GPP TS 36.321 Sec. 5.1.4 and TS 36.213 Sec. 9.1.5.
+     */
+    void VerifyUePhyConcurrentRarAccumulatorIsolation()
+    {
+        struct PhyRarUnitRig
+        {
+            Ptr<Node> enbNode;
+            Ptr<Node> ueNode;
+            Ptr<MultiModelSpectrumChannel> dlCh;
+            Ptr<MultiModelSpectrumChannel> ulCh;
+            Ptr<EmtcSpectrumPhy> txSpec;
+            Ptr<EmtcSpectrumPhy> ueDlSpec;
+            Ptr<EmtcSpectrumPhy> ueUlSpec;
+            Ptr<EmtcUePhy> uePhy;
+
+            PhyRarUnitRig(double targetRawSnrDb, std::vector<CapturedDlCtrlEvent>* ctrlOut)
+            {
+                constexpr uint16_t kPrbs = 25;
+                enbNode = CreateObject<Node>();
+                ueNode = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNode);
+                mob.Install(ueNode);
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+                dlCh = CreateObject<MultiModelSpectrumChannel>();
+                auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                const double lossDb = ComputeDlLossForRawSnrDb(kPrbs, targetRawSnrDb);
+                dlLoss->SetDefaultLoss(lossDb);
+                dlLoss->SetLoss(enbMob, ueMob, lossDb, true);
+                dlCh->AddPropagationLossModel(dlLoss);
+
+                ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(100.0);
+                ulCh->AddPropagationLossModel(ulLoss);
+
+                auto makeAnt = []() {
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    return ant;
+                };
+
+                txSpec = CreateObject<EmtcSpectrumPhy>();
+                txSpec->SetMobility(enbMob);
+                txSpec->SetChannel(dlCh);
+                txSpec->SetAntenna(makeAnt());
+                txSpec->ConfigureSpectrum(kDlFreqHz, kPrbs, 5.0);
+
+                ueDlSpec = CreateObject<EmtcSpectrumPhy>();
+                ueDlSpec->SetMobility(ueMob);
+                ueDlSpec->SetChannel(dlCh);
+                ueDlSpec->SetAntenna(makeAnt());
+
+                ueUlSpec = CreateObject<EmtcSpectrumPhy>();
+                ueUlSpec->SetMobility(ueMob);
+                ueUlSpec->SetChannel(ulCh);
+                ueUlSpec->SetAntenna(makeAnt());
+
+                uePhy = CreateObject<EmtcUePhy>();
+                uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+                uePhy->SetCellId(kCellId);
+                uePhy->SetImsi(1);
+                uePhy->SetRnti(0);
+                uePhy->SetUeCategory(EmtcUeCategory::CAT_M1);
+                uePhy->SetDuplexMode(EmtcDuplexMode::HD_FDD);
+                uePhy->SetTxPowerDbm(23.0);
+                uePhy->SetNoiseFigureDb(7.0);
+                uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kPrbs);
+                uePhy->SetServingEnbMobility(enbMob);
+                uePhy->GetErrorModel()->AssignStreams(7100);
+                uePhy->Initialize();
+                dlCh->AddRx(ueDlSpec);
+
+                uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedDlCtrlEvent>* dst,
+                        Ptr<EmtcControlMessage> msg,
+                        double /*rsrpDbm*/,
+                        double sinrDb) {
+                        if (!dst || !msg)
+                        {
+                            return;
+                        }
+                        CapturedDlCtrlEvent ev;
+                        ev.rxTime = Simulator::Now();
+                        ev.msgType = msg->GetMessageType();
+                        ev.combinedSinrDb = sinrDb;
+                        if (ev.msgType == EmtcControlMessage::MessageType::RACH_RAR)
+                        {
+                            auto rar = DynamicCast<EmtcRachRarMessage>(msg);
+                            if (rar)
+                            {
+                                ev.rarPreambleId = rar->preambleId;
+                                ev.rarTempCRnti = rar->tempCRnti;
+                            }
+                        }
+                        else if (ev.msgType == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                        {
+                            auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                            if (dci)
+                            {
+                                ev.dciStartNb = dci->grant.startNarrowband;
+                                ev.dciDataStartSf = dci->grant.dataStartAbsSf;
+                                ev.dciIsRar = dci->grant.isRar;
+                            }
+                        }
+                        dst->push_back(ev);
+                    },
+                    ctrlOut));
+            }
+
+            void ScheduleRarMpdcch(uint64_t startSf,
+                                   uint8_t nb,
+                                   uint16_t reps,
+                                   uint64_t dataStartSf,
+                                   uint16_t dataReps,
+                                   EmtcCeMode ceMode,
+                                   Time extraOffset = Seconds(0.0))
+            {
+                constexpr uint16_t kPrbs = 25;
+                auto prbs = EmtcCommon::GetAllocatedPrbs(nb, 1, EMTC_PRBS_PER_NARROWBAND, kPrbs);
+                for (uint16_t r = 0; r < reps; ++r)
+                {
+                    auto sig = Create<EmtcSpectrumSignalParameters>();
+                    sig->signalType = EmtcSignalType::DL_MPDCCH;
+                    sig->cellId = kCellId;
+                    sig->rnti = 0;
+                    sig->narrowbandIndex = nb;
+                    sig->activePrbs = prbs;
+                    sig->harqProcessId = 0;
+                    sig->repetitionIndex = r;
+                    sig->totalRepetitions = reps;
+                    sig->isRar = true;
+                    sig->ceMode = ceMode;
+                    sig->ueCategory = EmtcUeCategory::CAT_M1;
+                    sig->logicalSubframe = startSf;
+                    sig->duration = MilliSeconds(EMTC_TTI_MS);
+                    sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(kDlFreqHz,
+                                                                                       kPrbs,
+                                                                                       43.0,
+                                                                                       prbs);
+                    if (r + 1 == reps)
+                    {
+                        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                        dci->grant.rnti = 0;
+                        dci->grant.direction = EmtcDirection::DOWNLINK;
+                        dci->grant.ceMode = ceMode;
+                        dci->grant.isRar = true;
+                        dci->grant.startNarrowband = nb;
+                        dci->grant.mpdcchStartNarrowband = nb;
+                        dci->grant.numNarrowbands = 1;
+                        dci->grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                        dci->grant.mpdcchRepetitions = reps;
+                        dci->grant.dataRepetitions = dataReps;
+                        dci->grant.mpdcchStartAbsSf = startSf;
+                        dci->grant.mpdcchEndAbsSf = startSf + reps - 1;
+                        dci->grant.dataStartAbsSf = dataStartSf;
+                        dci->grant.dataEndAbsSf = dataStartSf + dataReps - 1;
+                        sig->ctrlMsgList.push_back(dci);
+                    }
+                    Simulator::Schedule(MilliSeconds(startSf + r) + extraOffset,
+                                        &EmtcSpectrumPhy::StartTx,
+                                        txSpec,
+                                        sig);
+                }
+            }
+
+            void ScheduleRarPdsch(uint64_t dataStartSf,
+                                  uint8_t nb,
+                                  uint16_t reps,
+                                  EmtcCeMode ceMode,
+                                  const std::list<Ptr<EmtcControlMessage>>& rarCtrlMsgs,
+                                  Time extraOffset = Seconds(0.0))
+            {
+                constexpr uint16_t kPrbs = 25;
+                auto prbs = EmtcCommon::GetAllocatedPrbs(nb, 1, EMTC_PRBS_PER_NARROWBAND, kPrbs);
+                for (uint16_t r = 0; r < reps; ++r)
+                {
+                    auto sig = Create<EmtcSpectrumSignalParameters>();
+                    sig->signalType = EmtcSignalType::DL_PDSCH;
+                    sig->cellId = kCellId;
+                    sig->rnti = 0;
+                    sig->narrowbandIndex = nb;
+                    sig->activePrbs = prbs;
+                    sig->harqProcessId = 0;
+                    sig->ndi = true;
+                    sig->mcs = 0;
+                    sig->tbsBytes = 19;
+                    sig->repetitionIndex = r;
+                    sig->totalRepetitions = reps;
+                    sig->isRar = true;
+                    sig->ceMode = ceMode;
+                    sig->ueCategory = EmtcUeCategory::CAT_M1;
+                    sig->logicalSubframe = dataStartSf;
+                    sig->duration = MilliSeconds(EMTC_TTI_MS);
+                    sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(kDlFreqHz,
+                                                                                       kPrbs,
+                                                                                       43.0,
+                                                                                       prbs);
+                    if (r + 1 == reps)
+                    {
+                        sig->ctrlMsgList = rarCtrlMsgs;
+                    }
+                    Simulator::Schedule(MilliSeconds(dataStartSf + r) + extraOffset,
+                                        &EmtcSpectrumPhy::StartTx,
+                                        txSpec,
+                                        sig);
+                }
+            }
+
+            ~PhyRarUnitRig()
+            {
+                if (uePhy)
+                {
+                    uePhy->SetDlCtrlRxCallback(
+                        MakeNullCallback<void, Ptr<EmtcControlMessage>, double, double>());
+                    uePhy->Dispose();
+                    uePhy = nullptr;
+                }
+                if (txSpec)
+                {
+                    txSpec->Dispose();
+                    txSpec = nullptr;
+                }
+                if (ueDlSpec)
+                {
+                    ueDlSpec->Dispose();
+                    ueDlSpec = nullptr;
+                }
+                if (ueUlSpec)
+                {
+                    ueUlSpec->Dispose();
+                    ueUlSpec = nullptr;
+                }
+                dlCh = nullptr;
+                ulCh = nullptr;
+                Simulator::Destroy();
+            }
+        };
+
+        auto makeRarMsg = [](uint8_t preambleId, uint16_t tempCRnti, uint64_t imsi) {
+            auto rar = Create<EmtcRachRarMessage>();
+            rar->preambleId = preambleId;
+            rar->targetImsi = imsi;
+            rar->tempCRnti = tempCRnti;
+            rar->ceLevel = EmtcCeLevel::CE_LEVEL_2;
+            return rar;
+        };
+
+        // 1a. Concurrent R=16 RAR MPDCCH and R=16 RAR PDSCH on NB0 and NB1 at identical
+        //     logicalSubframe under -11.0 dB raw SNR (R=1 fails with >99.98% BLER, R=16 decodes).
+        {
+            std::vector<CapturedDlCtrlEvent> events;
+            {
+                PhyRarUnitRig rig(-11.0, &events);
+                rig.ScheduleRarMpdcch(10, 0, 16, 27, 16, EmtcCeMode::CE_MODE_B);
+                rig.ScheduleRarMpdcch(10, 1, 16, 27, 16, EmtcCeMode::CE_MODE_B);
+                rig.ScheduleRarPdsch(27, 0, 16, EmtcCeMode::CE_MODE_B, {makeRarMsg(33, 101, 1)});
+                rig.ScheduleRarPdsch(27, 1, 16, EmtcCeMode::CE_MODE_B, {makeRarMsg(34, 102, 2)});
+
+                Simulator::Stop(MilliSeconds(50));
+                Simulator::Run();
+            }
+
+            std::map<uint8_t, double> dciSinrByNb;
+            std::map<uint8_t, double> rarSinrByPreamble;
+            for (const auto& ev : events)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::MPDCCH_DL_DCI && ev.dciIsRar)
+                {
+                    dciSinrByNb[ev.dciStartNb] = ev.combinedSinrDb;
+                }
+                else if (ev.msgType == EmtcControlMessage::MessageType::RACH_RAR)
+                {
+                    rarSinrByPreamble[ev.rarPreambleId] = ev.combinedSinrDb;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                dciSinrByNb.size(),
+                2u,
+                "1a: Both concurrent R=16 RAR MPDCCH bundles (NB0 and NB1) must decode");
+            NS_TEST_EXPECT_MSG_EQ(
+                rarSinrByPreamble.size(),
+                2u,
+                "1a: Both concurrent R=16 RAR PDSCH bundles (preambles 33 and 34) must decode");
+            for (uint8_t nb : {uint8_t{0}, uint8_t{1}})
+            {
+                auto it = dciSinrByNb.find(nb);
+                NS_TEST_EXPECT_MSG_EQ(it != dciSinrByNb.end(),
+                                      true,
+                                      "1a: RAR MPDCCH on NB" << static_cast<uint32_t>(nb)
+                                                             << " decoded");
+                if (it != dciSinrByNb.end())
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(it->second,
+                                                -1.2,
+                                                "1a: RAR MPDCCH NB"
+                                                    << static_cast<uint32_t>(nb)
+                                                    << " must retain full R=16 combining gain");
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        it->second,
+                        0.6,
+                        "1a: RAR MPDCCH NB" << static_cast<uint32_t>(nb)
+                                            << " must not steal SINR from concurrent RAR bundle");
+                }
+            }
+            for (uint8_t pid : {uint8_t{33}, uint8_t{34}})
+            {
+                auto it = rarSinrByPreamble.find(pid);
+                NS_TEST_EXPECT_MSG_EQ(it != rarSinrByPreamble.end(),
+                                      true,
+                                      "1a: RAR PDSCH preamble " << static_cast<uint32_t>(pid)
+                                                                << " decoded");
+                if (it != rarSinrByPreamble.end())
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(it->second,
+                                                -1.2,
+                                                "1a: RAR PDSCH preamble "
+                                                    << static_cast<uint32_t>(pid)
+                                                    << " must retain full R=16 combining gain");
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                        it->second,
+                        0.6,
+                        "1a: RAR PDSCH preamble "
+                            << static_cast<uint32_t>(pid)
+                            << " must not steal SINR from concurrent RAR bundle");
+                }
+            }
+        }
+
+        // 1b. Mixed repetition counts at identical logicalSubframe: NB1 (R=4) arrives before NB0
+        //     (R=1) at rep 0 under +20.0 dB raw SNR. NB0's R=1 completion must not steal NB1's
+        //     rep 0 SINR or erase NB1's accumulator.
+        {
+            std::vector<CapturedDlCtrlEvent> events;
+            {
+                PhyRarUnitRig rig(20.0, &events);
+                rig.ScheduleRarMpdcch(10, 1, 4, 15, 4, EmtcCeMode::CE_MODE_A);
+                rig.ScheduleRarMpdcch(10, 0, 1, 15, 1, EmtcCeMode::CE_MODE_A);
+                rig.ScheduleRarPdsch(15, 1, 4, EmtcCeMode::CE_MODE_A, {makeRarMsg(20, 201, 1)});
+                rig.ScheduleRarPdsch(15, 0, 1, EmtcCeMode::CE_MODE_A, {makeRarMsg(2, 202, 2)});
+
+                Simulator::Stop(MilliSeconds(25));
+                Simulator::Run();
+            }
+
+            std::map<uint8_t, double> dciSinrByNb;
+            std::map<uint8_t, double> rarSinrByPreamble;
+            for (const auto& ev : events)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::MPDCCH_DL_DCI && ev.dciIsRar)
+                {
+                    dciSinrByNb[ev.dciStartNb] = ev.combinedSinrDb;
+                }
+                else if (ev.msgType == EmtcControlMessage::MessageType::RACH_RAR)
+                {
+                    rarSinrByPreamble[ev.rarPreambleId] = ev.combinedSinrDb;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(dciSinrByNb.size(), 2u, "1b: Both mixed-R RAR MPDCCHs decoded");
+            NS_TEST_EXPECT_MSG_EQ(rarSinrByPreamble.size(),
+                                  2u,
+                                  "1b: Both mixed-R RAR PDSCHs decoded");
+            if (dciSinrByNb.count(0))
+            {
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(dciSinrByNb[0],
+                                            20.5,
+                                            "1b: R=1 RAR MPDCCH must not absorb NB1 rep 0 SINR");
+            }
+            if (dciSinrByNb.count(1))
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    dciSinrByNb[1],
+                    25.5,
+                    "1b: R=4 RAR MPDCCH must retain all 4 reps after NB0 R=1 completes");
+            }
+            if (rarSinrByPreamble.count(2))
+            {
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(rarSinrByPreamble[2],
+                                            20.5,
+                                            "1b: R=1 RAR PDSCH must not absorb NB1 rep 0 SINR");
+            }
+            if (rarSinrByPreamble.count(20))
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    rarSinrByPreamble[20],
+                    25.5,
+                    "1b: R=4 RAR PDSCH must retain all 4 reps after NB0 R=1 completes");
+            }
+        }
+
+        // 1c. RAR MPDCCH-to-PDSCH authorization narrowband isolation at identical dataStartAbsSf:
+        //     authorize ONLY NB0, transmit unauthorized NB1 RAR PDSCH first then authorized NB0
+        //     RAR PDSCH second. Unauthorized NB1 must be rejected without stealing NB0's grant.
+        {
+            std::vector<CapturedDlCtrlEvent> events;
+            {
+                PhyRarUnitRig rig(20.0, &events);
+                rig.ScheduleRarMpdcch(10, 0, 1, 12, 1, EmtcCeMode::CE_MODE_A);
+                rig.ScheduleRarPdsch(12, 1, 1, EmtcCeMode::CE_MODE_A, {makeRarMsg(55, 301, 1)});
+                rig.ScheduleRarPdsch(12, 0, 1, EmtcCeMode::CE_MODE_A, {makeRarMsg(5, 302, 2)});
+
+                Simulator::Stop(MilliSeconds(20));
+                Simulator::Run();
+            }
+
+            std::set<uint8_t> decodedPreambles;
+            for (const auto& ev : events)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::RACH_RAR)
+                {
+                    decodedPreambles.insert(ev.rarPreambleId);
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                decodedPreambles.count(55),
+                0u,
+                "1c: Unauthorized NB1 RAR PDSCH must not decode via NB0 RAR MPDCCH grant");
+            NS_TEST_EXPECT_MSG_EQ(
+                decodedPreambles.count(5),
+                1u,
+                "1c: Authorized NB0 RAR PDSCH must decode cleanly without grant theft by NB1");
+        }
+
+        // 1d. TS 36.321 Sec. 5.1.4 multiplexed RAR PDU carrying multiple EmtcRachRarMessage
+        //     subPDUs in a single R=16 RAR PDSCH at -11.0 dB raw SNR.
+        {
+            std::vector<CapturedDlCtrlEvent> events;
+            {
+                PhyRarUnitRig rig(-11.0, &events);
+                rig.ScheduleRarMpdcch(10, 0, 16, 27, 16, EmtcCeMode::CE_MODE_B);
+                rig.ScheduleRarPdsch(
+                    27,
+                    0,
+                    16,
+                    EmtcCeMode::CE_MODE_B,
+                    {makeRarMsg(3, 401, 1), makeRarMsg(7, 402, 2)});
+
+                Simulator::Stop(MilliSeconds(50));
+                Simulator::Run();
+            }
+
+            std::map<uint8_t, double> rarSinrByPreamble;
+            for (const auto& ev : events)
+            {
+                if (ev.msgType == EmtcControlMessage::MessageType::RACH_RAR)
+                {
+                    rarSinrByPreamble[ev.rarPreambleId] = ev.combinedSinrDb;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                rarSinrByPreamble.size(),
+                2u,
+                "1d: Multiplexed RAR PDSCH must deliver all constituent RAR subPDUs");
+            for (uint8_t pid : {uint8_t{3}, uint8_t{7}})
+            {
+                NS_TEST_EXPECT_MSG_EQ(rarSinrByPreamble.count(pid),
+                                      1u,
+                                      "1d: Multiplexed RAR preamble " << static_cast<uint32_t>(pid)
+                                                                      << " delivered");
+                if (rarSinrByPreamble.count(pid))
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(rarSinrByPreamble[pid],
+                                                -1.2,
+                                                "1d: Multiplexed RAR retains R=16 combining gain");
+                    NS_TEST_EXPECT_MSG_LT_OR_EQ(rarSinrByPreamble[pid],
+                                                0.6,
+                                                "1d: Multiplexed RAR SINR within R=16 bounds");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: Verify simultaneous non-colliding RACH in a 5 MHz (25 PRB, 4 NB) cell
+     *        across CE1 (3 UEs, R=4), low-SNR CE2 (2 UEs, R=16 where clobbering causes RAR BLER
+     *        failure), >4 UEs exceeding carrier narrowband count (5 CE0 UEs), and mixed CE2+CE0
+     *        simultaneous PRACH finalization.
+     */
+    void VerifySimultaneousNonCollidingRachMultiNbAndLowSinr()
+    {
+        auto runSimultaneousCase = [&](const std::string& label,
+                                       const std::vector<double>& dlLossesDb,
+                                       const std::vector<double>& ulLossesDb,
+                                       const std::vector<EmtcCeLevel>& ceLevels,
+                                       const std::vector<Time>& startTimes,
+                                       int64_t seed,
+                                       Time stopTime) {
+            const uint32_t numUes = static_cast<uint32_t>(dlLossesDb.size());
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            std::vector<EmtcRrcState> states(numUes, EmtcRrcState::RRC_IDLE);
+            std::vector<uint16_t> rntis(numUes, 0);
+            std::vector<uint32_t> attempts(numUes, 0);
+            std::vector<uint64_t> hdDrops(numUes, 0);
+            uint64_t rachSuccess = 0;
+            uint64_t prachCollisions = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig, 25, dlLossesDb, ulLossesDb, seed, &dlTxs, &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+                for (uint32_t i = 0; i < numUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                    ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                    NetDeviceContainer single;
+                    single.Add(ueDev);
+                    rig.helper->AttachViaRach(single,
+                                              enbDev,
+                                              startTimes[i],
+                                              Seconds(0.0),
+                                              ceLevels[i]);
+                }
+
+                Simulator::Stop(stopTime);
+                Simulator::Run();
+
+                for (uint32_t i = 0; i < numUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    states[i] = ueDev->GetRrc()->GetState();
+                    rntis[i] = ueDev->GetRrc()->GetRnti();
+                    attempts[i] = ueDev->GetMac()->GetRachAttempts();
+                    hdDrops[i] = ueDev->GetPhy()->GetHdFddConflictDropCount();
+                }
+                rachSuccess = enbDev->GetMac()->GetRachSuccessCount();
+                prachCollisions = enbDev->GetPhy()->GetPrachCollisionCount();
+            }
+
+            std::set<std::pair<uint64_t, uint8_t>> prachKeys;
+            for (const auto& tx : ulTxs)
+            {
+                if (tx.signalType == EmtcSignalType::UL_PRACH && tx.hasPrach &&
+                    tx.repetitionIndex == 0)
+                {
+                    prachKeys.insert({tx.prachStartAbsSf, tx.prachPreambleId});
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(prachCollisions,
+                                  0u,
+                                  label << ": Simultaneous UEs must pick non-colliding preambles");
+            NS_TEST_EXPECT_MSG_EQ(prachKeys.size(),
+                                  static_cast<std::size_t>(numUes),
+                                  label << ": Expected distinct (occasion, preambleId) per UE");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccess,
+                                  numUes,
+                                  label << ": eNB must complete RACH for all UEs");
+
+            std::set<uint16_t> uniqueRntis;
+            for (uint32_t i = 0; i < numUes; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(states[i],
+                                      EmtcRrcState::RRC_CONNECTED,
+                                      label << ": UE " << i << " must reach RRC_CONNECTED");
+                NS_TEST_EXPECT_MSG_NE(rntis[i], 0u, label << ": UE " << i << " non-zero C-RNTI");
+                NS_TEST_EXPECT_MSG_EQ(
+                    attempts[i],
+                    1u,
+                    label << ": UE " << i
+                          << " must succeed on first attempt without RAR/Msg3/Msg4 failure");
+                NS_TEST_EXPECT_MSG_EQ(hdDrops[i],
+                                      0u,
+                                      label << ": UE " << i << " zero HD-FDD conflict drops");
+                uniqueRntis.insert(rntis[i]);
+            }
+            NS_TEST_EXPECT_MSG_EQ(uniqueRntis.size(),
+                                  static_cast<std::size_t>(numUes),
+                                  label << ": All UEs must receive distinct C-RNTIs");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(dlTxs, true),
+                0u,
+                label << ": Zero overlapping DL (NB/PRB, subframe) RAR or Msg4 transmissions");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(ulTxs, false),
+                0u,
+                label << ": Zero overlapping UL (NB/PRB, subframe) Msg3 PUSCH transmissions");
+
+            VerifyRachTimingAndNarrowbandBounds(label, dlTxs, ulTxs, 25, numUes, 0);
+        };
+
+        // 2a. 3 simultaneous non-colliding CE1 UEs (R=4) in 25 PRB (4 NBs).
+        runSimultaneousCase("2a 3x CE1 R=4 in 25-PRB",
+                            {100.0, 100.0, 100.0},
+                            {100.0, 100.0, 100.0},
+                            {EmtcCeLevel::CE_LEVEL_1,
+                             EmtcCeLevel::CE_LEVEL_1,
+                             EmtcCeLevel::CE_LEVEL_1},
+                            {MilliSeconds(100), MilliSeconds(100), MilliSeconds(100)},
+                            7200,
+                            MilliSeconds(400));
+
+        // 2b. 2 simultaneous non-colliding CE2 UEs (R=16) at -10.5 dB DL raw SNR where clobbered
+        //     1-rep RAR fails BLER (>99.9%).
+        const double ce2DlLoss = ComputeDlLossForRawSnrDb(25, -10.5);
+        runSimultaneousCase("2b 2x CE2 R=16 low-SNR (-10.5 dB) in 25-PRB",
+                            {ce2DlLoss, ce2DlLoss},
+                            {100.0, 100.0},
+                            {EmtcCeLevel::CE_LEVEL_2, EmtcCeLevel::CE_LEVEL_2},
+                            {MilliSeconds(100), MilliSeconds(100)},
+                            7250,
+                            MilliSeconds(600));
+
+        // 2c. 5 simultaneous non-colliding CE0 UEs in 25 PRB (4 NBs) -> exceeds carrier NB count,
+        //     forcing clean time-domain or multiplexed overflow without NB overlap.
+        {
+            const std::string label = "2c 5x CE0 (>4 NBs) in 25-PRB";
+            constexpr uint32_t kNumUes = 5;
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            std::vector<EmtcRrcState> states(kNumUes, EmtcRrcState::RRC_IDLE);
+            std::vector<uint16_t> rntis(kNumUes, 0);
+            std::vector<uint32_t> attempts(kNumUes, 0);
+            std::vector<uint64_t> hdDrops(kNumUes, 0);
+            uint64_t rachSuccess = 0;
+            uint64_t prachCollisions = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig,
+                                         25,
+                                         std::vector<double>(kNumUes, 100.0),
+                                         std::vector<double>(kNumUes, 100.0),
+                                         7320,
+                                         &dlTxs,
+                                         &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(50));
+
+                // Use full 64-preamble LTE CE0 pool so all 5 simultaneous UEs pick distinct IDs.
+                auto cfgs = EmtcCommon::GetDefaultRachCeConfigs(false);
+                cfgs[0].firstPreambleId = 0;
+                cfgs[0].numPreambles = 64;
+                enbDev->GetMac()->SetRachCeConfigs(cfgs);
+
+                for (uint32_t i = 0; i < kNumUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                    ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                }
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          enbDev,
+                                          MilliSeconds(100),
+                                          Seconds(0.0),
+                                          EmtcCeLevel::CE_LEVEL_0);
+
+                Simulator::Stop(MilliSeconds(400));
+                Simulator::Run();
+
+                for (uint32_t i = 0; i < kNumUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    states[i] = ueDev->GetRrc()->GetState();
+                    rntis[i] = ueDev->GetRrc()->GetRnti();
+                    attempts[i] = ueDev->GetMac()->GetRachAttempts();
+                    hdDrops[i] = ueDev->GetPhy()->GetHdFddConflictDropCount();
+                }
+                rachSuccess = enbDev->GetMac()->GetRachSuccessCount();
+                prachCollisions = enbDev->GetPhy()->GetPrachCollisionCount();
+            }
+
+            std::set<std::pair<uint64_t, uint8_t>> prachKeys;
+            for (const auto& tx : ulTxs)
+            {
+                if (tx.signalType == EmtcSignalType::UL_PRACH && tx.hasPrach &&
+                    tx.repetitionIndex == 0)
+                {
+                    prachKeys.insert({tx.prachStartAbsSf, tx.prachPreambleId});
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(prachCollisions,
+                                  0u,
+                                  label << ": Simultaneous UEs must pick non-colliding preambles");
+            NS_TEST_EXPECT_MSG_EQ(prachKeys.size(),
+                                  static_cast<std::size_t>(kNumUes),
+                                  label << ": Expected 5 distinct preambles in same PRACH occasion");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccess, kNumUes, label << ": All 5 UEs complete RACH");
+            std::set<uint16_t> uniqueRntis;
+            for (uint32_t i = 0; i < kNumUes; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(states[i],
+                                      EmtcRrcState::RRC_CONNECTED,
+                                      label << ": UE " << i << " must reach RRC_CONNECTED");
+                NS_TEST_EXPECT_MSG_NE(rntis[i], 0u, label << ": UE " << i << " non-zero C-RNTI");
+                NS_TEST_EXPECT_MSG_EQ(attempts[i],
+                                      1u,
+                                      label << ": UE " << i << " must succeed on attempt 1");
+                NS_TEST_EXPECT_MSG_EQ(hdDrops[i],
+                                      0u,
+                                      label << ": UE " << i << " zero HD-FDD conflict drops");
+                uniqueRntis.insert(rntis[i]);
+            }
+            NS_TEST_EXPECT_MSG_EQ(uniqueRntis.size(),
+                                  static_cast<std::size_t>(kNumUes),
+                                  label << ": All 5 UEs must receive distinct C-RNTIs");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(dlTxs, true),
+                0u,
+                label << ": Zero overlapping DL (NB/PRB, subframe) RAR or Msg4 transmissions");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(ulTxs, false),
+                0u,
+                label << ": Zero overlapping UL (NB/PRB, subframe) Msg3 PUSCH transmissions");
+            VerifyRachTimingAndNarrowbandBounds(label, dlTxs, ulTxs, 25, kNumUes, 0);
+        }
+
+        // 2d. Mixed CE2 (R=16, starts t=100 ms, low DL SNR -10.5 dB) and CE0 (R=1, starts t=115 ms,
+        //     high DL SNR) finalizing PRACH in the exact same subframe t=118 ms.
+        runSimultaneousCase("2d mixed CE2(R=16)+CE0(R=1) simultaneous PRACH finalize",
+                            {ce2DlLoss, 100.0},
+                            {100.0, 100.0},
+                            {EmtcCeLevel::CE_LEVEL_2, EmtcCeLevel::CE_LEVEL_0},
+                            {MilliSeconds(100), MilliSeconds(115)},
+                            7350,
+                            MilliSeconds(600));
+    }
+
+    /**
+     * @brief Sub-test 3: Verify simultaneous non-colliding RACH in a 1.4 MHz (6 PRB, single NB0)
+     *        cell where Msg3 PUSCH and Msg4 MPDCCH/PDSCH (and any unmultiplexed RARs) must be
+     *        separated strictly in time on NB0.
+     */
+    void VerifySimultaneousNonCollidingRachSingleNarrowband1p4Mhz()
+    {
+        auto run1p4Case = [&](const std::string& label,
+                              uint32_t numUes,
+                              EmtcCeLevel ceLevel,
+                              int64_t seed,
+                              Time stopTime) {
+            std::vector<double> losses(numUes, 100.0);
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            std::vector<EmtcRrcState> states(numUes, EmtcRrcState::RRC_IDLE);
+            std::vector<uint16_t> rntis(numUes, 0);
+            std::vector<uint32_t> attempts(numUes, 0);
+            std::vector<uint64_t> hdDrops(numUes, 0);
+            uint64_t rachSuccess = 0;
+            uint64_t prachCollisions = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig, 6, losses, losses, seed, &dlTxs, &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+                for (uint32_t i = 0; i < numUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                    ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                }
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          enbDev,
+                                          MilliSeconds(100),
+                                          Seconds(0.0),
+                                          ceLevel);
+
+                Simulator::Stop(stopTime);
+                Simulator::Run();
+
+                for (uint32_t i = 0; i < numUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    states[i] = ueDev->GetRrc()->GetState();
+                    rntis[i] = ueDev->GetRrc()->GetRnti();
+                    attempts[i] = ueDev->GetMac()->GetRachAttempts();
+                    hdDrops[i] = ueDev->GetPhy()->GetHdFddConflictDropCount();
+                }
+                rachSuccess = enbDev->GetMac()->GetRachSuccessCount();
+                prachCollisions = enbDev->GetPhy()->GetPrachCollisionCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(prachCollisions, 0u, label << ": Zero PRACH preamble collisions");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccess, numUes, label << ": All UEs complete RACH");
+
+            std::set<uint16_t> uniqueRntis;
+            for (uint32_t i = 0; i < numUes; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(states[i],
+                                      EmtcRrcState::RRC_CONNECTED,
+                                      label << ": UE " << i << " connected in 1.4 MHz cell");
+                NS_TEST_EXPECT_MSG_NE(rntis[i], 0u, label << ": UE " << i << " non-zero RNTI");
+                NS_TEST_EXPECT_MSG_EQ(attempts[i],
+                                      1u,
+                                      label << ": UE " << i
+                                            << " succeeds on attempt 1 in 1.4 MHz cell");
+                NS_TEST_EXPECT_MSG_EQ(hdDrops[i],
+                                      0u,
+                                      label << ": UE " << i << " zero HD-FDD conflict drops");
+                uniqueRntis.insert(rntis[i]);
+            }
+            NS_TEST_EXPECT_MSG_EQ(uniqueRntis.size(),
+                                  static_cast<std::size_t>(numUes),
+                                  label << ": Distinct RNTIs assigned");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(dlTxs, true),
+                0u,
+                label << ": Zero overlapping DL NB0 RAR/Msg4 transmissions in 6-PRB cell");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(ulTxs, false),
+                0u,
+                label << ": Zero overlapping UL NB0 Msg3 PUSCH transmissions in 6-PRB cell");
+
+            VerifyRachTimingAndNarrowbandBounds(label, dlTxs, ulTxs, 6, numUes, 0);
+        };
+
+        // 3a. 3 simultaneous non-colliding CE0 UEs (R=1) on single narrowband NB0.
+        run1p4Case("3a 3x CE0 R=1 in 6-PRB (1 NB)", 3, EmtcCeLevel::CE_LEVEL_0, 7400, MilliSeconds(350));
+
+        // 3b. 2 simultaneous non-colliding CE1 UEs (R=4) on single narrowband NB0.
+        run1p4Case("3b 2x CE1 R=4 in 6-PRB (1 NB)", 2, EmtcCeLevel::CE_LEVEL_1, 7450, MilliSeconds(400));
+    }
+
+    /**
+     * @brief Sub-test 4: Verify RACH Msg2/Msg3/Msg4 scheduling respects pre-reserved scheduler
+     *        narrowbands (both 25-PRB frequency avoidance and 6-PRB time shifting) and coexists
+     *        conflict-free in both directions with live connected UEs (including 20 dB UL near-far
+     *        interference avoidance on Msg3).
+     */
+    void VerifyRachAvoidsPreReservedAndConnectedUeNb0BothDirections()
+    {
+        auto overlapsReservedNb0 = [](const std::vector<CapturedRfTx>& txs,
+                                      bool isDownlink,
+                                      uint64_t resStartSf,
+                                      uint64_t resEndSf) -> uint32_t {
+            uint32_t hits = 0;
+            for (const auto& tx : txs)
+            {
+                const bool matchType = isDownlink ? (tx.signalType == EmtcSignalType::DL_MPDCCH ||
+                                                     tx.signalType == EmtcSignalType::DL_PDSCH)
+                                                  : (tx.signalType == EmtcSignalType::UL_PUSCH);
+                if (!matchType || tx.narrowbandIndex != 0)
+                {
+                    continue;
+                }
+                const uint64_t sf = tx.logicalSubframe + tx.repetitionIndex;
+                if (sf >= resStartSf && sf <= resEndSf)
+                {
+                    ++hits;
+                }
+            }
+            return hits;
+        };
+
+        // 4a-i. 25-PRB cell with DL NB0 [103..140] and UL NB0 [108..140] pre-reserved.
+        {
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            EmtcRrcState ueState = EmtcRrcState::RRC_IDLE;
+            uint32_t attempts = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig, 25, {100.0}, {100.0}, 7500, &dlTxs, &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+
+                Simulator::Schedule(MilliSeconds(50), [enbDev]() {
+                    auto sched = enbDev->GetMac()->GetScheduler();
+                    sched->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, 103, 140);
+                    sched->ReserveNarrowbands(EmtcDirection::UPLINK, 0, 1, 108, 140);
+                });
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          enbDev,
+                                          MilliSeconds(100),
+                                          Seconds(0.0),
+                                          EmtcCeLevel::CE_LEVEL_0);
+
+                Simulator::Stop(MilliSeconds(300));
+                Simulator::Run();
+
+                ueState = ueDev->GetRrc()->GetState();
+                attempts = ueDev->GetMac()->GetRachAttempts();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(ueState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "4a-i: RACH succeeds when NB0 is pre-reserved in 25-PRB cell");
+            NS_TEST_EXPECT_MSG_EQ(attempts, 1u, "4a-i: RACH succeeds on first attempt");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(dlTxs, true, 103, 140),
+                                  0u,
+                                  "4a-i: RAR and Msg4 must avoid pre-reserved DL NB0 [103..140]");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(ulTxs, false, 108, 140),
+                                  0u,
+                                  "4a-i: Msg3 must avoid pre-reserved UL NB0 [108..140]");
+            VerifyRachTimingAndNarrowbandBounds("4a-i 25-PRB pre-reserved NB0",
+                                                dlTxs,
+                                                ulTxs,
+                                                25,
+                                                1,
+                                                0);
+        }
+
+        // 4a-ii. 6-PRB (1 NB) cell with DL NB0 [103..108], [114..117], [123..127] and UL NB0
+        //        [111..120] pre-reserved -> forces time-shifting of Msg2 RAR, Msg3, and Msg4.
+        {
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            EmtcRrcState ueState = EmtcRrcState::RRC_IDLE;
+            uint32_t attempts = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig, 6, {100.0}, {100.0}, 7550, &dlTxs, &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+
+                Simulator::Schedule(MilliSeconds(50), [enbDev]() {
+                    auto sched = enbDev->GetMac()->GetScheduler();
+                    sched->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, 103, 108);
+                    sched->ReserveNarrowbands(EmtcDirection::UPLINK, 0, 1, 111, 120);
+                    sched->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, 114, 117);
+                    sched->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, 123, 127);
+                });
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          enbDev,
+                                          MilliSeconds(100),
+                                          Seconds(0.0),
+                                          EmtcCeLevel::CE_LEVEL_0);
+
+                Simulator::Stop(MilliSeconds(300));
+                Simulator::Run();
+
+                ueState = ueDev->GetRrc()->GetState();
+                attempts = ueDev->GetMac()->GetRachAttempts();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ueState,
+                EmtcRrcState::RRC_CONNECTED,
+                "4a-ii: RACH succeeds by time-shifting past busy NB0 windows in 6-PRB cell");
+            NS_TEST_EXPECT_MSG_EQ(attempts, 1u, "4a-ii: RACH succeeds on first attempt");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(dlTxs, true, 103, 108),
+                                  0u,
+                                  "4a-ii: RAR must time-shift past busy DL NB0 [103..108]");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(ulTxs, false, 111, 120),
+                                  0u,
+                                  "4a-ii: Msg3 must time-shift past busy UL NB0 [111..120]");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(dlTxs, true, 114, 117),
+                                  0u,
+                                  "4a-ii: Msg4/RAR must avoid busy DL NB0 [114..117]");
+            NS_TEST_EXPECT_MSG_EQ(overlapsReservedNb0(dlTxs, true, 123, 127),
+                                  0u,
+                                  "4a-ii: Msg4 must time-shift past busy DL NB0 [123..127]");
+            VerifyRachTimingAndNarrowbandBounds("4a-ii 6-PRB time-shifted NB0",
+                                                dlTxs,
+                                                ulTxs,
+                                                6,
+                                                1,
+                                                0);
+        }
+
+        // 4b. Live connected near-UE (95 dB, 16-rep UL PUSCH on NB0 [113..128]) + connected UE 2
+        //     (100 dB, DL+UL traffic during RACH window) + far RACH UE 1 (115 dB, 20 dB weaker on
+        //     UL). Overlapping Msg3 on UL NB0 would suffer -20 dB near-far interference and fail;
+        //     also verifies scheduler respects non-NB0 RACH reservations when scheduling UE 2.
+        {
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            EmtcRrcState rachUeState = EmtcRrcState::RRC_IDLE;
+            uint32_t rachUeAttempts = 0;
+            uint32_t ue0UlRx = 0;
+            uint32_t ue2DlRx = 0;
+            uint32_t ue2UlRx = 0;
+            uint16_t ue0Rnti = 0;
+            uint16_t ue2Rnti = 0;
+
+            {
+                RachCellRig rig;
+                BuildDeterministicTnCell(rig,
+                                         25,
+                                         {95.0, 115.0, 100.0},
+                                         {95.0, 115.0, 100.0},
+                                         7600,
+                                         &dlTxs,
+                                         &ulTxs);
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                auto ue0Dev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(0));
+                auto ue1Dev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(1));
+                auto ue2Dev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(2));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+                for (auto ue : {ue0Dev, ue1Dev, ue2Dev})
+                {
+                    ue->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                    ue->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                }
+
+                // Attach UE 0 (near, 95 dB) and UE 2 (100 dB) directly before UE 1 runs RACH.
+                rig.helper->Attach(ue0Dev, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                rig.helper->Attach(ue2Dev, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                ue0Rnti = ue0Dev->GetRrc()->GetRnti();
+                ue2Rnti = ue2Dev->GetRrc()->GetRnti();
+
+                // Pin UE 0 to non-hopping 16-rep MCS 9 so its UL grant at sf=102 occupies DL NB0
+                // [102..109] and UL NB0 [113..128], directly colliding with naive NB0 RACH.
+                enbDev->GetMac()->SetUeLinkAdaptationOverride(ue0Rnti, 9, 16);
+                enbDev->GetMac()->SetUeFrequencyHopping(ue0Rnti, false, 1, 1);
+                enbDev->GetMac()->SetUeLinkAdaptationOverride(ue2Rnti, 5, 4);
+                enbDev->GetMac()->SetUeFrequencyHopping(ue2Rnti, false, 1, 1);
+
+                enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint16_t r0,
+                        uint16_t r2,
+                        uint32_t* c0,
+                        uint32_t* c2,
+                        Ptr<Packet> /*pkt*/,
+                        uint16_t rnti) {
+                        if (rnti == r0)
+                        {
+                            ++(*c0);
+                        }
+                        else if (rnti == r2)
+                        {
+                            ++(*c2);
+                        }
+                    },
+                    ue0Rnti,
+                    ue2Rnti,
+                    &ue0UlRx,
+                    &ue2UlRx));
+
+                ue2Dev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* c2, Ptr<Packet> /*pkt*/) { ++(*c2); },
+                    &ue2DlRx));
+
+                // t=98 ms: UE 0 queues UL data -> BSR arrives at t=99 ms (before sf=100), so
+                // scheduler allocates DL NB0 [100..107] (UL DCI) and UL NB0 [111..126] (PUSCH),
+                // directly colliding with naive NB0 RAR [105, 107] and Msg3 [113] from UE 1.
+                Simulator::Schedule(MilliSeconds(98), [ue0Dev]() {
+                    ue0Dev->GetRrc()->SendUlData(Create<Packet>(64));
+                });
+
+                // t=101 ms: UE 1 sends Msg1 PRACH cleanly on UL NB0 (finalizes at t=104 ms).
+                NetDeviceContainer rachOnly;
+                rachOnly.Add(ue1Dev);
+                rig.helper->AttachViaRach(rachOnly,
+                                          enbDev,
+                                          MilliSeconds(101),
+                                          Seconds(0.0),
+                                          EmtcCeLevel::CE_LEVEL_0);
+
+                // t=105 ms: UE 2 receives DL data while UE 1 RACH is in flight, and sends UL data
+                // at t=120 ms (after its DL finishes cleanly), verifying EmtcScheduler respects
+                // UE 1's reserved non-NB0 RAR/Msg3/Msg4 windows.
+                Simulator::Schedule(MilliSeconds(105), [enbDev, ue2Rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(ue2Rnti, Create<Packet>(64));
+                });
+                Simulator::Schedule(MilliSeconds(120), [ue2Dev]() {
+                    ue2Dev->GetRrc()->SendUlData(Create<Packet>(64));
+                });
+
+                Simulator::Stop(MilliSeconds(350));
+                Simulator::Run();
+
+                rachUeState = ue1Dev->GetRrc()->GetState();
+                rachUeAttempts = ue1Dev->GetMac()->GetRachAttempts();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rachUeState,
+                EmtcRrcState::RRC_CONNECTED,
+                "4b: Far RACH UE (20 dB weaker) must connect without near-far Msg3 interference");
+            NS_TEST_EXPECT_MSG_EQ(
+                rachUeAttempts,
+                1u,
+                "4b: Far RACH UE must complete on attempt 1 without UL NB0 collision");
+            NS_TEST_EXPECT_MSG_EQ(ue0UlRx,
+                                  1u,
+                                  "4b: Connected near UE UL packet on NB0 must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(ue2DlRx,
+                                  1u,
+                                  "4b: Concurrent connected UE 2 DL packet must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(ue2UlRx,
+                                  1u,
+                                  "4b: Concurrent connected UE 2 UL packet must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(dlTxs, true),
+                0u,
+                "4b: Zero DL (PRB, subframe) overlaps across connected UEs and RACH UE");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountScheduledPrbTimeOverlaps(ulTxs, false),
+                0u,
+                "4b: Zero UL (PRB, subframe) overlaps across connected UEs and RACH Msg3");
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: Verify simultaneous non-colliding Rel-17 LEO-600 NTN RACH in both
+     *        25-PRB (4 NB) and 6-PRB (1 NB) cells preserves K_offset causality, zero non-causal UL
+     *        drops, and conflict-free Msg2/Msg3/Msg4 scheduling.
+     */
+    void VerifySimultaneousNonCollidingRachNtnLeo()
+    {
+        auto runNtnCase = [&](const std::string& label, uint16_t systemPrbs, int64_t seed) {
+            constexpr uint32_t kNumUes = 2;
+            std::vector<CapturedRfTx> dlTxs;
+            std::vector<CapturedRfTx> ulTxs;
+            std::vector<EmtcRrcState> states(kNumUes, EmtcRrcState::RRC_IDLE);
+            std::vector<uint16_t> rntis(kNumUes, 0);
+            std::vector<uint32_t> attempts(kNumUes, 0);
+            std::vector<uint64_t> nonCausalDrops(kNumUes, 0);
+            std::vector<uint64_t> hdDrops(kNumUes, 0);
+            uint64_t rachSuccess = 0;
+            uint64_t prachCollisions = 0;
+            uint16_t kCellOffsetMs = 0;
+
+            {
+                RachCellRig rig;
+                rig.enbNodes.Create(1);
+                rig.ueNodes.Create(kNumUes);
+
+                EmtcNtnHelper::InstallLeoSatelliteMobility(rig.enbNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(rig.ueNodes, 0.0, 0.0, 0.0);
+
+                rig.helper = CreateObject<EmtcHelper>();
+                rig.ntnHelper = CreateObject<EmtcNtnHelper>();
+                rig.ntnModel = rig.ntnHelper->ConfigureNtnSystem(rig.helper,
+                                                                 EmtcNtnScenario::NTN_RURAL,
+                                                                 EmtcNtnOrbitType::LEO_600,
+                                                                 EmtcNtnPayloadType::TRANSPARENT,
+                                                                 2.0e9,
+                                                                 1.98e9,
+                                                                 systemPrbs,
+                                                                 false);
+                rig.dlCh = DynamicCast<MultiModelSpectrumChannel>(rig.helper->GetDlChannel());
+                rig.ulCh = DynamicCast<MultiModelSpectrumChannel>(rig.helper->GetUlChannel());
+
+                rig.enbDevs = rig.helper->InstallEnbDevice(rig.enbNodes);
+                rig.ueDevs = rig.helper->InstallUeDevice(rig.ueNodes);
+                rig.helper->AssignStreams(rig.enbDevs, seed);
+                rig.helper->AssignStreams(rig.ueDevs, seed + 50);
+
+                auto satDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(80));
+                kCellOffsetMs = satDev->GetPhy()->GetSib31Config().kCellOffsetMs;
+
+                Ptr<MobilityModel> satMob = rig.enbNodes.Get(0)->GetObject<MobilityModel>();
+                AttachPassiveProbes(rig, satMob, 2.0e9, 1.98e9, systemPrbs, &dlTxs, &ulTxs);
+
+                for (uint32_t i = 0; i < kNumUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                    ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                }
+
+                // Start simultaneous CE1 (R=4) RACH at t=100 ms after OTA SIB31 from t=0 arrives.
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          satDev,
+                                          MilliSeconds(100),
+                                          Seconds(0.0),
+                                          EmtcCeLevel::CE_LEVEL_1);
+
+                Simulator::Stop(MilliSeconds(600));
+                Simulator::Run();
+
+                for (uint32_t i = 0; i < kNumUes; ++i)
+                {
+                    auto ueDev = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(i));
+                    states[i] = ueDev->GetRrc()->GetState();
+                    rntis[i] = ueDev->GetRrc()->GetRnti();
+                    attempts[i] = ueDev->GetMac()->GetRachAttempts();
+                    nonCausalDrops[i] = ueDev->GetPhy()->GetNonCausalDropCount();
+                    hdDrops[i] = ueDev->GetPhy()->GetHdFddConflictDropCount();
+                }
+                rachSuccess = satDev->GetMac()->GetRachSuccessCount();
+                prachCollisions = satDev->GetPhy()->GetPrachCollisionCount();
+            }
+
+            NS_TEST_EXPECT_MSG_GT(kCellOffsetMs, 0u, label << ": LEO-600 NTN K_cell,offset > 0");
+            NS_TEST_EXPECT_MSG_EQ(prachCollisions, 0u, label << ": Zero PRACH preamble collisions");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccess, kNumUes, label << ": Both NTN UEs complete RACH");
+            for (uint32_t i = 0; i < kNumUes; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(states[i],
+                                      EmtcRrcState::RRC_CONNECTED,
+                                      label << ": NTN UE " << i << " must reach RRC_CONNECTED");
+                NS_TEST_EXPECT_MSG_NE(rntis[i], 0u, label << ": NTN UE " << i << " non-zero RNTI");
+                NS_TEST_EXPECT_MSG_EQ(attempts[i],
+                                      1u,
+                                      label << ": NTN UE " << i << " succeeds on first attempt");
+                NS_TEST_EXPECT_MSG_EQ(nonCausalDrops[i],
+                                      0u,
+                                      label << ": NTN UE " << i << " zero non-causal UL drops");
+                NS_TEST_EXPECT_MSG_EQ(hdDrops[i],
+                                      0u,
+                                      label << ": NTN UE " << i << " zero HD-FDD conflict drops");
+            }
+            NS_TEST_EXPECT_MSG_NE(rntis[0], rntis[1], label << ": Distinct NTN C-RNTIs assigned");
+            NS_TEST_EXPECT_MSG_EQ(CountScheduledPrbTimeOverlaps(dlTxs, true),
+                                  0u,
+                                  label << ": Zero overlapping NTN DL RAR/Msg4 transmissions");
+            NS_TEST_EXPECT_MSG_EQ(CountScheduledPrbTimeOverlaps(ulTxs, false),
+                                  0u,
+                                  label << ": Zero overlapping NTN UL Msg3 transmissions");
+
+            VerifyRachTimingAndNarrowbandBounds(label, dlTxs, ulTxs, systemPrbs, kNumUes, kCellOffsetMs);
+        };
+
+        runNtnCase("5a LEO-600 NTN 2x CE1 in 25-PRB", 25, 7700);
+        runNtnCase("5b LEO-600 NTN 2x CE1 in 6-PRB (1 NB)", 6, 7750);
+    }
+
+    /**
+     * @brief Sub-test 6: Verify true same-preamble PRACH collision detection is preserved while
+     *        post-backoff retries complete cleanly without DL/UL narrowband overlaps.
+     */
+    void VerifyTruePrachSamePreambleCollisionPreserved()
+    {
+        std::vector<CapturedRfTx> dlTxs;
+        std::vector<CapturedRfTx> ulTxs;
+        EmtcRrcState s0 = EmtcRrcState::RRC_IDLE;
+        EmtcRrcState s1 = EmtcRrcState::RRC_IDLE;
+        uint16_t rnti0 = 0;
+        uint16_t rnti1 = 0;
+        uint32_t att0 = 0;
+        uint32_t att1 = 0;
+        uint64_t rachSuccess = 0;
+        uint64_t prachCollisions = 0;
+
+        {
+            RachCellRig rig;
+            BuildDeterministicTnCell(rig, 25, {100.0, 100.0}, {100.0, 100.0}, 7800, &dlTxs, &ulTxs);
+            auto enbDev = DynamicCast<EmtcEnbNetDevice>(rig.enbDevs.Get(0));
+            auto ue0 = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(0));
+            auto ue1 = DynamicCast<EmtcUeNetDevice>(rig.ueDevs.Get(1));
+            enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(25));
+
+            // Restrict CE0 pool to 1 preamble for the initial t=100 ms occasion so both UEs
+            // deterministically collide on preambleId=0, then restore the 16-preamble pool via
+            // SIB1-BR (at t=125 ms) before the RAR timeout at t=130 ms so retries pick distinct IDs.
+            auto cfgs = EmtcCommon::GetDefaultRachCeConfigs(false);
+            cfgs[0].numPreambles = 1;
+            cfgs[0].firstPreambleId = 0;
+            enbDev->GetMac()->SetRachCeConfigs(cfgs);
+
+            Simulator::Schedule(MilliSeconds(105), [enbDev]() {
+                auto restored = EmtcCommon::GetDefaultRachCeConfigs(false);
+                restored[0].firstPreambleId = 1;
+                restored[0].numPreambles = 63;
+                enbDev->GetMac()->SetRachCeConfigs(restored);
+            });
+
+            for (auto ue : {ue0, ue1})
+            {
+                ue->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                ue->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+            }
+            rig.helper->AttachViaRach(rig.ueDevs,
+                                      enbDev,
+                                      MilliSeconds(100),
+                                      Seconds(0.0),
+                                      EmtcCeLevel::CE_LEVEL_0);
+
+            Simulator::Stop(MilliSeconds(400));
+            Simulator::Run();
+
+            s0 = ue0->GetRrc()->GetState();
+            s1 = ue1->GetRrc()->GetState();
+            rnti0 = ue0->GetRrc()->GetRnti();
+            rnti1 = ue1->GetRrc()->GetRnti();
+            att0 = ue0->GetMac()->GetRachAttempts();
+            att1 = ue1->GetMac()->GetRachAttempts();
+            rachSuccess = enbDev->GetMac()->GetRachSuccessCount();
+            prachCollisions = enbDev->GetPhy()->GetPrachCollisionCount();
+        }
+
+        // No RAR should be emitted before the collided t=100 ms RAR window expires (t=130 ms).
+        uint32_t earlyRarCount = 0;
+        for (const auto& tx : dlTxs)
+        {
+            if (tx.signalType == EmtcSignalType::DL_PDSCH && tx.isRar && !tx.rarMsgs.empty() &&
+                tx.startTime < MilliSeconds(125))
+            {
+                ++earlyRarCount;
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(prachCollisions,
+                                    1u,
+                                    "6: Identical preamble in same PRACH occasion must collide");
+        NS_TEST_EXPECT_MSG_EQ(earlyRarCount,
+                              0u,
+                              "6: Collided PRACH occasion at t=100 ms must not produce a RAR");
+        NS_TEST_EXPECT_MSG_EQ(s0, EmtcRrcState::RRC_CONNECTED, "6: UE 0 recovers after backoff");
+        NS_TEST_EXPECT_MSG_EQ(s1, EmtcRrcState::RRC_CONNECTED, "6: UE 1 recovers after backoff");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(att0, 2u, "6: UE 0 required retry after PRACH collision");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(att1, 2u, "6: UE 1 required retry after PRACH collision");
+        NS_TEST_EXPECT_MSG_NE(rnti0, 0u, "6: UE 0 got valid RNTI");
+        NS_TEST_EXPECT_MSG_NE(rnti1, 0u, "6: UE 1 got valid RNTI");
+        NS_TEST_EXPECT_MSG_NE(rnti0, rnti1, "6: Distinct RNTIs assigned after backoff recovery");
+        NS_TEST_EXPECT_MSG_EQ(rachSuccess, 2u, "6: Both UEs complete RACH after collision backoff");
+        NS_TEST_EXPECT_MSG_EQ(CountScheduledPrbTimeOverlaps(dlTxs, true),
+                              0u,
+                              "6: Zero DL overlaps during post-collision backoff retries");
+        NS_TEST_EXPECT_MSG_EQ(CountScheduledPrbTimeOverlaps(ulTxs, false),
+                              0u,
+                              "6: Zero UL overlaps during post-collision backoff retries");
+    }
+
+    void DoRun() override
+    {
+        VerifyUePhyConcurrentRarAccumulatorIsolation();
+        VerifySimultaneousNonCollidingRachMultiNbAndLowSinr();
+        VerifySimultaneousNonCollidingRachSingleNarrowband1p4Mhz();
+        VerifyRachAvoidsPreReservedAndConnectedUeNb0BothDirections();
+        VerifySimultaneousNonCollidingRachNtnLeo();
+        VerifyTruePrachSamePreambleCollisionPreserved();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -13610,6 +15489,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcPsmIdleRachAndOtaTauTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcCatM2SingleNarrowbandDlBlerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcSimultaneousRachRarAndSchedulingTestCase(), TestCase::Duration::QUICK);
     }
 };
 
