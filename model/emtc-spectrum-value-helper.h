@@ -34,7 +34,8 @@ class EmtcSpectrumValueHelper
     static Ptr<SpectrumModel> GetSpectrumModel(double centerFreqHz, uint16_t numPrbs);
 
     /**
-     * @brief Create a TX Power Spectral Density (W/Hz) distributed uniformly across active PRBs.
+     * @brief Create a TX Power Spectral Density (W/Hz) distributed uniformly across active PRBs
+     *        (e.g., UE uplink Power Class 3 per 3GPP TS 36.101).
      * @param centerFreqHz Carrier center frequency in Hz.
      * @param numPrbs Total system PRBs.
      * @param txPowerDbm Total transmit power in dBm across the active PRBs.
@@ -42,6 +43,26 @@ class EmtcSpectrumValueHelper
      * @return Allocated SpectrumValue in W/Hz.
      */
     static Ptr<SpectrumValue> CreateTxPowerSpectralDensity(
+        double centerFreqHz,
+        uint16_t numPrbs,
+        double txPowerDbm,
+        const std::vector<uint16_t>& activePrbs);
+
+    /**
+     * @brief Create a downlink eNB TX Power Spectral Density (W/Hz) enforcing the rated total
+     *        carrier TX power budget across all system PRBs (3GPP TS 36.104).
+     *
+     * Distributes @p txPowerDbm uniformly across the full @p numPrbs carrier bandwidth so per-RE
+     * EPRE stays constant and concurrent multi-narrowband transmissions stay within the carrier
+     * power budget. Only @p activePrbs are energized.
+     *
+     * @param centerFreqHz Carrier center frequency in Hz.
+     * @param numPrbs Total system PRBs (carrier bandwidth).
+     * @param txPowerDbm Rated total eNB carrier transmit power in dBm.
+     * @param activePrbs Indices of active PRBs receiving power.
+     * @return Allocated SpectrumValue in W/Hz.
+     */
+    static Ptr<SpectrumValue> CreateDlTxPowerSpectralDensity(
         double centerFreqHz,
         uint16_t numPrbs,
         double txPowerDbm,
@@ -80,6 +101,25 @@ class EmtcSpectrumValueHelper
      */
     static double ComputeRxPowerDbm(Ptr<const SpectrumValue> rxSignalPsd,
                                     const std::vector<uint16_t>& prbs);
+
+    /**
+     * @brief Compute per-RE Reference Signal Received Power (RSRP) in dBm per 3GPP TS 36.214
+     *        Sec. 5.1.1 as the linear average power per 15 kHz resource element across @p prbs.
+     * @param rxSignalPsd Received signal PSD (W/Hz).
+     * @param prbs PRB indices over which to average per-RE power.
+     * @return Per-RE RSRP in dBm (-200.0 dBm if input is empty or non-positive).
+     */
+    static double ComputeRsrpDbm(Ptr<const SpectrumValue> rxSignalPsd,
+                                 const std::vector<uint16_t>& prbs);
+
+    /**
+     * @brief Convert wideband received power integrated across @p numPrbs PRBs into per-RE RSRP
+     *        in dBm per 3GPP TS 36.214 Sec. 5.1.1.
+     * @param rxPowerDbm Total integrated received power in dBm across @p numPrbs PRBs.
+     * @param numPrbs Number of active PRBs included in @p rxPowerDbm.
+     * @return Per-RE RSRP in dBm (-200.0 dBm if @p numPrbs is zero or power is at floor).
+     */
+    static double ConvertRxPowerDbmToRsrpDbm(double rxPowerDbm, uint32_t numPrbs);
 
     /**
      * @brief Clear the cached SpectrumModel map (safe to invoke in teardown if needed).

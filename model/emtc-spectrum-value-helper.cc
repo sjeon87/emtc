@@ -25,6 +25,41 @@ namespace
 /// Cache key: (center frequency in kHz, system PRBs).
 using SpectrumModelKey = std::pair<uint64_t, uint16_t>;
 std::map<SpectrumModelKey, Ptr<SpectrumModel>> g_emtcSpectrumModelMap;
+
+/// Number of 15 kHz subcarriers (REs) per 180 kHz LTE PRB.
+constexpr double kSubcarriersPerPrb = EMTC_PRB_BANDWIDTH_HZ / EMTC_SUBCARRIER_SPACING_HZ;
+
+Ptr<SpectrumValue>
+BuildTxPsd(double centerFreqHz,
+           uint16_t numPrbs,
+           double txPowerDbm,
+           const std::vector<uint16_t>& activePrbs,
+           bool useCarrierBandwidth)
+{
+    uint16_t validPrbs = EmtcCommon::ValidateSystemPrbs(numPrbs);
+    Ptr<SpectrumModel> model = EmtcSpectrumValueHelper::GetSpectrumModel(centerFreqHz, validPrbs);
+    Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(model);
+
+    if (activePrbs.empty())
+    {
+        return txPsd;
+    }
+
+    double totalPowerWatts = EmtcCommon::DbmToWatts(txPowerDbm);
+    double denomPrbs = useCarrierBandwidth ? static_cast<double>(validPrbs)
+                                           : static_cast<double>(activePrbs.size());
+    double psdWattsPerHz = totalPowerWatts / (denomPrbs * EMTC_PRB_BANDWIDTH_HZ);
+
+    for (uint16_t prb : activePrbs)
+    {
+        NS_ABORT_MSG_IF(prb >= validPrbs,
+                        "Active PRB index " << prb
+                                            << " out of range for system bandwidth numPrbs="
+                                            << validPrbs);
+        (*txPsd)[prb] = psdWattsPerHz;
+    }
+    return txPsd;
+}
 } // namespace
 
 Ptr<SpectrumModel>
@@ -67,27 +102,17 @@ EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(double centerFreqHz,
                                                       double txPowerDbm,
                                                       const std::vector<uint16_t>& activePrbs)
 {
-    Ptr<SpectrumModel> model = GetSpectrumModel(centerFreqHz, numPrbs);
-    Ptr<SpectrumValue> txPsd = Create<SpectrumValue>(model);
+    return BuildTxPsd(centerFreqHz, numPrbs, txPowerDbm, activePrbs, false);
+}
 
-    if (activePrbs.empty())
-    {
-        return txPsd;
-    }
-
-    double totalPowerWatts = EmtcCommon::DbmToWatts(txPowerDbm);
-    double psdWattsPerHz =
-        totalPowerWatts / (static_cast<double>(activePrbs.size()) * EMTC_PRB_BANDWIDTH_HZ);
-
-    for (uint16_t prb : activePrbs)
-    {
-        NS_ABORT_MSG_IF(prb >= numPrbs,
-                        "Active PRB index " << prb
-                                            << " out of range for system bandwidth numPrbs="
-                                            << numPrbs);
-        (*txPsd)[prb] = psdWattsPerHz;
-    }
-    return txPsd;
+Ptr<SpectrumValue>
+EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(double centerFreqHz,
+                                                        uint16_t numPrbs,
+                                                        double txPowerDbm,
+                                                        const std::vector<uint16_t>& activePrbs)
+{
+    // 3GPP TS 36.104: distribute rated eNB carrier TX power across the full carrier bandwidth.
+    return BuildTxPsd(centerFreqHz, numPrbs, txPowerDbm, activePrbs, true);
 }
 
 Ptr<SpectrumValue>
@@ -164,6 +189,45 @@ EmtcSpectrumValueHelper::ComputeRxPowerDbm(Ptr<const SpectrumValue> rxSignalPsd,
         }
     }
     return EmtcCommon::WattsToDbm(totalWatts);
+}
+
+double
+EmtcSpectrumValueHelper::ComputeRsrpDbm(Ptr<const SpectrumValue> rxSignalPsd,
+                                        const std::vector<uint16_t>& prbs)
+{
+    if (!rxSignalPsd || prbs.empty())
+    {
+        return -200.0;
+    }
+
+    const std::size_t nVals = rxSignalPsd->GetValuesN();
+    double sumReWatts = 0.0;
+    uint32_t count = 0;
+    for (uint16_t prb : prbs)
+    {
+        if (prb < nVals)
+        {
+            // 3GPP TS 36.214 Sec. 5.1.1: linear average power per 15 kHz resource element.
+            sumReWatts += (*rxSignalPsd)[prb] * EMTC_SUBCARRIER_SPACING_HZ;
+            ++count;
+        }
+    }
+    if (count == 0)
+    {
+        return -200.0;
+    }
+    return EmtcCommon::WattsToDbm(sumReWatts / static_cast<double>(count));
+}
+
+double
+EmtcSpectrumValueHelper::ConvertRxPowerDbmToRsrpDbm(double rxPowerDbm, uint32_t numPrbs)
+{
+    if (numPrbs == 0 || rxPowerDbm <= -200.0)
+    {
+        return -200.0;
+    }
+    const double totalRes = static_cast<double>(numPrbs) * kSubcarriersPerPrb;
+    return rxPowerDbm - 10.0 * std::log10(totalRes);
 }
 
 void

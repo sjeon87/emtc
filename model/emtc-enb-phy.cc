@@ -235,10 +235,10 @@ EmtcEnbPhy::BroadcastSystemInfo()
     sig->activePrbs = prbs;
     sig->duration = MilliSeconds(EMTC_TTI_MS);
     sig->logicalSubframe = m_currentAbsSf;
-    sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_dlCarrierFreqHz,
-                                                                     m_systemPrbs,
-                                                                     m_txPowerDbm,
-                                                                     prbs);
+    sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
+                                                                       m_systemPrbs,
+                                                                       m_txPowerDbm,
+                                                                       prbs);
     sig->ctrlMsgList.push_back(sib1);
     sig->ctrlMsgList.push_back(sib31Msg);
 
@@ -303,10 +303,10 @@ EmtcEnbPhy::SendMpdcchDci(Ptr<EmtcMpdcchDciMessage> dci)
         sig->ceMode = grant.ceMode;
         sig->logicalSubframe = grant.mpdcchStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
-        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_dlCarrierFreqHz,
-                                                                         m_systemPrbs,
-                                                                         m_txPowerDbm,
-                                                                         prbs);
+        sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
+                                                                           m_systemPrbs,
+                                                                           m_txPowerDbm,
+                                                                           prbs);
         if (r == reps - 1)
         {
             sig->ctrlMsgList.push_back(dci);
@@ -375,10 +375,10 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
             (grant.numNarrowbands > 1) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1;
         sig->logicalSubframe = grant.dataStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
-        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_dlCarrierFreqHz,
-                                                                         m_systemPrbs,
-                                                                         m_txPowerDbm,
-                                                                         prbs);
+        sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
+                                                                           m_systemPrbs,
+                                                                           m_txPowerDbm,
+                                                                           prbs);
         if (r == reps - 1)
         {
             if (burst)

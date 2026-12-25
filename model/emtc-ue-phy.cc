@@ -13,7 +13,6 @@
 #include "ns3/simulator.h"
 
 #include <algorithm>
-#include <numeric>
 
 namespace ns3
 {
@@ -785,8 +784,19 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                                    dlResidualCfoHz,
                                                    params->residualTimingOffsetUs);
 
-    // Update DL RSRP / SINR measurements.
-    m_lastRsrpDbm = rxPowerDbm;
+    // Update DL per-RE RSRP (3GPP TS 36.214 Sec. 5.1.1) and SINR measurements.
+    const std::size_t nVals =
+        params->psd ? params->psd->GetValuesN() : static_cast<std::size_t>(m_systemPrbs);
+    uint32_t validPrbs = 0;
+    for (uint16_t prb : params->activePrbs)
+    {
+        if (prb < nVals)
+        {
+            ++validPrbs;
+        }
+    }
+    double rsrpDbm = EmtcSpectrumValueHelper::ConvertRxPowerDbmToRsrpDbm(rxPowerDbm, validPrbs);
+    m_lastRsrpDbm = rsrpDbm;
     m_lastSinrDb = EmtcCommon::LinearToDb(effSinrLinear);
 
     // Case 1: Broadcast SIB1-BR / SIB31.
@@ -804,7 +814,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             }
             if (!m_dlCtrlRxCb.IsNull())
             {
-                m_dlCtrlRxCb(msg, rxPowerDbm, m_lastSinrDb);
+                m_dlCtrlRxCb(msg, rsrpDbm, m_lastSinrDb);
             }
         }
         return;
@@ -825,7 +835,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     acc.ceMode = params->ceMode;
     acc.ueCategory = params->ueCategory;
     acc.subframeSinrs.push_back(effSinrLinear);
-    acc.rxPowerDbmSamples.push_back(rxPowerDbm);
+    acc.rsrpDbmSamples.push_back(rsrpDbm);
 
     if (params->packetBurst)
     {
@@ -844,12 +854,22 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     DlRepAccumulator completed = std::move(acc);
     m_dlAccumulators.erase(key);
 
-    double avgRsrpDbm = completed.rxPowerDbmSamples.empty()
-                            ? m_lastRsrpDbm
-                            : (std::accumulate(completed.rxPowerDbmSamples.begin(),
-                                               completed.rxPowerDbmSamples.end(),
-                                               0.0) /
-                               static_cast<double>(completed.rxPowerDbmSamples.size()));
+    // Linear-power average of per-RE RSRP across repetition subframes (3GPP TS 36.214 Sec. 5.1.1).
+    double avgRsrpDbm = m_lastRsrpDbm;
+    if (!completed.rsrpDbmSamples.empty())
+    {
+        double sumRsrpWatts = 0.0;
+        for (double sampleDbm : completed.rsrpDbmSamples)
+        {
+            if (sampleDbm > -200.0)
+            {
+                sumRsrpWatts += EmtcCommon::DbmToWatts(sampleDbm);
+            }
+        }
+        avgRsrpDbm = EmtcCommon::WattsToDbm(sumRsrpWatts /
+                                            static_cast<double>(completed.rsrpDbmSamples.size()));
+        m_lastRsrpDbm = avgRsrpDbm;
+    }
 
     if (params->signalType == EmtcSignalType::DL_MPDCCH)
     {
