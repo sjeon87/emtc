@@ -17,6 +17,7 @@
 #include <algorithm>
 #include <array>
 #include <cmath>
+#include <functional>
 #include <map>
 #include <set>
 #include <vector>
@@ -3130,6 +3131,1679 @@ class EmtcFdFddSimultaneousDlUlSchedulerTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Sec. 9.1.5 UL-grant MPDCCH narrowband separation from UL PUSCH
+ *        narrowband in EmtcScheduler::TryScheduleUlUe() and EmtcEnbPhy::SendMpdcchDci().
+ *
+ * Ensures that when the scheduler reserves a DL narrowband (chosenDlNb) for a UL-grant MPDCCH
+ * that differs from the allocated UL PUSCH narrowband (chosenUlNb):
+ * - DL MPDCCH is transmitted on chosenDlNb (including frequency hopping and wrap-around) with
+ *   active PRBs and PSD confined to chosenDlNb and zero DL self-collision.
+ * - UL PUSCH continues to transmit on chosenUlNb (including Cat-M2 4-NB allocations and hopping).
+ * - DL-assignment MPDCCH continues to transmit on its reserved DL narrowband when chosenNb > 0.
+ */
+class EmtcUlGrantMpdcchNarrowbandTestCase : public TestCase
+{
+  public:
+    EmtcUlGrantMpdcchNarrowbandTestCase()
+        : TestCase("eMTC UL-grant MPDCCH transmits on reserved DL narrowband without collision")
+    {
+    }
+
+  private:
+    /**
+     * @brief Plain POD snapshot of a single subframe transmission observed on a SpectrumChannel.
+     */
+    struct CapturedSpectrumTx
+    {
+        uint64_t txStartSf{0};                               ///< TX start subframe (EndRx - 1 ms)
+        EmtcSignalType signalType{EmtcSignalType::DL_PDSCH}; ///< Physical channel type
+        uint16_t rnti{0};                                    ///< Target or source UE RNTI
+        uint8_t narrowbandIndex{0};                          ///< Transmitted narrowband index
+        std::vector<uint16_t> activePrbs;                    ///< Occupied PRB indices
+        std::vector<double> psdValues;                       ///< Per-PRB RX PSD samples (W/Hz)
+        uint16_t repetitionIndex{0};                         ///< Repetition index (0..R-1)
+        uint16_t totalRepetitions{1};                        ///< Total repetition count R
+        bool isHopSubframe{false};                           ///< True if NB hopped on this rep
+        uint64_t logicalSubframe{0};                         ///< Scheduled bundle start subframe
+        bool hasUlDci{false};                                ///< True if MPDCCH_UL_DCI attached
+        bool hasDlDci{false};                                ///< True if MPDCCH_DL_DCI attached
+        uint8_t dciGrantStartNb{0};                          ///< Attached DCI startNarrowband
+    };
+
+    /**
+     * @brief Extract a POD snapshot from an EmtcSpectrumSignalParameters delivery.
+     *
+     * @param params Received spectrum signal parameters.
+     * @return CapturedSpectrumTx snapshot holding no ns-3 Ptr references.
+     */
+    static CapturedSpectrumTx CaptureSignal(Ptr<const EmtcSpectrumSignalParameters> params)
+    {
+        CapturedSpectrumTx rec;
+        Time now = Simulator::Now();
+        Time txStart = (now >= params->duration) ? (now - params->duration) : Seconds(0.0);
+        rec.txStartSf = static_cast<uint64_t>(txStart.GetMilliSeconds());
+        rec.signalType = params->signalType;
+        rec.rnti = params->rnti;
+        rec.narrowbandIndex = params->narrowbandIndex;
+        rec.activePrbs = params->activePrbs;
+        if (params->psd)
+        {
+            rec.psdValues.resize(params->psd->GetValuesN());
+            for (std::size_t i = 0; i < rec.psdValues.size(); ++i)
+            {
+                rec.psdValues[i] = (*params->psd)[i];
+            }
+        }
+        rec.repetitionIndex = params->repetitionIndex;
+        rec.totalRepetitions = params->totalRepetitions;
+        rec.isHopSubframe = params->isHopSubframe;
+        rec.logicalSubframe = params->logicalSubframe;
+        for (const auto& m : params->ctrlMsgList)
+        {
+            if (!m)
+            {
+                continue;
+            }
+            if (m->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_UL_DCI)
+            {
+                auto dci = DynamicCast<EmtcMpdcchDciMessage>(m);
+                rec.hasUlDci = true;
+                if (dci)
+                {
+                    rec.dciGrantStartNb = dci->grant.startNarrowband;
+                }
+            }
+            else if (m->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+            {
+                auto dci = DynamicCast<EmtcMpdcchDciMessage>(m);
+                rec.hasDlDci = true;
+                if (dci)
+                {
+                    rec.dciGrantStartNb = dci->grant.startNarrowband;
+                }
+            }
+        }
+        return rec;
+    }
+
+    /**
+     * @brief Count overlapping (subframe, PRB) pairs across captured signals.
+     *
+     * @param signals Captured spectrum transmissions on one link direction.
+     * @param ignoreBroadcast Skip DL_BROADCAST signals when checking collisions.
+     * @return Number of (subframe, PRB) slots occupied by more than one signal.
+     */
+    static uint32_t CountPrbCollisions(const std::vector<CapturedSpectrumTx>& signals,
+                                       bool ignoreBroadcast = true)
+    {
+        std::map<std::pair<uint64_t, uint16_t>, uint32_t> occupancy;
+        for (const auto& s : signals)
+        {
+            if (ignoreBroadcast && s.signalType == EmtcSignalType::DL_BROADCAST)
+            {
+                continue;
+            }
+            for (uint16_t prb : s.activePrbs)
+            {
+                ++occupancy[{s.txStartSf, prb}];
+            }
+        }
+        uint32_t collisions = 0;
+        for (const auto& kv : occupancy)
+        {
+            if (kv.second > 1u)
+            {
+                ++collisions;
+            }
+        }
+        return collisions;
+    }
+
+    /**
+     * @brief Filter captured signals by signal type, RNTI, and optional start subframe range.
+     *
+     * @param signals Source signal list.
+     * @param type Required EmtcSignalType.
+     * @param rnti Required RNTI.
+     * @param minSf Minimum txStartSf (inclusive).
+     * @param maxSf Maximum txStartSf (inclusive).
+     * @return Matching captured signals sorted by txStartSf then repetitionIndex.
+     */
+    static std::vector<CapturedSpectrumTx> FilterSignals(
+        const std::vector<CapturedSpectrumTx>& signals,
+        EmtcSignalType type,
+        uint16_t rnti,
+        uint64_t minSf = 0,
+        uint64_t maxSf = std::numeric_limits<uint64_t>::max())
+    {
+        std::vector<CapturedSpectrumTx> out;
+        for (const auto& s : signals)
+        {
+            if (s.signalType == type && s.rnti == rnti && s.txStartSf >= minSf &&
+                s.txStartSf <= maxSf)
+            {
+                out.push_back(s);
+            }
+        }
+        std::sort(out.begin(), out.end(), [](const CapturedSpectrumTx& a, const CapturedSpectrumTx& b) {
+            if (a.txStartSf != b.txStartSf)
+            {
+                return a.txStartSf < b.txStartSf;
+            }
+            return a.repetitionIndex < b.repetitionIndex;
+        });
+        return out;
+    }
+
+    /**
+     * @brief Assert narrowband index, exact active PRBs, and PRB-confined PSD energy.
+     *
+     * @param rec Captured signal to verify.
+     * @param expectedNb Expected starting narrowband index.
+     * @param expectedNumNbs Expected narrowband count (1 for MPDCCH/Cat-M1, 4 for Cat-M2).
+     * @param expectedNumPrbs Expected PRB count.
+     * @param systemPrbs System bandwidth in PRBs.
+     * @param label Human-readable failure context.
+     */
+    void AssertSignalOnNarrowband(const CapturedSpectrumTx& rec,
+                                  uint8_t expectedNb,
+                                  uint8_t expectedNumNbs,
+                                  uint8_t expectedNumPrbs,
+                                  uint16_t systemPrbs,
+                                  const std::string& label)
+    {
+        const std::vector<uint16_t> expectedPrbs = EmtcCommon::GetAllocatedPrbs(expectedNb,
+                                                                                expectedNumNbs,
+                                                                                expectedNumPrbs,
+                                                                                systemPrbs);
+        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(rec.narrowbandIndex),
+                              static_cast<uint32_t>(expectedNb),
+                              label << ": narrowbandIndex mismatch");
+        NS_TEST_EXPECT_MSG_EQ(rec.activePrbs.size(),
+                              expectedPrbs.size(),
+                              label << ": activePrbs size mismatch");
+        if (rec.activePrbs.size() == expectedPrbs.size())
+        {
+            for (std::size_t i = 0; i < expectedPrbs.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rec.activePrbs[i],
+                                      expectedPrbs[i],
+                                      label << ": activePrbs[" << i << "] mismatch");
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(rec.psdValues.size(),
+                              static_cast<std::size_t>(systemPrbs),
+                              label << ": PSD vector length must match systemPrbs");
+        if (rec.psdValues.size() == static_cast<std::size_t>(systemPrbs))
+        {
+            std::set<uint16_t> expectedSet(expectedPrbs.begin(), expectedPrbs.end());
+            for (uint16_t prb = 0; prb < systemPrbs; ++prb)
+            {
+                if (expectedSet.count(prb) > 0)
+                {
+                    NS_TEST_EXPECT_MSG_GT(rec.psdValues[prb],
+                                          0.0,
+                                          label << ": expected non-zero PSD on PRB " << prb);
+                }
+                else
+                {
+                    NS_TEST_EXPECT_MSG_EQ(rec.psdValues[prb],
+                                          0.0,
+                                          label << ": unexpected PSD leakage on PRB " << prb);
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Deterministic Scheduler + eNB PHY + UE PHY harness with passive DL/UL spectrum probes
+     *        and RAII cleanup.
+     */
+    struct SchedPhyRig
+    {
+        static constexpr double kDlFreqHz = 1.8e9;   ///< Downlink carrier frequency (Hz)
+        static constexpr double kUlFreqHz = 1.71e9;  ///< Uplink carrier frequency (Hz)
+        static constexpr uint16_t kCellId = 1;       ///< Serving cell ID
+        static constexpr double kPathlossDb = 110.0; ///< Deterministic channel pathloss (dB)
+
+        uint16_t systemPrbs{25};                         ///< System bandwidth in PRBs
+        Ptr<Node> enbNode;                               ///< eNB node
+        Ptr<Node> ueNode;                                ///< UE node
+        Ptr<MultiModelSpectrumChannel> dlCh;             ///< Downlink spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulCh;             ///< Uplink spectrum channel
+        Ptr<EmtcSpectrumPhy> enbDlSpec;                  ///< eNB DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> enbUlSpec;                  ///< eNB UL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> dlProbeSpec;                ///< Passive DL spectrum probe
+        Ptr<EmtcSpectrumPhy> ulProbeSpec;                ///< Passive UL spectrum probe
+        Ptr<EmtcSpectrumPhy> ueDlSpec;                   ///< UE DL SpectrumPhy
+        Ptr<EmtcSpectrumPhy> ueUlSpec;                   ///< UE UL SpectrumPhy
+        Ptr<EmtcEnbPhy> enbPhy;                          ///< eNB PHY under test
+        Ptr<EmtcUePhy> uePhy;                            ///< UE PHY emitting UL PUSCH grants
+        Ptr<EmtcScheduler> scheduler;                    ///< Scheduler under test
+        std::map<uint16_t, EmtcSchedulerUeInfo> ues;     ///< Connected UE scheduling entries
+        std::function<void(uint64_t)> onSubframeHook;    ///< Per-subframe test hook
+
+        /**
+         * @brief Construct and wire a deterministic Scheduler + PHY test rig.
+         *
+         * @param sched Scheduler instance to test.
+         * @param prbs LTE carrier bandwidth in PRBs (25 for 5 MHz, 50 for 10 MHz).
+         * @param dlOut Destination vector for captured DL spectrum transmissions.
+         * @param ulOut Destination vector for captured UL spectrum transmissions.
+         */
+        SchedPhyRig(Ptr<EmtcScheduler> sched,
+                    uint16_t prbs,
+                    std::vector<CapturedSpectrumTx>* dlOut,
+                    std::vector<CapturedSpectrumTx>* ulOut)
+            : systemPrbs(prbs),
+              scheduler(sched)
+        {
+            enbNode = CreateObject<Node>();
+            ueNode = CreateObject<Node>();
+
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(100.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNode);
+            mob.Install(ueNode);
+
+            auto makeChannel = []() {
+                auto ch = CreateObject<MultiModelSpectrumChannel>();
+                auto loss = CreateObject<FixedRssLossModel>();
+                loss->SetAttribute("Rss", DoubleValue(-kPathlossDb));
+                ch->AddPropagationLossModel(loss);
+                return ch;
+            };
+            dlCh = makeChannel();
+            ulCh = makeChannel();
+
+            auto makeAnt = []() {
+                auto ant = CreateObject<IsotropicAntennaModel>();
+                ant->SetAttribute("Gain", DoubleValue(0.0));
+                return ant;
+            };
+
+            Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+            Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+            enbDlSpec = CreateObject<EmtcSpectrumPhy>();
+            enbDlSpec->SetMobility(enbMob);
+            enbDlSpec->SetChannel(dlCh);
+            enbDlSpec->SetAntenna(makeAnt());
+
+            enbUlSpec = CreateObject<EmtcSpectrumPhy>();
+            enbUlSpec->SetMobility(enbMob);
+            enbUlSpec->SetChannel(ulCh);
+            enbUlSpec->SetAntenna(makeAnt());
+
+            dlProbeSpec = CreateObject<EmtcSpectrumPhy>();
+            dlProbeSpec->SetMobility(ueMob);
+            dlProbeSpec->SetChannel(dlCh);
+            dlProbeSpec->SetAntenna(makeAnt());
+            dlProbeSpec->ConfigureSpectrum(kDlFreqHz, systemPrbs, 7.0);
+
+            ulProbeSpec = CreateObject<EmtcSpectrumPhy>();
+            ulProbeSpec->SetMobility(enbMob);
+            ulProbeSpec->SetChannel(ulCh);
+            ulProbeSpec->SetAntenna(makeAnt());
+            ulProbeSpec->ConfigureSpectrum(kUlFreqHz, systemPrbs, 5.0);
+
+            ueDlSpec = CreateObject<EmtcSpectrumPhy>();
+            ueDlSpec->SetMobility(ueMob);
+            ueDlSpec->SetChannel(dlCh);
+            ueDlSpec->SetAntenna(makeAnt());
+
+            ueUlSpec = CreateObject<EmtcSpectrumPhy>();
+            ueUlSpec->SetMobility(ueMob);
+            ueUlSpec->SetChannel(ulCh);
+            ueUlSpec->SetAntenna(makeAnt());
+
+            enbPhy = CreateObject<EmtcEnbPhy>();
+            enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+            enbPhy->SetCellId(kCellId);
+            enbPhy->SetTxPowerDbm(43.0);
+            enbPhy->SetNoiseFigureDb(5.0);
+            enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, systemPrbs);
+            enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+            enbPhy->GetErrorModel()->AssignStreams(400);
+
+            uePhy = CreateObject<EmtcUePhy>();
+            uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+            uePhy->SetCellId(kCellId);
+            uePhy->SetImsi(1);
+            uePhy->SetRnti(1);
+            uePhy->SetUeCategory(EmtcUeCategory::CAT_M1);
+            uePhy->SetDuplexMode(EmtcDuplexMode::FD_FDD);
+            uePhy->SetTxPowerDbm(23.0);
+            uePhy->SetNoiseFigureDb(7.0);
+            uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, systemPrbs);
+            uePhy->SetServingEnbMobility(enbMob);
+            uePhy->GetErrorModel()->AssignStreams(500);
+
+            scheduler->ConfigureCell(systemPrbs);
+
+            dlProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedSpectrumTx>* out,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double /*rawSinr*/,
+                    double /*rxPowerDbm*/) {
+                    if (out && params)
+                    {
+                        out->push_back(CaptureSignal(params));
+                    }
+                },
+                dlOut));
+
+            ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedSpectrumTx>* out,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double /*rawSinr*/,
+                    double /*rxPowerDbm*/) {
+                    if (out && params)
+                    {
+                        out->push_back(CaptureSignal(params));
+                    }
+                },
+                ulOut));
+
+            dlCh->AddRx(dlProbeSpec);
+            ulCh->AddRx(ulProbeSpec);
+
+            enbPhy->SetSubframeIndicationCallback(MakeBoundCallback(
+                +[](SchedPhyRig* self, uint64_t absSf) {
+                    if (self && self->onSubframeHook)
+                    {
+                        self->onSubframeHook(absSf);
+                    }
+                },
+                this));
+
+            enbPhy->Initialize();
+            uePhy->Initialize();
+        }
+
+        /**
+         * @brief Dispose all ns-3 objects and destroy Simulator before stack captures unwind.
+         */
+        ~SchedPhyRig()
+        {
+            onSubframeHook = nullptr;
+            if (enbPhy)
+            {
+                enbPhy->SetSubframeIndicationCallback(MakeNullCallback<void, uint64_t>());
+            }
+            if (dlProbeSpec)
+            {
+                dlProbeSpec->SetRxEndCallback(
+                    MakeNullCallback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>());
+            }
+            if (ulProbeSpec)
+            {
+                ulProbeSpec->SetRxEndCallback(
+                    MakeNullCallback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>());
+            }
+            for (auto& kv : ues)
+            {
+                if (kv.second.dlHarq)
+                {
+                    kv.second.dlHarq->Dispose();
+                    kv.second.dlHarq = nullptr;
+                }
+                if (kv.second.ulHarq)
+                {
+                    kv.second.ulHarq->Dispose();
+                    kv.second.ulHarq = nullptr;
+                }
+            }
+            ues.clear();
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            if (uePhy)
+            {
+                uePhy->Dispose();
+                uePhy = nullptr;
+            }
+            if (enbPhy)
+            {
+                enbPhy->Dispose();
+                enbPhy = nullptr;
+            }
+            if (dlProbeSpec)
+            {
+                dlProbeSpec->Dispose();
+                dlProbeSpec = nullptr;
+            }
+            if (ulProbeSpec)
+            {
+                ulProbeSpec->Dispose();
+                ulProbeSpec = nullptr;
+            }
+            if (enbDlSpec)
+            {
+                enbDlSpec->Dispose();
+                enbDlSpec = nullptr;
+            }
+            if (enbUlSpec)
+            {
+                enbUlSpec->Dispose();
+                enbUlSpec = nullptr;
+            }
+            if (ueDlSpec)
+            {
+                ueDlSpec->Dispose();
+                ueDlSpec = nullptr;
+            }
+            if (ueUlSpec)
+            {
+                ueUlSpec->Dispose();
+                ueUlSpec = nullptr;
+            }
+            if (dlCh)
+            {
+                dlCh->Dispose();
+                dlCh = nullptr;
+            }
+            if (ulCh)
+            {
+                ulCh->Dispose();
+                ulCh = nullptr;
+            }
+            enbNode = nullptr;
+            ueNode = nullptr;
+            Simulator::Destroy();
+        }
+
+        SchedPhyRig(const SchedPhyRig&) = delete;
+        SchedPhyRig& operator=(const SchedPhyRig&) = delete;
+
+        /**
+         * @brief Register a UE scheduling entry with deterministic link overrides.
+         *
+         * @param rnti UE C-RNTI.
+         * @param cat UE category (CAT_M1 or CAT_M2).
+         * @param fixedReps Fixed data repetition count.
+         * @param hoppingEnabled Whether narrowband frequency hopping is enabled.
+         * @param hopIntervalSubframes Hopping interval N_ch in subframes.
+         * @param hopOffsetNbs Frequency hopping offset f_NB_hop in narrowbands.
+         * @param kOffsetMs NTN K_offset in ms (0 for TN).
+         */
+        void AddUe(uint16_t rnti,
+                   EmtcUeCategory cat,
+                   uint16_t fixedReps,
+                   bool hoppingEnabled = false,
+                   uint16_t hopIntervalSubframes = 2,
+                   uint8_t hopOffsetNbs = 1,
+                   uint16_t kOffsetMs = 0)
+        {
+            EmtcSchedulerUeInfo info;
+            info.rnti = rnti;
+            info.ueCategory = cat;
+            info.duplexMode = EmtcDuplexMode::FD_FDD;
+            info.ceMode = EmtcCeMode::CE_MODE_A;
+            info.ceLevel = EmtcCeLevel::CE_LEVEL_0;
+            info.dlSinrDb = 12.0;
+            info.ulSinrDb = 12.0;
+            info.kOffsetMs = kOffsetMs;
+            info.isReachableForDl = true;
+            info.isUlSynced = true;
+            info.freqHoppingEnabled = hoppingEnabled;
+            info.hopIntervalSubframes = hopIntervalSubframes;
+            info.hopOffsetNbs = hopOffsetNbs;
+            info.fixedMcs = 5;
+            info.fixedReps = fixedReps;
+
+            info.dlHarq = CreateObject<EmtcHarqEntity>();
+            info.dlHarq->Configure(8, 3, true);
+            info.ulHarq = CreateObject<EmtcHarqEntity>();
+            info.ulHarq->Configure(8, 3, true);
+            ues[rnti] = std::move(info);
+        }
+
+        /**
+         * @brief Schedule a subframe and transmit emitted DL/UL MPDCCH, DL PDSCH, and UL PUSCH.
+         *
+         * @param absSf Current eNB subframe index.
+         * @param outDlGrants Output DL assignments.
+         * @param outUlGrants Output UL grants.
+         * @param transmitUlPusch If true, emit UL_PUSCH via uePhy->SendUlData().
+         */
+        void DispatchSubframe(uint64_t absSf,
+                              std::vector<EmtcSchedulingGrant>& outDlGrants,
+                              std::vector<EmtcSchedulingGrant>& outUlGrants,
+                              bool transmitUlPusch = true)
+        {
+            outDlGrants.clear();
+            outUlGrants.clear();
+            scheduler->ScheduleSubframe(absSf, ues, outDlGrants, outUlGrants);
+
+            for (const auto& grant : outDlGrants)
+            {
+                auto& ue = ues[grant.rnti];
+                bool isRetx = (ue.dlHarq->GetTxProcess(grant.harqProcessId).state ==
+                               EmtcHarqTxState::RETX_REQUIRED);
+                Ptr<PacketBurst> burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(std::max<uint16_t>(1, grant.tbsBytes)));
+                if (isRetx)
+                {
+                    ue.dlHarq->StartRetransmission(grant.harqProcessId, grant);
+                }
+                else
+                {
+                    ue.dlHarq->StartNewTransmission(grant.harqProcessId, grant, burst);
+                }
+
+                EmtcSchedulingGrant finalGrant = grant;
+                finalGrant.ndi = ue.dlHarq->GetTxProcess(grant.harqProcessId).ndi;
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant = finalGrant;
+                enbPhy->SendMpdcchDci(dci);
+                enbPhy->SendDlData(finalGrant, burst);
+            }
+
+            for (const auto& grant : outUlGrants)
+            {
+                auto& ue = ues[grant.rnti];
+                bool isRetx = (ue.ulHarq->GetTxProcess(grant.harqProcessId).state ==
+                               EmtcHarqTxState::RETX_REQUIRED);
+                Ptr<PacketBurst> burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(std::max<uint16_t>(1, grant.tbsBytes)));
+                if (isRetx)
+                {
+                    ue.ulHarq->StartRetransmission(grant.harqProcessId, grant);
+                }
+                else
+                {
+                    ue.ulHarq->StartNewTransmission(grant.harqProcessId, grant, burst);
+                }
+
+                EmtcSchedulingGrant finalGrant = grant;
+                finalGrant.ndi = ue.ulHarq->GetTxProcess(grant.harqProcessId).ndi;
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::UPLINK);
+                dci->grant = finalGrant;
+                enbPhy->SendMpdcchDci(dci);
+
+                if (transmitUlPusch)
+                {
+                    uePhy->SetRnti(finalGrant.rnti);
+                    uePhy->SetUeCategory(ue.ueCategory);
+                    uePhy->SendUlData(finalGrant, burst);
+                }
+            }
+        }
+    };
+
+    /**
+     * @brief Verify same-subframe DL + UL scheduling transmits UL-grant MPDCCH on its reserved DL
+     *        narrowband without self-collision, while keeping UL PUSCH on the UL narrowband.
+     */
+    void VerifySameSubframeDlAndUlNoCollision()
+    {
+        // 1a. 2-UE 5 MHz (25 PRB, 4 NBs): UE 1 DL (NB 0) + UE 2 UL (chosenDlNb=1, chosenUlNb=0).
+        {
+            std::vector<CapturedSpectrumTx> dlTxs;
+            std::vector<CapturedSpectrumTx> ulTxs;
+            std::vector<EmtcSchedulingGrant> dlGrants10;
+            std::vector<EmtcSchedulingGrant> ulGrants10;
+
+            SchedPhyRig rig(CreateObject<EmtcRrScheduler>(), 25, &dlTxs, &ulTxs);
+            rig.AddUe(1, EmtcUeCategory::CAT_M1, 1, false);
+            rig.AddUe(2, EmtcUeCategory::CAT_M1, 1, false);
+
+            rig.onSubframeHook = [&](uint64_t sf) {
+                if (sf == 10)
+                {
+                    rig.ues[1].dlBufferBytes = 500;
+                    rig.ues[2].ulBufferBytes = 500;
+                    rig.DispatchSubframe(sf, dlGrants10, ulGrants10, true);
+                }
+            };
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dlGrants10.size(), 1u, "1a: UE 1 DL scheduled at sf=10");
+            NS_TEST_EXPECT_MSG_EQ(ulGrants10.size(), 1u, "1a: UE 2 UL scheduled at sf=10");
+            if (dlGrants10.size() == 1u && ulGrants10.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants10[0].startNarrowband),
+                                      0u,
+                                      "1a: UE 1 DL grant uses DL NB 0");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants10[0].startNarrowband),
+                                      0u,
+                                      "1a: UE 2 UL grant keeps UL PUSCH on UL NB 0");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                                  0u,
+                                  "1a: Zero DL PRB self-collisions between DL and UL-grant MPDCCH");
+            NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(ulTxs, true),
+                                  0u,
+                                  "1a: Zero UL PRB collisions");
+
+            auto ue1Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 10, 10);
+            auto ue2Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 10, 10);
+            auto ue1Pdsch = FilterSignals(dlTxs, EmtcSignalType::DL_PDSCH, 1, 12, 12);
+            auto ue2Pusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 14, 14);
+
+            NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch.size(), 1u, "1a: UE 1 DL MPDCCH observed at sf=10");
+            NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch.size(), 1u, "1a: UE 2 UL-grant MPDCCH observed sf=10");
+            NS_TEST_EXPECT_MSG_EQ(ue1Pdsch.size(), 1u, "1a: UE 1 DL PDSCH observed at sf=12");
+            NS_TEST_EXPECT_MSG_EQ(ue2Pusch.size(), 1u, "1a: UE 2 UL PUSCH observed at sf=14");
+
+            if (ue1Mpdcch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue1Mpdcch[0], 0, 1, 6, 25, "1a UE1 DL MPDCCH");
+                NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch[0].hasDlDci, true, "1a: UE 1 carries DL DCI");
+            }
+            if (ue2Mpdcch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue2Mpdcch[0], 1, 1, 6, 25, "1a UE2 UL-grant MPDCCH");
+                NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch[0].hasUlDci, true, "1a: UE 2 carries UL DCI");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ue2Mpdcch[0].dciGrantStartNb),
+                                      0u,
+                                      "1a: Attached UL DCI preserves PUSCH UL NB 0");
+            }
+            if (ue1Pdsch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue1Pdsch[0], 0, 1, 6, 25, "1a UE1 DL PDSCH");
+            }
+            if (ue2Pusch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue2Pusch[0], 0, 1, 6, 25, "1a UE2 UL PUSCH");
+            }
+        }
+
+        // 1b. 4-UE stacking in 5 MHz (4 NBs): RNTI 1,2 DL (DL NB 0,1) + RNTI 3,4 UL
+        //     (chosenDlNb=2,3 and chosenUlNb=0,1). Also verifies DL MPDCCH on chosenNb=1 != 0.
+        {
+            std::vector<CapturedSpectrumTx> dlTxs;
+            std::vector<CapturedSpectrumTx> ulTxs;
+            std::vector<EmtcSchedulingGrant> dlGrants20;
+            std::vector<EmtcSchedulingGrant> ulGrants20;
+
+            SchedPhyRig rig(CreateObject<EmtcRrScheduler>(), 25, &dlTxs, &ulTxs);
+            for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+            {
+                rig.AddUe(rnti, EmtcUeCategory::CAT_M1, 1, false);
+            }
+
+            rig.onSubframeHook = [&](uint64_t sf) {
+                if (sf == 20)
+                {
+                    rig.ues[1].dlBufferBytes = 500;
+                    rig.ues[2].dlBufferBytes = 500;
+                    rig.ues[3].ulBufferBytes = 500;
+                    rig.ues[4].ulBufferBytes = 500;
+                    rig.DispatchSubframe(sf, dlGrants20, ulGrants20, true);
+                }
+            };
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dlGrants20.size(), 2u, "1b: 2 DL grants scheduled at sf=20");
+            NS_TEST_EXPECT_MSG_EQ(ulGrants20.size(), 2u, "1b: 2 UL grants scheduled at sf=20");
+            NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                                  0u,
+                                  "1b: All 4 MPDCCHs at sf=20 must occupy distinct DL NBs 0..3");
+            NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(ulTxs, true),
+                                  0u,
+                                  "1b: Both UL PUSCHs at sf=24 must occupy distinct UL NBs 0..1");
+
+            const std::array<uint8_t, 4> expectedDlNb = {0, 1, 2, 3};
+            for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+            {
+                auto mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, rnti, 20, 20);
+                NS_TEST_EXPECT_MSG_EQ(mpdcch.size(),
+                                      1u,
+                                      "1b: RNTI " << rnti << " MPDCCH observed at sf=20");
+                if (mpdcch.size() == 1u)
+                {
+                    AssertSignalOnNarrowband(mpdcch[0],
+                                             expectedDlNb[rnti - 1],
+                                             1,
+                                             6,
+                                             25,
+                                             "1b RNTI " + std::to_string(rnti) + " MPDCCH");
+                }
+            }
+
+            // DL PDSCH for RNTI 2 must also stay on DL NB 1.
+            auto ue2Pdsch = FilterSignals(dlTxs, EmtcSignalType::DL_PDSCH, 2, 22, 22);
+            NS_TEST_EXPECT_MSG_EQ(ue2Pdsch.size(), 1u, "1b: RNTI 2 PDSCH observed at sf=22");
+            if (ue2Pdsch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue2Pdsch[0], 1, 1, 6, 25, "1b RNTI 2 DL PDSCH");
+            }
+
+            // UL PUSCH for RNTI 3 and RNTI 4 must stay on UL NBs 0 and 1.
+            auto ue3Pusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 3, 24, 24);
+            auto ue4Pusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 4, 24, 24);
+            NS_TEST_EXPECT_MSG_EQ(ue3Pusch.size(), 1u, "1b: RNTI 3 PUSCH observed at sf=24");
+            NS_TEST_EXPECT_MSG_EQ(ue4Pusch.size(), 1u, "1b: RNTI 4 PUSCH observed at sf=24");
+            if (ue3Pusch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue3Pusch[0], 0, 1, 6, 25, "1b RNTI 3 UL PUSCH");
+            }
+            if (ue4Pusch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue4Pusch[0], 1, 1, 6, 25, "1b RNTI 4 UL PUSCH");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify both directions of chosenDlNb != chosenUlNb via external narrowband
+     *        reservations (chosenDlNb > chosenUlNb and chosenDlNb < chosenUlNb) and UL HARQ
+     *        retransmission scheduling.
+     */
+    void VerifyAsymmetricDlUlReservationsAndRetx()
+    {
+        std::vector<CapturedSpectrumTx> dlTxs;
+        std::vector<CapturedSpectrumTx> ulTxs;
+        std::vector<EmtcSchedulingGrant> dlGrants;
+        std::vector<EmtcSchedulingGrant> ulGrants10;
+        std::vector<EmtcSchedulingGrant> ulGrants20;
+        std::vector<EmtcSchedulingGrant> ulGrants30;
+        uint8_t retxPid = 255;
+
+        SchedPhyRig rig(CreateObject<EmtcRrScheduler>(), 25, &dlTxs, &ulTxs);
+        rig.AddUe(1, EmtcUeCategory::CAT_M1, 1, false);
+
+        rig.onSubframeHook = [&](uint64_t sf) {
+            if (sf == 10)
+            {
+                // 2a. chosenDlNb (2) > chosenUlNb (0): DL NBs 0..1 reserved at sf=10; UL free.
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 2, 10, 10);
+                rig.ues[1].ulBufferBytes = 500;
+                rig.DispatchSubframe(sf, dlGrants, ulGrants10, true);
+            }
+            else if (sf == 20)
+            {
+                // 2b. chosenDlNb (0) < chosenUlNb (1): DL NB 1 reserved at sf=20, UL NB 0 at sf=24.
+                //     Buggy code overwrote startNarrowband=1 and collided with reserved DL NB 1.
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 1, 1, 20, 20);
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::UPLINK, 0, 1, 24, 24);
+                rig.ues[1].ulBufferBytes = 500;
+                rig.DispatchSubframe(sf, dlGrants, ulGrants20, true);
+                if (ulGrants20.size() == 1u)
+                {
+                    retxPid = ulGrants20[0].harqProcessId;
+                }
+            }
+            else if (sf == 26 && retxPid < 8)
+            {
+                // Mark process retxPid as NACKed so it enters RETX_REQUIRED for sf=30.
+                rig.ues[1].ulHarq->UpdateSubframe(sf);
+                rig.ues[1].ulHarq->ReceiveFeedback(retxPid, false);
+            }
+            else if (sf == 30)
+            {
+                // 2c. UL HARQ retransmission with DL NBs 0..2 reserved (chosenDlNb=3, chosenUlNb=0).
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 3, 30, 30);
+                rig.ues[1].ulBufferBytes = 0; // Only pending HARQ retx drives scheduling
+                rig.DispatchSubframe(sf, dlGrants, ulGrants30, true);
+            }
+        };
+
+        Simulator::Stop(MilliSeconds(40));
+        Simulator::Run();
+
+        // Check 2a: chosenDlNb = 2 (PRBs 13..18 skipping DC PRB 12 in 25 PRB), chosenUlNb = 0.
+        NS_TEST_EXPECT_MSG_EQ(ulGrants10.size(), 1u, "2a: UL grant scheduled at sf=10");
+        auto mpdcch10 = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 10, 10);
+        auto pusch14 = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 1, 14, 14);
+        NS_TEST_EXPECT_MSG_EQ(mpdcch10.size(), 1u, "2a: DL MPDCCH observed at sf=10");
+        NS_TEST_EXPECT_MSG_EQ(pusch14.size(), 1u, "2a: UL PUSCH observed at sf=14");
+        if (mpdcch10.size() == 1u)
+        {
+            AssertSignalOnNarrowband(mpdcch10[0], 2, 1, 6, 25, "2a UL-grant MPDCCH on DL NB 2");
+        }
+        if (pusch14.size() == 1u)
+        {
+            AssertSignalOnNarrowband(pusch14[0], 0, 1, 6, 25, "2a UL PUSCH on UL NB 0");
+        }
+
+        // Check 2b: chosenDlNb = 0 (avoiding reserved DL NB 1), chosenUlNb = 1 (avoiding UL NB 0).
+        NS_TEST_EXPECT_MSG_EQ(ulGrants20.size(), 1u, "2b: UL grant scheduled at sf=20");
+        auto mpdcch20 = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 20, 20);
+        auto pusch24 = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 1, 24, 24);
+        NS_TEST_EXPECT_MSG_EQ(mpdcch20.size(), 1u, "2b: DL MPDCCH observed at sf=20");
+        NS_TEST_EXPECT_MSG_EQ(pusch24.size(), 1u, "2b: UL PUSCH observed at sf=24");
+        if (mpdcch20.size() == 1u)
+        {
+            AssertSignalOnNarrowband(mpdcch20[0], 0, 1, 6, 25, "2b UL-grant MPDCCH on DL NB 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mpdcch20[0].dciGrantStartNb),
+                                  1u,
+                                  "2b: Attached UL DCI preserves PUSCH UL NB 1");
+        }
+        if (pusch24.size() == 1u)
+        {
+            AssertSignalOnNarrowband(pusch24[0], 1, 1, 6, 25, "2b UL PUSCH on UL NB 1");
+        }
+
+        // Check 2c: UL HARQ retx uses chosenDlNb = 3 (PRBs 19..24) and chosenUlNb = 0.
+        NS_TEST_EXPECT_MSG_EQ(ulGrants30.size(), 1u, "2c: UL HARQ retx grant scheduled at sf=30");
+        if (ulGrants30.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants30[0].harqProcessId),
+                                  static_cast<uint32_t>(retxPid),
+                                  "2c: Retx reused NACKed HARQ process");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants30[0].rv),
+                                  1u,
+                                  "2c: Retx redundancy version is 1");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants30[0].startNarrowband),
+                                  0u,
+                                  "2c: Retx UL PUSCH stays on UL NB 0");
+        }
+        auto mpdcch30 = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 30, 30);
+        auto pusch34 = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 1, 34, 34);
+        NS_TEST_EXPECT_MSG_EQ(mpdcch30.size(), 1u, "2c: Retx DL MPDCCH observed at sf=30");
+        NS_TEST_EXPECT_MSG_EQ(pusch34.size(), 1u, "2c: Retx UL PUSCH observed at sf=34");
+        if (mpdcch30.size() == 1u)
+        {
+            AssertSignalOnNarrowband(mpdcch30[0], 3, 1, 6, 25, "2c Retx UL-grant MPDCCH on NB 3");
+        }
+        if (pusch34.size() == 1u)
+        {
+            AssertSignalOnNarrowband(pusch34[0], 0, 1, 6, 25, "2c Retx UL PUSCH on UL NB 0");
+        }
+    }
+
+    /**
+     * @brief Verify multi-repetition frequency-hopped UL-grant MPDCCH hops from chosenDlNb
+     *        (including wrap-around modulo numNarrowbands) without colliding with concurrent DL,
+     *        while UL PUSCH hops from chosenUlNb.
+     */
+    void VerifyHoppedMultiRepetitionUlGrantMpdcch()
+    {
+        std::vector<CapturedSpectrumTx> dlTxs;
+        std::vector<CapturedSpectrumTx> ulTxs;
+        std::vector<EmtcSchedulingGrant> dlGrants10;
+        std::vector<EmtcSchedulingGrant> ulGrants10;
+        std::vector<EmtcSchedulingGrant> dlGrants40;
+        std::vector<EmtcSchedulingGrant> ulGrants40;
+
+        SchedPhyRig rig(CreateObject<EmtcRrScheduler>(), 25, &dlTxs, &ulTxs);
+        // 8 data reps -> 4 MPDCCH reps; hopInterval=2, hopOffset=1 across 4 narrowbands.
+        rig.AddUe(1, EmtcUeCategory::CAT_M1, 8, true, 2, 1);
+        rig.AddUe(2, EmtcUeCategory::CAT_M1, 8, true, 2, 1);
+
+        rig.onSubframeHook = [&](uint64_t sf) {
+            if (sf == 10)
+            {
+                // 3a. UE 1 DL MPDCCH hops {0, 0, 1, 1}; UE 2 UL MPDCCH must reserve chosenDlNb=1
+                //     and hop {1, 1, 2, 2} while UE 2 UL PUSCH hops {0, 0, 1, 1, 0, 0, 1, 1}.
+                rig.ues[1].dlBufferBytes = 500;
+                rig.ues[2].ulBufferBytes = 500;
+                rig.DispatchSubframe(sf, dlGrants10, ulGrants10, true);
+            }
+            else if (sf == 40)
+            {
+                // 3b. Wrap-around hopping: reserve DL NB 0 on sf 40..41 only (free on 42..43)
+                //     and DL NBs 1..2 on sf 40..43 -> only chosenDlNb=3 hopping {3, 3, 0, 0} fits.
+                rig.ues[1].dlBufferBytes = 0;
+                rig.ues[2].ulBufferBytes = 500;
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, 40, 41);
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 1, 2, 40, 43);
+                rig.DispatchSubframe(sf, dlGrants40, ulGrants40, true);
+            }
+        };
+
+        Simulator::Stop(MilliSeconds(60));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(dlGrants10.size(), 1u, "3a: UE 1 DL scheduled at sf=10");
+        NS_TEST_EXPECT_MSG_EQ(ulGrants10.size(), 1u, "3a: UE 2 UL scheduled at sf=10");
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                              0u,
+                              "3a/3b: Zero DL PRB collisions across all hopped MPDCCH/PDSCH reps");
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(ulTxs, true),
+                              0u,
+                              "3a/3b: Zero UL PRB collisions");
+
+        // Verify 3a: UE 1 MPDCCH {0, 0, 1, 1} vs UE 2 UL-grant MPDCCH {1, 1, 2, 2}.
+        auto ue1Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 10, 13);
+        auto ue2Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 10, 13);
+        auto ue2Pusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 17, 24);
+
+        NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch.size(), 4u, "3a: UE 1 has 4 hopped DL MPDCCH reps");
+        NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch.size(), 4u, "3a: UE 2 has 4 hopped UL-grant MPDCCH reps");
+        NS_TEST_EXPECT_MSG_EQ(ue2Pusch.size(), 8u, "3a: UE 2 has 8 hopped UL PUSCH reps");
+
+        const std::array<uint8_t, 4> ue1ExpNbs = {0, 0, 1, 1};
+        const std::array<uint8_t, 4> ue2MpdcchExpNbs = {1, 1, 2, 2};
+        const std::array<bool, 4> mpdcchExpHop = {false, false, true, false};
+
+        if (ue1Mpdcch.size() == 4u && ue2Mpdcch.size() == 4u)
+        {
+            for (std::size_t r = 0; r < 4; ++r)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch[r].txStartSf, 10u + r, "3a: UE1 MPDCCH sf");
+                NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch[r].txStartSf, 10u + r, "3a: UE2 MPDCCH sf");
+                AssertSignalOnNarrowband(ue1Mpdcch[r],
+                                         ue1ExpNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "3a UE1 MPDCCH rep " + std::to_string(r));
+                AssertSignalOnNarrowband(ue2Mpdcch[r],
+                                         ue2MpdcchExpNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "3a UE2 UL-grant MPDCCH rep " + std::to_string(r));
+                NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch[r].isHopSubframe,
+                                      mpdcchExpHop[r],
+                                      "3a: UE1 MPDCCH hop flag rep " << r);
+                NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch[r].isHopSubframe,
+                                      mpdcchExpHop[r],
+                                      "3a: UE2 MPDCCH hop flag rep " << r);
+            }
+        }
+
+        const std::array<uint8_t, 8> ue2PuschExpNbs = {0, 0, 1, 1, 0, 0, 1, 1};
+        const std::array<bool, 8> ue2PuschExpHop = {
+            false, false, true, false, true, false, true, false};
+        if (ue2Pusch.size() == 8u)
+        {
+            for (std::size_t r = 0; r < 8; ++r)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ue2Pusch[r].txStartSf, 17u + r, "3a: UE2 PUSCH sf");
+                AssertSignalOnNarrowband(ue2Pusch[r],
+                                         ue2PuschExpNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "3a UE2 UL PUSCH rep " + std::to_string(r));
+                NS_TEST_EXPECT_MSG_EQ(ue2Pusch[r].isHopSubframe,
+                                      ue2PuschExpHop[r],
+                                      "3a: UE2 PUSCH hop flag rep " << r);
+            }
+        }
+
+        // Verify 3b: wrap-around UL-grant MPDCCH {3, 3, 0, 0} while PUSCH stays on {0,0,1,1,...}.
+        NS_TEST_EXPECT_MSG_EQ(ulGrants40.size(), 1u, "3b: Wrap-around UL grant scheduled at sf=40");
+        auto wrapMpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 40, 43);
+        auto wrapPusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 47, 54);
+        NS_TEST_EXPECT_MSG_EQ(wrapMpdcch.size(), 4u, "3b: 4 wrap-around MPDCCH reps observed");
+        NS_TEST_EXPECT_MSG_EQ(wrapPusch.size(), 8u, "3b: 8 UL PUSCH reps observed");
+
+        const std::array<uint8_t, 4> wrapExpNbs = {3, 3, 0, 0};
+        if (wrapMpdcch.size() == 4u)
+        {
+            for (std::size_t r = 0; r < 4; ++r)
+            {
+                NS_TEST_EXPECT_MSG_EQ(wrapMpdcch[r].txStartSf, 40u + r, "3b: wrap MPDCCH sf");
+                AssertSignalOnNarrowband(wrapMpdcch[r],
+                                         wrapExpNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "3b wrap UL-grant MPDCCH rep " + std::to_string(r));
+                NS_TEST_EXPECT_MSG_EQ(wrapMpdcch[r].isHopSubframe,
+                                      mpdcchExpHop[r],
+                                      "3b: wrap MPDCCH hop flag rep " << r);
+            }
+        }
+        if (wrapPusch.size() == 8u)
+        {
+            for (std::size_t r = 0; r < 8; ++r)
+            {
+                AssertSignalOnNarrowband(wrapPusch[r],
+                                         ue2PuschExpNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "3b wrap UL PUSCH rep " + std::to_string(r));
+            }
+        }
+    }
+
+    /**
+     * @brief Verify Cat-M2 4-NB UL PUSCH allocations with high DL MPDCCH narrowbands in 10 MHz
+     *        (50 PRB, 8 NBs), including chosenDlNb > maxStartNb (NB 5 vs maxStartNb 4) and
+     *        concurrent Cat-M2 DL PDSCH (NB 0..3) + Cat-M2 UL-grant MPDCCH (NB 4).
+     */
+    void VerifyCatM2WidebandPuschWithHighDlMpdcchNb()
+    {
+        std::vector<CapturedSpectrumTx> dlTxs;
+        std::vector<CapturedSpectrumTx> ulTxs;
+        std::vector<EmtcSchedulingGrant> dlGrants;
+        std::vector<EmtcSchedulingGrant> ulGrants10;
+        std::vector<EmtcSchedulingGrant> dlGrants20;
+        std::vector<EmtcSchedulingGrant> ulGrants22;
+
+        SchedPhyRig rig(CreateObject<EmtcRrScheduler>(), 50, &dlTxs, &ulTxs);
+        rig.AddUe(1, EmtcUeCategory::CAT_M2, 1, false);
+        rig.AddUe(2, EmtcUeCategory::CAT_M2, 1, false);
+
+        rig.onSubframeHook = [&](uint64_t sf) {
+            if (sf == 10)
+            {
+                // 4a. Reserve DL NBs 0..4 (5 NBs) -> Cat-M2 UL chooses chosenDlNb=5 (> maxStartNb 4)
+                //     for 1-NB MPDCCH and chosenUlNb=0 (4 NBs: 0..3, 24 PRBs) for PUSCH.
+                rig.scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 5, 10, 10);
+                rig.ues[2].ulBufferBytes = 1000;
+                rig.DispatchSubframe(sf, dlGrants, ulGrants10, true);
+            }
+            else if (sf == 20)
+            {
+                // 4b. UE 1 Cat-M2 DL: MPDCCH at sf=20 on NB 0, PDSCH at sf=22 on NB 0..3 (PRB 1..24).
+                rig.ues[1].dlBufferBytes = 1000;
+                rig.ues[2].ulBufferBytes = 0;
+                rig.DispatchSubframe(sf, dlGrants20, ulGrants22, true);
+            }
+            else if (sf == 22)
+            {
+                // UE 2 Cat-M2 UL at sf=22 while UE 1 PDSCH occupies DL NB 0..3 -> chosenDlNb=4,
+                // chosenUlNb=0 (4 NBs: 0..3).
+                rig.ues[1].dlBufferBytes = 0;
+                rig.ues[2].ulBufferBytes = 1000;
+                rig.DispatchSubframe(sf, dlGrants, ulGrants22, true);
+            }
+        };
+
+        Simulator::Stop(MilliSeconds(35));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                              0u,
+                              "4a/4b: Zero DL PRB collisions in 10 MHz Cat-M2 cell");
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(ulTxs, true),
+                              0u,
+                              "4a/4b: Zero UL PRB collisions in 10 MHz Cat-M2 cell");
+
+        // Check 4a: chosenDlNb = 5 (PRBs 31..36), chosenUlNb = 0 (4 NBs, PRBs 1..24).
+        NS_TEST_EXPECT_MSG_EQ(ulGrants10.size(), 1u, "4a: Cat-M2 UL scheduled at sf=10");
+        if (ulGrants10.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants10[0].startNarrowband),
+                                  0u,
+                                  "4a: Cat-M2 UL PUSCH starts at UL NB 0");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants10[0].numNarrowbands),
+                                  4u,
+                                  "4a: Cat-M2 UL PUSCH spans 4 narrowbands");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants10[0].numPrbs),
+                                  24u,
+                                  "4a: Cat-M2 UL PUSCH spans 24 PRBs");
+        }
+        auto mpdcch10 = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 10, 10);
+        auto pusch14 = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 14, 14);
+        NS_TEST_EXPECT_MSG_EQ(mpdcch10.size(), 1u, "4a: Cat-M2 UL-grant MPDCCH observed sf=10");
+        NS_TEST_EXPECT_MSG_EQ(pusch14.size(), 1u, "4a: Cat-M2 UL PUSCH observed sf=14");
+        if (mpdcch10.size() == 1u)
+        {
+            AssertSignalOnNarrowband(mpdcch10[0], 5, 1, 6, 50, "4a Cat-M2 MPDCCH on DL NB 5");
+        }
+        if (pusch14.size() == 1u)
+        {
+            AssertSignalOnNarrowband(pusch14[0], 0, 4, 24, 50, "4a Cat-M2 PUSCH on UL NB 0..3");
+        }
+
+        // Check 4b: at sf=22, UE 1 PDSCH occupies DL NB 0..3 and UE 2 MPDCCH occupies DL NB 4.
+        NS_TEST_EXPECT_MSG_EQ(dlGrants20.size(), 1u, "4b: Cat-M2 DL scheduled at sf=20");
+        NS_TEST_EXPECT_MSG_EQ(ulGrants22.size(), 1u, "4b: Cat-M2 UL scheduled at sf=22");
+        auto ue1Pdsch22 = FilterSignals(dlTxs, EmtcSignalType::DL_PDSCH, 1, 22, 22);
+        auto ue2Mpdcch22 = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 22, 22);
+        auto ue2Pusch26 = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 26, 26);
+        NS_TEST_EXPECT_MSG_EQ(ue1Pdsch22.size(), 1u, "4b: UE 1 Cat-M2 PDSCH observed sf=22");
+        NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch22.size(), 1u, "4b: UE 2 Cat-M2 MPDCCH observed sf=22");
+        NS_TEST_EXPECT_MSG_EQ(ue2Pusch26.size(), 1u, "4b: UE 2 Cat-M2 PUSCH observed sf=26");
+        if (ue1Pdsch22.size() == 1u)
+        {
+            AssertSignalOnNarrowband(ue1Pdsch22[0], 0, 4, 24, 50, "4b UE1 PDSCH on DL NB 0..3");
+        }
+        if (ue2Mpdcch22.size() == 1u)
+        {
+            AssertSignalOnNarrowband(ue2Mpdcch22[0], 4, 1, 6, 50, "4b UE2 MPDCCH on DL NB 4");
+        }
+        if (ue2Pusch26.size() == 1u)
+        {
+            AssertSignalOnNarrowband(ue2Pusch26[0], 0, 4, 24, 50, "4b UE2 PUSCH on UL NB 0..3");
+        }
+    }
+
+    /**
+     * @brief Verify all scheduler subclasses (RR, PF, CE-Aware) and NTN K_offset scheduling
+     *        preserve reserved DL MPDCCH narrowbands without collision.
+     */
+    void VerifyAllSchedulersAndNtnKOffset()
+    {
+        const std::array<const char*, 3> typeIds = {"ns3::EmtcRrScheduler",
+                                                    "ns3::EmtcPfScheduler",
+                                                    "ns3::EmtcCeAwareScheduler"};
+
+        for (const char* schedType : typeIds)
+        {
+            std::vector<CapturedSpectrumTx> dlTxs;
+            std::vector<CapturedSpectrumTx> ulTxs;
+            std::vector<EmtcSchedulingGrant> dlGrants10;
+            std::vector<EmtcSchedulingGrant> ulGrants10;
+
+            ObjectFactory factory;
+            factory.SetTypeId(schedType);
+            SchedPhyRig rig(factory.Create<EmtcScheduler>(), 25, &dlTxs, &ulTxs);
+            rig.AddUe(1, EmtcUeCategory::CAT_M1, 1, false, 2, 1, 40);
+            rig.AddUe(2, EmtcUeCategory::CAT_M1, 1, false, 2, 1, 40);
+
+            rig.onSubframeHook = [&](uint64_t sf) {
+                if (sf == 10)
+                {
+                    rig.ues[1].dlBufferBytes = 500;
+                    rig.ues[2].ulBufferBytes = 500;
+                    rig.DispatchSubframe(sf, dlGrants10, ulGrants10, false);
+                }
+            };
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dlGrants10.size(),
+                                  1u,
+                                  "5: NTN DL scheduled at sf=10 with " << schedType);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants10.size(),
+                                  1u,
+                                  "5: NTN UL scheduled at sf=10 with " << schedType);
+            if (ulGrants10.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants10[0].dataStartAbsSf,
+                                      54u,
+                                      "5: NTN UL PUSCH scheduled at 10 + 4 + 40 = 54 with "
+                                          << schedType);
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants10[0].startNarrowband),
+                                      0u,
+                                      "5: NTN UL PUSCH keeps UL NB 0 with " << schedType);
+            }
+            NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                                  0u,
+                                  "5: Zero DL PRB collisions in NTN with " << schedType);
+
+            auto ue1Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 10, 10);
+            auto ue2Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 10, 10);
+            NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch.size(), 1u, "5: UE1 MPDCCH observed with " << schedType);
+            NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch.size(), 1u, "5: UE2 MPDCCH observed with " << schedType);
+            if (ue1Mpdcch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue1Mpdcch[0],
+                                         0,
+                                         1,
+                                         6,
+                                         25,
+                                         std::string("5 UE1 MPDCCH ") + schedType);
+            }
+            if (ue2Mpdcch.size() == 1u)
+            {
+                AssertSignalOnNarrowband(ue2Mpdcch[0],
+                                         1,
+                                         1,
+                                         6,
+                                         25,
+                                         std::string("5 UE2 UL-grant MPDCCH ") + schedType);
+            }
+        }
+    }
+
+    /**
+     * @brief Verify end-to-end EmtcEnbMac -> EmtcEnbPhy -> EmtcUePhy -> EmtcUeMac -> EmtcRlc
+     *        delivery with concurrent DL and UL grants in the same subframe, zero DL self-collision,
+     *        UL-grant MPDCCH hopping on reserved DL NBs, and UL PUSCH hopping on allocated UL NBs.
+     */
+    void VerifyEndToEndMacPhyZeroDlSelfCollision()
+    {
+        struct MacPhyE2eRig
+        {
+            const double kDlFreqHz{1.8e9};     ///< Downlink carrier frequency (Hz)
+            const double kUlFreqHz{1.71e9};    ///< Uplink carrier frequency (Hz)
+            const uint16_t kSystemPrbs{25};    ///< 5 MHz carrier (4 narrowbands)
+            const uint16_t kCellId{1};         ///< Serving cell ID
+            const double kPathlossDb{110.0};   ///< Deterministic channel pathloss (dB)
+
+            Ptr<Node> enbNode;                   ///< eNB node
+            Ptr<Node> ue1Node;                   ///< UE 1 node (DL traffic)
+            Ptr<Node> ue2Node;                   ///< UE 2 node (UL traffic)
+            Ptr<MultiModelSpectrumChannel> dlCh; ///< Downlink spectrum channel
+            Ptr<MultiModelSpectrumChannel> ulCh; ///< Uplink spectrum channel
+            Ptr<EmtcSpectrumPhy> enbDlSpec;      ///< eNB DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> enbUlSpec;      ///< eNB UL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> dlProbeSpec;    ///< Passive DL spectrum probe
+            Ptr<EmtcSpectrumPhy> ulProbeSpec;    ///< Passive UL spectrum probe
+            Ptr<EmtcSpectrumPhy> ue1DlSpec;      ///< UE 1 DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ue1UlSpec;      ///< UE 1 UL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ue2DlSpec;      ///< UE 2 DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ue2UlSpec;      ///< UE 2 UL SpectrumPhy
+            Ptr<EmtcEnbPhy> enbPhy;              ///< eNB PHY under test
+            Ptr<EmtcEnbMac> enbMac;              ///< eNB MAC under test
+            Ptr<EmtcUePhy> ue1Phy;               ///< UE 1 PHY
+            Ptr<EmtcUeMac> ue1Mac;               ///< UE 1 MAC
+            Ptr<EmtcUePhy> ue2Phy;               ///< UE 2 PHY
+            Ptr<EmtcUeMac> ue2Mac;               ///< UE 2 MAC
+            Ptr<EmtcHarqEntity> ue1DlHarq;       ///< UE 1 DL HARQ entity
+            Ptr<EmtcHarqEntity> ue2DlHarq;       ///< UE 2 DL HARQ entity
+            Ptr<EmtcRlc> enbUe1DlRlc;            ///< eNB-side DL RLC for UE 1
+            Ptr<EmtcRlc> enbUe1UlRlc;            ///< eNB-side UL RLC for UE 1
+            Ptr<EmtcRlc> enbUe2DlRlc;            ///< eNB-side DL RLC for UE 2
+            Ptr<EmtcRlc> enbUe2UlRlc;            ///< eNB-side UL RLC for UE 2
+            Ptr<EmtcRlc> ue1DlRlc;               ///< UE 1 DL RLC
+            Ptr<EmtcRlc> ue1UlRlc;               ///< UE 1 UL RLC
+            Ptr<EmtcRlc> ue2DlRlc;               ///< UE 2 DL RLC
+            Ptr<EmtcRlc> ue2UlRlc;               ///< UE 2 UL RLC
+
+            /**
+             * @brief Construct a 1-eNB, 2-UE full MAC+PHY+RLC stack with passive DL/UL probes.
+             *
+             * @param dlOut Captured DL spectrum transmissions.
+             * @param ulOut Captured UL spectrum transmissions.
+             * @param ue1DlRxOut Delivered DL SDU sizes at UE 1 RLC.
+             * @param enbUe2UlRxOut Delivered UL SDU sizes at eNB RLC for UE 2.
+             */
+            MacPhyE2eRig(std::vector<CapturedSpectrumTx>* dlOut,
+                         std::vector<CapturedSpectrumTx>* ulOut,
+                         std::vector<uint32_t>* ue1DlRxOut,
+                         std::vector<uint32_t>* enbUe2UlRxOut)
+            {
+                enbNode = CreateObject<Node>();
+                ue1Node = CreateObject<Node>();
+                ue2Node = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                pos->Add(Vector(120.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNode);
+                mob.Install(ue1Node);
+                mob.Install(ue2Node);
+
+                auto makeChannel = [lossDb = kPathlossDb]() {
+                    auto ch = CreateObject<MultiModelSpectrumChannel>();
+                    auto loss = CreateObject<FixedRssLossModel>();
+                    loss->SetAttribute("Rss", DoubleValue(-lossDb));
+                    ch->AddPropagationLossModel(loss);
+                    return ch;
+                };
+                dlCh = makeChannel();
+                ulCh = makeChannel();
+
+                auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    return spec;
+                };
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ue1Mob = ue1Node->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ue2Mob = ue2Node->GetObject<MobilityModel>();
+
+                enbDlSpec = makeSpec(enbMob, dlCh);
+                enbUlSpec = makeSpec(enbMob, ulCh);
+                dlProbeSpec = makeSpec(ue1Mob, dlCh);
+                dlProbeSpec->ConfigureSpectrum(kDlFreqHz, kSystemPrbs, 7.0);
+                ulProbeSpec = makeSpec(enbMob, ulCh);
+                ulProbeSpec->ConfigureSpectrum(kUlFreqHz, kSystemPrbs, 5.0);
+                ue1DlSpec = makeSpec(ue1Mob, dlCh);
+                ue1UlSpec = makeSpec(ue1Mob, ulCh);
+                ue2DlSpec = makeSpec(ue2Mob, dlCh);
+                ue2UlSpec = makeSpec(ue2Mob, ulCh);
+
+                enbPhy = CreateObject<EmtcEnbPhy>();
+                enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+                enbPhy->SetCellId(kCellId);
+                enbPhy->SetTxPowerDbm(43.0);
+                enbPhy->SetNoiseFigureDb(5.0);
+                enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+                enbPhy->GetErrorModel()->AssignStreams(600);
+
+                enbUe1DlRlc = CreateObject<EmtcRlc>();
+                enbUe1UlRlc = CreateObject<EmtcRlc>();
+                enbUe2DlRlc = CreateObject<EmtcRlc>();
+                enbUe2UlRlc = CreateObject<EmtcRlc>();
+                ue1DlRlc = CreateObject<EmtcRlc>();
+                ue1UlRlc = CreateObject<EmtcRlc>();
+                ue2DlRlc = CreateObject<EmtcRlc>();
+                ue2UlRlc = CreateObject<EmtcRlc>();
+
+                enbMac = CreateObject<EmtcEnbMac>();
+                enbMac->SetScheduler(CreateObject<EmtcRrScheduler>());
+                enbMac->SetPhy(enbPhy);
+                enbMac->RegisterUe(1,
+                                   1001,
+                                   EmtcUeCategory::CAT_M1,
+                                   EmtcDuplexMode::HD_FDD,
+                                   EmtcCeMode::CE_MODE_A,
+                                   EmtcCeLevel::CE_LEVEL_0,
+                                   enbUe1DlRlc,
+                                   enbUe1UlRlc);
+                enbMac->RegisterUe(2,
+                                   1002,
+                                   EmtcUeCategory::CAT_M1,
+                                   EmtcDuplexMode::HD_FDD,
+                                   EmtcCeMode::CE_MODE_A,
+                                   EmtcCeLevel::CE_LEVEL_0,
+                                   enbUe2DlRlc,
+                                   enbUe2UlRlc);
+                enbMac->SetUeLinkAdaptationOverride(1, 5, 4);
+                enbMac->SetUeLinkAdaptationOverride(2, 5, 4);
+                enbMac->SetUeFrequencyHopping(1, true, 1, 1);
+                enbMac->SetUeFrequencyHopping(2, true, 1, 1);
+                // Hold UE 2 UL grant until t=10.5 ms so UE 1 DL and UE 2 UL fire together at sf=11.
+                enbMac->SetUeUlSyncStatus(2, false);
+
+                auto initUe = [&](Ptr<EmtcUePhy>& phy,
+                                  Ptr<EmtcUeMac>& mac,
+                                  Ptr<EmtcHarqEntity>& harq,
+                                  Ptr<EmtcSpectrumPhy> dlS,
+                                  Ptr<EmtcSpectrumPhy> ulS,
+                                  Ptr<EmtcRlc> dlR,
+                                  Ptr<EmtcRlc> ulR,
+                                  uint16_t rnti,
+                                  uint64_t imsi,
+                                  int64_t stream) {
+                    phy = CreateObject<EmtcUePhy>();
+                    phy->SetSpectrumPhys(dlS, ulS);
+                    phy->SetCellId(kCellId);
+                    phy->SetImsi(imsi);
+                    phy->SetRnti(rnti);
+                    phy->SetUeCategory(EmtcUeCategory::CAT_M1);
+                    phy->SetDuplexMode(EmtcDuplexMode::HD_FDD);
+                    phy->SetTxPowerDbm(23.0);
+                    phy->SetNoiseFigureDb(7.0);
+                    phy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                    phy->SetServingEnbMobility(enbMob);
+                    phy->GetErrorModel()->AssignStreams(stream);
+
+                    harq = CreateObject<EmtcHarqEntity>();
+                    harq->Configure(8, 3, true);
+
+                    mac = CreateObject<EmtcUeMac>();
+                    mac->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                    mac->SetPhy(phy);
+                    mac->SetRlcs(dlR, ulR);
+                    mac->SetDlHarqEntity(harq);
+                    mac->SetImsi(imsi);
+                    mac->AssignStreams(stream + 10);
+                    mac->SetConnected(rnti, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                };
+
+                initUe(ue1Phy,
+                       ue1Mac,
+                       ue1DlHarq,
+                       ue1DlSpec,
+                       ue1UlSpec,
+                       ue1DlRlc,
+                       ue1UlRlc,
+                       1,
+                       1001,
+                       610);
+                initUe(ue2Phy,
+                       ue2Mac,
+                       ue2DlHarq,
+                       ue2DlSpec,
+                       ue2UlSpec,
+                       ue2DlRlc,
+                       ue2UlRlc,
+                       2,
+                       1002,
+                       630);
+
+                dlProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedSpectrumTx>* out,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double /*rawSinr*/,
+                        double /*rxPowerDbm*/) {
+                        if (out && params)
+                        {
+                            out->push_back(CaptureSignal(params));
+                        }
+                    },
+                    dlOut));
+
+                ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedSpectrumTx>* out,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double /*rawSinr*/,
+                        double /*rxPowerDbm*/) {
+                        if (out && params)
+                        {
+                            out->push_back(CaptureSignal(params));
+                        }
+                    },
+                    ulOut));
+
+                ue1DlRlc->SetRxSduCallback(MakeBoundCallback(
+                    +[](std::vector<uint32_t>* out, Ptr<Packet> p) {
+                        if (out && p)
+                        {
+                            out->push_back(p->GetSize());
+                        }
+                    },
+                    ue1DlRxOut));
+
+                enbUe2UlRlc->SetRxSduCallback(MakeBoundCallback(
+                    +[](std::vector<uint32_t>* out, Ptr<Packet> p) {
+                        if (out && p)
+                        {
+                            out->push_back(p->GetSize());
+                        }
+                    },
+                    enbUe2UlRxOut));
+
+                dlCh->AddRx(dlProbeSpec);
+                dlCh->AddRx(ue1DlSpec);
+                dlCh->AddRx(ue2DlSpec);
+                ulCh->AddRx(ulProbeSpec);
+                ulCh->AddRx(enbUlSpec);
+
+                enbPhy->Initialize();
+                ue1Phy->Initialize();
+                ue2Phy->Initialize();
+            }
+
+            /**
+             * @brief Dispose all MAC/PHY/RLC/channel objects and destroy Simulator state.
+             */
+            ~MacPhyE2eRig()
+            {
+                if (dlProbeSpec)
+                {
+                    dlProbeSpec->SetRxEndCallback(
+                        MakeNullCallback<void,
+                                         Ptr<const EmtcSpectrumSignalParameters>,
+                                         double,
+                                         double>());
+                }
+                if (ulProbeSpec)
+                {
+                    ulProbeSpec->SetRxEndCallback(
+                        MakeNullCallback<void,
+                                         Ptr<const EmtcSpectrumSignalParameters>,
+                                         double,
+                                         double>());
+                }
+                if (ue1DlRlc)
+                {
+                    ue1DlRlc->SetRxSduCallback(MakeNullCallback<void, Ptr<Packet>>());
+                }
+                if (enbUe2UlRlc)
+                {
+                    enbUe2UlRlc->SetRxSduCallback(MakeNullCallback<void, Ptr<Packet>>());
+                }
+
+                for (auto* obj : {static_cast<Object*>(PeekPointer(ue1Mac)),
+                                  static_cast<Object*>(PeekPointer(ue2Mac)),
+                                  static_cast<Object*>(PeekPointer(enbMac)),
+                                  static_cast<Object*>(PeekPointer(ue1Phy)),
+                                  static_cast<Object*>(PeekPointer(ue2Phy)),
+                                  static_cast<Object*>(PeekPointer(enbPhy)),
+                                  static_cast<Object*>(PeekPointer(ue1DlHarq)),
+                                  static_cast<Object*>(PeekPointer(ue2DlHarq)),
+                                  static_cast<Object*>(PeekPointer(enbUe1DlRlc)),
+                                  static_cast<Object*>(PeekPointer(enbUe1UlRlc)),
+                                  static_cast<Object*>(PeekPointer(enbUe2DlRlc)),
+                                  static_cast<Object*>(PeekPointer(enbUe2UlRlc)),
+                                  static_cast<Object*>(PeekPointer(ue1DlRlc)),
+                                  static_cast<Object*>(PeekPointer(ue1UlRlc)),
+                                  static_cast<Object*>(PeekPointer(ue2DlRlc)),
+                                  static_cast<Object*>(PeekPointer(ue2UlRlc)),
+                                  static_cast<Object*>(PeekPointer(dlProbeSpec)),
+                                  static_cast<Object*>(PeekPointer(ulProbeSpec)),
+                                  static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                  static_cast<Object*>(PeekPointer(enbUlSpec)),
+                                  static_cast<Object*>(PeekPointer(ue1DlSpec)),
+                                  static_cast<Object*>(PeekPointer(ue1UlSpec)),
+                                  static_cast<Object*>(PeekPointer(ue2DlSpec)),
+                                  static_cast<Object*>(PeekPointer(ue2UlSpec)),
+                                  static_cast<Object*>(PeekPointer(dlCh)),
+                                  static_cast<Object*>(PeekPointer(ulCh))})
+                {
+                    if (obj)
+                    {
+                        obj->Dispose();
+                    }
+                }
+
+                ue1Mac = nullptr;
+                ue2Mac = nullptr;
+                enbMac = nullptr;
+                ue1Phy = nullptr;
+                ue2Phy = nullptr;
+                enbPhy = nullptr;
+                ue1DlHarq = nullptr;
+                ue2DlHarq = nullptr;
+                enbUe1DlRlc = nullptr;
+                enbUe1UlRlc = nullptr;
+                enbUe2DlRlc = nullptr;
+                enbUe2UlRlc = nullptr;
+                ue1DlRlc = nullptr;
+                ue1UlRlc = nullptr;
+                ue2DlRlc = nullptr;
+                ue2UlRlc = nullptr;
+                dlProbeSpec = nullptr;
+                ulProbeSpec = nullptr;
+                enbDlSpec = nullptr;
+                enbUlSpec = nullptr;
+                ue1DlSpec = nullptr;
+                ue1UlSpec = nullptr;
+                ue2DlSpec = nullptr;
+                ue2UlSpec = nullptr;
+                dlCh = nullptr;
+                ulCh = nullptr;
+                enbNode = nullptr;
+                ue1Node = nullptr;
+                ue2Node = nullptr;
+                Simulator::Destroy();
+            }
+
+            MacPhyE2eRig(const MacPhyE2eRig&) = delete;
+            MacPhyE2eRig& operator=(const MacPhyE2eRig&) = delete;
+        };
+
+        std::vector<CapturedSpectrumTx> dlTxs;
+        std::vector<CapturedSpectrumTx> ulTxs;
+        std::vector<uint32_t> ue1DlRxSizes;
+        std::vector<uint32_t> enbUe2UlRxSizes;
+
+        MacPhyE2eRig rig(&dlTxs, &ulTxs, &ue1DlRxSizes, &enbUe2UlRxSizes);
+
+        // At t=8.2 ms: UE 2 enqueues 40 B UL SDU and sends BSR (TX [8.2, 9.2), HD-FDD clear by 10.2).
+        Simulator::Schedule(MilliSeconds(8) + MicroSeconds(200), [&]() {
+            rig.ue2UlRlc->EnqueueSdu(Create<Packet>(40));
+            rig.ue2Mac->NotifyUlDataQueued();
+        });
+
+        // At t=10.5 ms: enqueue 40 B DL SDU for UE 1 and release UE 2 UL sync so sf=11 schedules both.
+        Simulator::Schedule(MilliSeconds(10) + MicroSeconds(500), [&]() {
+            rig.enbUe1DlRlc->EnqueueSdu(Create<Packet>(40));
+            rig.enbMac->SetUeUlSyncStatus(2, true);
+        });
+
+        Simulator::Stop(MilliSeconds(35));
+        Simulator::Run();
+
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(dlTxs, true),
+                              0u,
+                              "6: Full MAC+PHY stack must have zero DL PRB self-collisions");
+        NS_TEST_EXPECT_MSG_EQ(CountPrbCollisions(ulTxs, true),
+                              0u,
+                              "6: Full MAC+PHY stack must have zero UL PRB collisions");
+
+        // At sf=11..12: UE 1 DL MPDCCH hops {0, 1}; UE 2 UL-grant MPDCCH hops {1, 2}.
+        auto ue1Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 1, 11, 12);
+        auto ue2Mpdcch = FilterSignals(dlTxs, EmtcSignalType::DL_MPDCCH, 2, 11, 12);
+        auto ue2Pusch = FilterSignals(ulTxs, EmtcSignalType::UL_PUSCH, 2, 16, 19);
+
+        NS_TEST_EXPECT_MSG_EQ(ue1Mpdcch.size(), 2u, "6: UE 1 DL MPDCCH sent at sf=11..12");
+        NS_TEST_EXPECT_MSG_EQ(ue2Mpdcch.size(), 2u, "6: UE 2 UL-grant MPDCCH sent at sf=11..12");
+        NS_TEST_EXPECT_MSG_EQ(ue2Pusch.size(), 4u, "6: UE 2 UL PUSCH sent at sf=16..19");
+
+        if (ue1Mpdcch.size() == 2u && ue2Mpdcch.size() == 2u)
+        {
+            AssertSignalOnNarrowband(ue1Mpdcch[0], 0, 1, 6, 25, "6 UE1 DL MPDCCH sf=11");
+            AssertSignalOnNarrowband(ue1Mpdcch[1], 1, 1, 6, 25, "6 UE1 DL MPDCCH sf=12");
+            AssertSignalOnNarrowband(ue2Mpdcch[0], 1, 1, 6, 25, "6 UE2 UL-grant MPDCCH sf=11");
+            AssertSignalOnNarrowband(ue2Mpdcch[1], 2, 1, 6, 25, "6 UE2 UL-grant MPDCCH sf=12");
+        }
+
+        const std::array<uint8_t, 4> expPuschNbs = {0, 1, 0, 1};
+        if (ue2Pusch.size() == 4u)
+        {
+            for (std::size_t r = 0; r < 4; ++r)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ue2Pusch[r].txStartSf, 16u + r, "6: UE2 PUSCH sf");
+                AssertSignalOnNarrowband(ue2Pusch[r],
+                                         expPuschNbs[r],
+                                         1,
+                                         6,
+                                         25,
+                                         "6 UE2 UL PUSCH rep " + std::to_string(r));
+            }
+        }
+
+        // End-to-end RLC delivery confirms both UE 1 DL and UE 2 UL succeeded cleanly.
+        NS_TEST_EXPECT_MSG_EQ(ue1DlRxSizes.size(), 1u, "6: UE 1 received 1 DL RLC SDU");
+        NS_TEST_EXPECT_MSG_EQ(enbUe2UlRxSizes.size(), 1u, "6: eNB received 1 UL RLC SDU from UE 2");
+        if (ue1DlRxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(ue1DlRxSizes[0], 40u, "6: UE 1 DL SDU payload is 40 bytes");
+        }
+        if (enbUe2UlRxSizes.size() == 1u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(enbUe2UlRxSizes[0], 40u, "6: UE 2 UL SDU payload is 40 bytes");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rig.ue1Phy->GetHdFddConflictDropCount(),
+                              0u,
+                              "6: UE 1 had zero HD-FDD conflict drops");
+        NS_TEST_EXPECT_MSG_EQ(rig.ue2Phy->GetHdFddConflictDropCount(),
+                              0u,
+                              "6: UE 2 had zero HD-FDD conflict drops");
+    }
+
+    void DoRun() override
+    {
+        VerifySameSubframeDlAndUlNoCollision();
+        VerifyAsymmetricDlUlReservationsAndRetx();
+        VerifyHoppedMultiRepetitionUlGrantMpdcch();
+        VerifyCatM2WidebandPuschWithHighDlMpdcchNb();
+        VerifyAllSchedulersAndNtnKOffset();
+        VerifyEndToEndMacPhyZeroDlSelfCollision();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -3148,6 +4822,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcTnEndToEndUdpAndSchedulerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcHdFddGuardAndUlDelaySlipTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcFdFddSimultaneousDlUlSchedulerTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcUlGrantMpdcchNarrowbandTestCase(), TestCase::Duration::QUICK);
     }
 };
 
