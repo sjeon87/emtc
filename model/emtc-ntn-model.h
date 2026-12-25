@@ -101,19 +101,42 @@ class EmtcNtnModel : public Object
                                         double maxCellRadiusMeters = 50000.0) const;
 
     /**
-     * @brief Compute GNSS-assisted UE Timing Advance and Doppler pre-compensation.
-     * @param linkState Instantaneous true link geometry/Doppler.
+     * @brief Compute deterministic planned UE Timing Advance (seconds) from SIB31 ephemeris,
+     *        UE GNSS position, and closed-loop N_TA (excluding random GNSS noise).
+     * @param sib31 Active SIB31 broadcast received by the UE.
+     * @param elapsedSinceSyncSec Elapsed seconds since SIB31 ephemerisEpoch.
+     * @param ueMobility Ground UE MobilityModel for GNSS position (optional; falls back to
+     *                   sib31.referencePointEcef if null).
+     * @param closedLoopTaUs Accumulated closed-loop TA adjustment N_TA in microseconds
+     *                       (3GPP TS 36.213 Sec. 4.2.3; 0 for PRACH Msg1).
+     * @return Planned UE Timing Advance in seconds (>= 0).
+     */
+    double ComputePlannedUeTaSec(const EmtcNtnSib31Config& sib31,
+                                 double elapsedSinceSyncSec = 0.0,
+                                 Ptr<const MobilityModel> ueMobility = nullptr,
+                                 double closedLoopTaUs = 0.0) const;
+
+    /**
+     * @brief Compute GNSS-assisted UE Timing Advance and Doppler pre-compensation using SIB31
+     *        ephemeris (satPositionEcef, satVelocityEcef, commonTaSec) and closed-loop N_TA.
+     * @param linkState Instantaneous true link geometry/Doppler (physical channel truth).
      * @param sib31 Active SIB31 broadcast received by the UE.
      * @param carrierFreqHz Carrier frequency in Hz.
-     * @param elapsedSinceSyncSec Elapsed seconds since last DL/ephemeris re-synchronization.
+     * @param elapsedSinceSyncSec Elapsed seconds since SIB31 ephemerisEpoch.
      * @param continuousUlTxSec Continuous UL transmission time since last re-sync gap (s).
-     * @return EmtcNtnPrecompResult with applied pre-compensation and residual offsets.
+     * @param ueMobility Ground UE MobilityModel for GNSS position/velocity (optional; falls back
+     *                   to sib31.referencePointEcef with zero velocity if null).
+     * @param closedLoopTaUs Accumulated closed-loop TA adjustment N_TA in microseconds
+     *                       (3GPP TS 36.213 Sec. 4.2.3; 0 for PRACH Msg1).
+     * @return EmtcNtnPrecompResult with applied pre-compensation and residual offsets at eNB.
      */
     EmtcNtnPrecompResult ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
                                                   const EmtcNtnSib31Config& sib31,
                                                   double carrierFreqHz,
                                                   double elapsedSinceSyncSec = 0.0,
-                                                  double continuousUlTxSec = 0.0) const;
+                                                  double continuousUlTxSec = 0.0,
+                                                  Ptr<const MobilityModel> ueMobility = nullptr,
+                                                  double closedLoopTaUs = 0.0) const;
 
     /**
      * @brief Compute recommended K_offset (in ms) ensuring causal UL scheduling and HARQ timing.

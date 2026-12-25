@@ -1979,6 +1979,1424 @@ class EmtcNtnT317T318AndOtaSib31ReacqTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Rel-17 NTN and TS 36.331 SIB31 alignment for:
+ *        (1) UE-specific K_offset sign (K_offset = max(0, K_cell_offset - K_UE_offset)),
+ *        (2) closed-loop Timing Advance (m_closedLoopTaUs) application on UL PUSCH/PUCCH, and
+ *        (3) SIB31 ephemeris (satPositionEcef, satVelocityEcef, commonTaSec) usage instead of
+ *            bypassing via live m_servingEnbMobility oracle.
+ */
+class EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase : public TestCase
+{
+  public:
+    EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase()
+        : TestCase("eMTC NTN K_offset sign (K_cell - K_UE), closed-loop TA, and SIB31 ephemeris")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured MPDCCH DCI grant emitted on the DL spectrum channel.
+     */
+    struct CapturedGrant
+    {
+        Time txTime;               ///< Transmission timestamp on DL spectrum channel
+        EmtcSchedulingGrant grant; ///< Decoded DL or UL scheduling grant
+    };
+
+    /**
+     * @brief Captured UL signal pre-compensation and residual offsets.
+     */
+    struct CapturedUlSig
+    {
+        EmtcSignalType signalType{EmtcSignalType::UL_PUSCH}; ///< UL physical channel type
+        uint64_t logicalSubframe{0};                         ///< Scheduled eNB-reference subframe
+        double appliedPrecompFreqHz{0.0};                    ///< Applied Doppler pre-comp (Hz)
+        double residualFreqOffsetHz{0.0};                    ///< Residual frequency offset (Hz)
+        double residualTimingOffsetUs{0.0};                  ///< Residual timing offset (us)
+    };
+
+    /**
+     * @brief Captured eNB UL PUSCH decode metrics from UlPhyRx trace.
+     */
+    struct CapturedUlRx
+    {
+        uint16_t rnti{0};      ///< UE C-RNTI
+        uint8_t mcs{0};        ///< Scheduled MCS index
+        double sinrDb{0.0};    ///< Effective SINR at eNB receiver (dB)
+        double bler{0.0};      ///< Computed BLER at eNB receiver
+        bool decodedOk{false}; ///< True if transport block decoded cleanly
+    };
+
+    /**
+     * @brief Aggregated results for a simultaneous PRACH, PUCCH, and PUSCH probe run.
+     */
+    struct UlTripletRunResult
+    {
+        double trueDopplerHz{0.0};           ///< True physical service-link Doppler (Hz)
+        EmtcNtnPrecompResult lastPrecomp;    ///< UE PHY GetLastPrecompResult() after PUSCH
+        std::optional<CapturedUlSig> pusch;  ///< Captured UL_PUSCH signal metrics
+        std::optional<CapturedUlSig> pucch;  ///< Captured UL_PUCCH signal metrics
+        std::optional<CapturedUlSig> prach;  ///< Captured UL_PRACH signal metrics
+        std::optional<CapturedUlRx> puschRx; ///< Captured eNB UL_PUSCH decode metrics
+    };
+
+    /**
+     * @brief Build a deterministic Cat-M1 CE Mode A single-rep UL PUSCH grant (MCS 7).
+     *
+     * @param rnti Target UE C-RNTI.
+     * @param targetSf Target eNB arrival subframe index.
+     * @param harqId Distinct HARQ process ID (0..7) to avoid cross-probe soft combining.
+     * @return Populated EmtcSchedulingGrant.
+     */
+    static EmtcSchedulingGrant MakeProbeUlGrant(uint16_t rnti, uint64_t targetSf, uint8_t harqId)
+    {
+        EmtcSchedulingGrant g;
+        g.rnti = rnti;
+        g.direction = EmtcDirection::UPLINK;
+        g.ceMode = EmtcCeMode::CE_MODE_A;
+        g.harqProcessId = harqId;
+        g.ndi = true;
+        g.mcs = 7;
+        g.tbsBytes = EmtcCommon::GetTbsBytes(7,
+                                             EMTC_PRBS_PER_NARROWBAND,
+                                             EmtcUeCategory::CAT_M1,
+                                             EmtcCeMode::CE_MODE_A,
+                                             EmtcDirection::UPLINK);
+        g.startNarrowband = 0;
+        g.numNarrowbands = 1;
+        g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+        g.dataRepetitions = 1;
+        g.dataStartAbsSf = targetSf;
+        g.dataEndAbsSf = targetSf;
+        g.kOffsetMs = 20;
+        return g;
+    }
+
+    /**
+     * @brief Verify TS 36.213 K_offset = max(0, K_cell_offset - K_UE_offset) for DL and UL grants,
+     *        including zero clamping and dynamic updates via EmtcEnbMac::SetUeKOffsetMs().
+     */
+    void VerifyUeKOffsetSign()
+    {
+        uint16_t kCellOffsetMs = 0;
+        uint16_t rnti1 = 0;
+        uint16_t rnti2 = 0;
+        uint16_t rnti3 = 0;
+        uint16_t kUe2 = 10;
+        uint16_t kUe3 = 0;
+        uint16_t kUe1Updated = 12;
+        std::vector<CapturedGrant> dlDciGrants;
+        std::vector<CapturedGrant> ulDciGrants;
+        uint64_t ue2NonCausalDrops = 999;
+        uint64_t ue3NonCausalDrops = 0;
+        uint32_t ue2UlRxPackets = 0;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(3);
+
+            // Static zenith LEO-600 Transparent (~10 ms RTT) with 20 ms margin -> kCellOffset ~ 31 ms.
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetKOffsetMarginMs(20);
+            ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+            ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+            helper->SetEnbAntennaGainDbi(38.0);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(8, 3, true);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 710);
+            helper->AssignStreams(ueDevs, 720);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ue1 = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ue2 = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(1));
+            Ptr<EmtcUeNetDevice> ue3 = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(2));
+
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            kCellOffsetMs = satDev->GetPhy()->GetSib31Config().kCellOffsetMs;
+            kUe3 = static_cast<uint16_t>(kCellOffsetMs + 10);
+
+            rnti1 = ue1->GetRrc()->GetRnti();
+            rnti2 = ue2->GetRrc()->GetRnti();
+            rnti3 = ue3->GetRrc()->GetRnti();
+
+            for (Ptr<EmtcUeNetDevice> u : {ue1, ue2, ue3})
+            {
+                u->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                satDev->GetMac()->SetUeLinkAdaptationOverride(u->GetRrc()->GetRnti(), 0, 1);
+            }
+
+            // UE 1: default K_UE_offset = 0; UE 2: subtract 10 ms; UE 3: exceed K_cell (clamp 0).
+            satDev->GetMac()->SetUeKOffsetMs(rnti2, kUe2);
+            satDev->GetMac()->SetUeKOffsetMs(rnti3, kUe3);
+
+            satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                +[](uint16_t targetRnti, uint32_t* count, Ptr<Packet> /*pkt*/, uint16_t rnti) {
+                    if (rnti == targetRnti)
+                    {
+                        ++(*count);
+                    }
+                },
+                rnti2,
+                &ue2UlRxPackets));
+
+            helper->GetDlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedGrant>* dlOut,
+                        std::vector<CapturedGrant>* ulOut,
+                        Ptr<SpectrumSignalParameters> p) {
+                        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (!sig || sig->signalType != EmtcSignalType::DL_MPDCCH)
+                        {
+                            return;
+                        }
+                        for (const auto& msg : sig->ctrlMsgList)
+                        {
+                            if (!msg)
+                            {
+                                continue;
+                            }
+                            if (msg->GetMessageType() ==
+                                EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                            {
+                                auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                                if (dci)
+                                {
+                                    dlOut->push_back(CapturedGrant{Simulator::Now(), dci->grant});
+                                }
+                            }
+                            else if (msg->GetMessageType() ==
+                                     EmtcControlMessage::MessageType::MPDCCH_UL_DCI)
+                            {
+                                auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                                if (dci)
+                                {
+                                    ulOut->push_back(CapturedGrant{Simulator::Now(), dci->grant});
+                                }
+                            }
+                        }
+                    },
+                    &dlDciGrants,
+                    &ulDciGrants));
+
+            // Phase 1: DL grants at t=50 ms, UL grants via BSR at t=120 ms for all 3 UEs.
+            Simulator::Schedule(MilliSeconds(50), [satDev, rnti1, rnti2, rnti3]() {
+                satDev->GetRrc()->SendDlDataToRnti(rnti1, Create<Packet>(15));
+                satDev->GetRrc()->SendDlDataToRnti(rnti2, Create<Packet>(15));
+                satDev->GetRrc()->SendDlDataToRnti(rnti3, Create<Packet>(15));
+            });
+            Simulator::Schedule(MilliSeconds(120), [ue1, ue2, ue3]() {
+                ue1->GetRrc()->SendUlData(Create<Packet>(15));
+                ue2->GetRrc()->SendUlData(Create<Packet>(15));
+                ue3->GetRrc()->SendUlData(Create<Packet>(15));
+            });
+
+            // Phase 2: Dynamically update UE 1 K_UE_offset from 0 to 12 ms at t=220 ms.
+            Simulator::Schedule(MilliSeconds(220), [satDev, rnti1, kUe1Updated]() {
+                satDev->GetMac()->SetUeKOffsetMs(rnti1, kUe1Updated);
+            });
+            Simulator::Schedule(MilliSeconds(230), [satDev, rnti1]() {
+                satDev->GetRrc()->SendDlDataToRnti(rnti1, Create<Packet>(15));
+            });
+            Simulator::Schedule(MilliSeconds(260), [ue1]() {
+                ue1->GetRrc()->SendUlData(Create<Packet>(15));
+            });
+
+            Simulator::Stop(MilliSeconds(350));
+            Simulator::Run();
+
+            ue2NonCausalDrops = ue2->GetPhy()->GetNonCausalDropCount();
+            ue3NonCausalDrops = ue3->GetPhy()->GetNonCausalDropCount();
+        }
+
+        NS_TEST_ASSERT_MSG_GT_OR_EQ(kCellOffsetMs,
+                                    25u,
+                                    "SIB31 K_cell_offset with 20 ms margin must be >= 25 ms");
+
+        const uint16_t expectedUe1Phase1 = kCellOffsetMs;
+        const uint16_t expectedUe1Phase2 = static_cast<uint16_t>(kCellOffsetMs - kUe1Updated);
+        const uint16_t expectedUe2 = static_cast<uint16_t>(kCellOffsetMs - kUe2);
+        const uint16_t expectedUe3 = 0;
+
+        auto findGrant = [](const std::vector<CapturedGrant>& grants,
+                            uint16_t rnti,
+                            Time minTime,
+                            Time maxTime) -> std::optional<EmtcSchedulingGrant> {
+            for (const auto& cg : grants)
+            {
+                if (cg.grant.rnti == rnti && cg.txTime >= minTime && cg.txTime < maxTime)
+                {
+                    return cg.grant;
+                }
+            }
+            return std::nullopt;
+        };
+
+        // UE 1 phase 1 (K_UE_offset = 0 -> K_offset = K_cell_offset).
+        auto ue1Dl1 = findGrant(dlDciGrants, rnti1, MilliSeconds(40), MilliSeconds(200));
+        auto ue1Ul1 = findGrant(ulDciGrants, rnti1, MilliSeconds(110), MilliSeconds(200));
+        NS_TEST_ASSERT_MSG_EQ(ue1Dl1.has_value(), true, "UE1 phase-1 DL DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(ue1Ul1.has_value(), true, "UE1 phase-1 UL DCI must be scheduled");
+        NS_TEST_EXPECT_MSG_EQ(ue1Dl1->kOffsetMs,
+                              expectedUe1Phase1,
+                              "UE1 (K_UE=0) DL K_offset must equal K_cell_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue1Dl1->harqFeedbackAbsSf,
+                              ue1Dl1->dataEndAbsSf + 4 + expectedUe1Phase1,
+                              "UE1 (K_UE=0) DL HARQ-ACK timing must use K_cell_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue1Ul1->kOffsetMs,
+                              expectedUe1Phase1,
+                              "UE1 (K_UE=0) UL K_offset must equal K_cell_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue1Ul1->dataStartAbsSf,
+                              ue1Ul1->mpdcchEndAbsSf + 4 + expectedUe1Phase1,
+                              "UE1 (K_UE=0) UL PUSCH timing must use K_cell_offset");
+
+        // UE 2 (K_UE_offset = 10 -> K_offset = K_cell_offset - 10, still causal).
+        auto ue2Dl = findGrant(dlDciGrants, rnti2, MilliSeconds(40), MilliSeconds(200));
+        auto ue2Ul = findGrant(ulDciGrants, rnti2, MilliSeconds(110), MilliSeconds(200));
+        NS_TEST_ASSERT_MSG_EQ(ue2Dl.has_value(), true, "UE2 DL DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(ue2Ul.has_value(), true, "UE2 UL DCI must be scheduled");
+        NS_TEST_EXPECT_MSG_EQ(ue2Dl->kOffsetMs,
+                              expectedUe2,
+                              "TS 36.213: DL K_offset must equal K_cell_offset - K_UE_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue2Dl->harqFeedbackAbsSf,
+                              ue2Dl->dataEndAbsSf + 4 + expectedUe2,
+                              "TS 36.213: DL HARQ-ACK timing must subtract K_UE_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue2Ul->kOffsetMs,
+                              expectedUe2,
+                              "TS 36.213: UL K_offset must equal K_cell_offset - K_UE_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue2Ul->dataStartAbsSf,
+                              ue2Ul->mpdcchEndAbsSf + 4 + expectedUe2,
+                              "TS 36.213: UL PUSCH timing must subtract K_UE_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue2NonCausalDrops,
+                              0u,
+                              "UE2 reduced K_offset (> RTT) must remain causally transmittable");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ue2UlRxPackets,
+                                    1u,
+                                    "UE2 UL packet with reduced K_offset must be received at eNB");
+
+        // UE 3 (K_UE_offset = K_cell_offset + 10 -> clamped to 0, no unsigned underflow).
+        auto ue3Dl = findGrant(dlDciGrants, rnti3, MilliSeconds(40), MilliSeconds(200));
+        auto ue3Ul = findGrant(ulDciGrants, rnti3, MilliSeconds(110), MilliSeconds(200));
+        NS_TEST_ASSERT_MSG_EQ(ue3Dl.has_value(), true, "UE3 DL DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(ue3Ul.has_value(), true, "UE3 UL DCI must be scheduled");
+        NS_TEST_EXPECT_MSG_EQ(ue3Dl->kOffsetMs,
+                              expectedUe3,
+                              "DL K_offset must clamp to 0 when K_UE_offset > K_cell_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue3Dl->harqFeedbackAbsSf,
+                              ue3Dl->dataEndAbsSf + 4,
+                              "Clamped K_offset=0 DL HARQ-ACK must land at dataEnd + 4");
+        NS_TEST_EXPECT_MSG_EQ(ue3Ul->kOffsetMs,
+                              expectedUe3,
+                              "UL K_offset must clamp to 0 when K_UE_offset > K_cell_offset");
+        NS_TEST_EXPECT_MSG_EQ(ue3Ul->dataStartAbsSf,
+                              ue3Ul->mpdcchEndAbsSf + 4,
+                              "Clamped K_offset=0 UL PUSCH must land at mpdcchEnd + 4");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ue3NonCausalDrops,
+            1u,
+            "Clamped K_offset=0 (< 10 ms LEO RTT) must trigger non-causal drop at UE3 PHY");
+
+        // UE 1 phase 2 (dynamic update to K_UE_offset = 12 -> K_offset = K_cell_offset - 12).
+        auto ue1Dl2 = findGrant(dlDciGrants, rnti1, MilliSeconds(225), MilliSeconds(350));
+        auto ue1Ul2 = findGrant(ulDciGrants, rnti1, MilliSeconds(255), MilliSeconds(350));
+        NS_TEST_ASSERT_MSG_EQ(ue1Dl2.has_value(), true, "UE1 phase-2 DL DCI must be scheduled");
+        NS_TEST_ASSERT_MSG_EQ(ue1Ul2.has_value(), true, "UE1 phase-2 UL DCI must be scheduled");
+        NS_TEST_EXPECT_MSG_EQ(ue1Dl2->kOffsetMs,
+                              expectedUe1Phase2,
+                              "Dynamic SetUeKOffsetMs must subtract K_UE_offset on DL grants");
+        NS_TEST_EXPECT_MSG_EQ(ue1Dl2->harqFeedbackAbsSf,
+                              ue1Dl2->dataEndAbsSf + 4 + expectedUe1Phase2,
+                              "Dynamic SetUeKOffsetMs DL HARQ-ACK must use K_cell - K_UE");
+        NS_TEST_EXPECT_MSG_EQ(ue1Ul2->kOffsetMs,
+                              expectedUe1Phase2,
+                              "Dynamic SetUeKOffsetMs must subtract K_UE_offset on UL grants");
+        NS_TEST_EXPECT_MSG_EQ(ue1Ul2->dataStartAbsSf,
+                              ue1Ul2->mpdcchEndAbsSf + 4 + expectedUe1Phase2,
+                              "Dynamic SetUeKOffsetMs UL PUSCH must use K_cell - K_UE");
+    }
+
+    /**
+     * @brief Part 2A: Verify SendTaCommand(+40 us) takes effect after K_mac (not before),
+     *        shifts UL PUSCH and PUCCH residualTimingOffsetUs by 40 us to break eNB decoding,
+     *        and a cancelling SendTaCommand(-40 us) restores 0 us timing and clean UL decoding.
+     */
+    void VerifyTaCommandDegradesAndRecoversAlignedLink()
+    {
+        std::vector<CapturedUlSig> ulSigs;
+        std::vector<CapturedUlRx> ulRxs;
+        uint64_t appliedBeforeKmac = 999;
+        uint64_t appliedAfterPlus40 = 0;
+        uint64_t appliedAfterMinus40 = 0;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            // Static zenith LEO-600 Transparent: service ~2 ms + feeder 3 ms = 5 ms, K_mac = 6 ms.
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetPreCompensationEnabled(true);
+            ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+            ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+            helper->SetEnbAntennaGainDbi(38.0);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 730);
+            helper->AssignStreams(ueDevs, 740);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlSig>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (sig && (sig->signalType == EmtcSignalType::UL_PUSCH ||
+                                    sig->signalType == EmtcSignalType::UL_PUCCH))
+                        {
+                            out->push_back(CapturedUlSig{sig->signalType,
+                                                         sig->logicalSubframe,
+                                                         sig->appliedPrecompFreqHz,
+                                                         sig->residualFreqOffsetHz,
+                                                         sig->residualTimingOffsetUs});
+                        }
+                    },
+                    &ulSigs));
+
+            satDev->GetPhy()->TraceConnectWithoutContext(
+                "UlPhyRx",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlRx>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t rxRnti,
+                        uint8_t mcs,
+                        uint16_t /*reps*/,
+                        double sinrDb,
+                        double bler,
+                        bool ok) {
+                        out->push_back(CapturedUlRx{rxRnti, mcs, sinrDb, bler, ok});
+                    },
+                    &ulRxs));
+
+            auto sendProbes = [ueDev, rnti](uint64_t puschSf, uint64_t pucchSf, uint8_t harqId) {
+                EmtcSchedulingGrant g = MakeProbeUlGrant(rnti, puschSf, harqId);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                ueDev->GetPhy()->SendUlData(g, burst);
+                if (pucchSf > 0)
+                {
+                    auto cqi = Create<EmtcCqiReportMessage>();
+                    cqi->rnti = rnti;
+                    ueDev->GetPhy()->SendUlControl(cqi, pucchSf, 1, EmtcCeMode::CE_MODE_A);
+                }
+            };
+
+            // Stage A0 (t=30 ms): Baseline aligned link (m_closedLoopTaUs = 0).
+            Simulator::Schedule(MilliSeconds(30), [sendProbes]() { sendProbes(60, 65, 0); });
+
+            // Stage A1 (t=100.1 ms): SendTaCommand(+40 us); activationAbsSf = 100 + 6 + 6 = 112 ms.
+            Simulator::Schedule(MilliSeconds(100) + MicroSeconds(100),
+                                [satDev, rnti]() { satDev->GetMac()->SendTaCommand(rnti, 40.0); });
+
+            // Pre-activation probe at t=108 ms (after DL RX at ~106 ms, before K_mac activation).
+            Simulator::Schedule(MilliSeconds(108), [&]() {
+                appliedBeforeKmac = ueDev->GetMac()->GetAppliedTaCommands();
+                sendProbes(135, 0, 1);
+            });
+
+            // Post-activation probe at t=140 ms (m_closedLoopTaUs = +40 us -> exceeds CP & half symbol).
+            Simulator::Schedule(MilliSeconds(140), [&]() {
+                appliedAfterPlus40 = ueDev->GetMac()->GetAppliedTaCommands();
+                sendProbes(170, 175, 2);
+            });
+
+            // Stage A2 (t=200.1 ms): Send cancelling TA command (-40 us); activation at ~212 ms.
+            Simulator::Schedule(MilliSeconds(200) + MicroSeconds(100),
+                                [satDev, rnti]() { satDev->GetMac()->SendTaCommand(rnti, -40.0); });
+
+            // Recovery probe at t=240 ms (cumulative m_closedLoopTaUs = 0 us).
+            Simulator::Schedule(MilliSeconds(240), [&]() {
+                appliedAfterMinus40 = ueDev->GetMac()->GetAppliedTaCommands();
+                sendProbes(270, 275, 3);
+            });
+
+            Simulator::Stop(MilliSeconds(310));
+            Simulator::Run();
+        }
+
+        auto findSig = [&](EmtcSignalType type, uint64_t sf) -> std::optional<CapturedUlSig> {
+            for (const auto& s : ulSigs)
+            {
+                if (s.signalType == type && s.logicalSubframe == sf)
+                {
+                    return s;
+                }
+            }
+            return std::nullopt;
+        };
+
+        NS_TEST_EXPECT_MSG_EQ(appliedBeforeKmac,
+                              0u,
+                              "TA command must not activate before K_mac + 6 ms");
+        NS_TEST_EXPECT_MSG_EQ(appliedAfterPlus40,
+                              1u,
+                              "First TA command (+40 us) must activate after K_mac + 6 ms");
+        NS_TEST_EXPECT_MSG_EQ(appliedAfterMinus40,
+                              2u,
+                              "Second TA command (-40 us) must activate after K_mac + 6 ms");
+
+        auto pusch0 = findSig(EmtcSignalType::UL_PUSCH, 60);
+        auto pucch0 = findSig(EmtcSignalType::UL_PUCCH, 65);
+        auto puschPre = findSig(EmtcSignalType::UL_PUSCH, 135);
+        auto pusch40 = findSig(EmtcSignalType::UL_PUSCH, 170);
+        auto pucch40 = findSig(EmtcSignalType::UL_PUCCH, 175);
+        auto puschRec = findSig(EmtcSignalType::UL_PUSCH, 270);
+        auto pucchRec = findSig(EmtcSignalType::UL_PUCCH, 275);
+
+        NS_TEST_ASSERT_MSG_EQ(pusch0.has_value(), true, "Baseline PUSCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(pucch0.has_value(), true, "Baseline PUCCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(puschPre.has_value(), true, "Pre-K_mac PUSCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(pusch40.has_value(), true, "Post-+40us PUSCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(pucch40.has_value(), true, "Post-+40us PUCCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(puschRec.has_value(), true, "Recovered PUSCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(pucchRec.has_value(), true, "Recovered PUCCH signal captured");
+        NS_TEST_ASSERT_MSG_EQ(ulRxs.size(), 4u, "Expected 4 eNB UL PUSCH decode evaluations");
+
+        // Stage A0: Baseline 0 us residual.
+        NS_TEST_EXPECT_MSG_LT(std::abs(pusch0->residualTimingOffsetUs),
+                              0.5,
+                              "Baseline PUSCH residual timing must be ~0 us");
+        NS_TEST_EXPECT_MSG_LT(std::abs(pucch0->residualTimingOffsetUs),
+                              0.5,
+                              "Baseline PUCCH residual timing must be ~0 us");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[0].decodedOk, true, "Baseline UL PUSCH must decode");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[0].bler, 0.01, "Baseline UL PUSCH BLER < 0.01");
+        const double cleanSinrDb = ulRxs[0].sinrDb;
+        NS_TEST_EXPECT_MSG_GT(cleanSinrDb, 10.0, "Baseline UL PUSCH clean SINR > 10 dB");
+
+        // Pre-K_mac: TA command not yet applied.
+        NS_TEST_EXPECT_MSG_LT(std::abs(puschPre->residualTimingOffsetUs),
+                              0.5,
+                              "Pre-K_mac PUSCH must still have ~0 us residual timing");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[1].decodedOk, true, "Pre-K_mac UL PUSCH must still decode");
+
+        // Stage A1: +40 us closed-loop TA applied -> 40 us residual timing & ISI failure.
+        NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(pusch40->residualTimingOffsetUs),
+                                  40.0,
+                                  1.0,
+                                  "Applied +40 us closed-loop TA must shift PUSCH residual timing");
+        NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(pucch40->residualTimingOffsetUs),
+                                  40.0,
+                                  1.0,
+                                  "Applied +40 us closed-loop TA must shift PUCCH residual timing");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[2].sinrDb,
+                              cleanSinrDb - 20.0,
+                              "+40 us closed-loop TA mismatch must collapse eNB UL SINR via ISI");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[2].bler, 0.99, "+40 us TA mismatch UL BLER > 0.99");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[2].decodedOk, false, "+40 us TA mismatch must fail UL decode");
+
+        // Stage A2: -40 us cancels +40 us -> back to 0 us residual timing and clean decode.
+        NS_TEST_EXPECT_MSG_LT(std::abs(puschRec->residualTimingOffsetUs),
+                              0.5,
+                              "Cancelling -40 us TA must restore PUSCH residual timing to ~0 us");
+        NS_TEST_EXPECT_MSG_LT(std::abs(pucchRec->residualTimingOffsetUs),
+                              0.5,
+                              "Cancelling -40 us TA must restore PUCCH residual timing to ~0 us");
+        NS_TEST_EXPECT_MSG_EQ_TOL(ulRxs[3].sinrDb,
+                                  cleanSinrDb,
+                                  0.5,
+                                  "Cancelling -40 us TA must restore clean eNB UL SINR");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[3].bler, 0.01, "Recovered UL PUSCH BLER < 0.01");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[3].decodedOk, true, "Recovered UL PUSCH must decode");
+    }
+
+    /**
+     * @brief Part B: Verify TS 36.213 Sec. 4.2.3 closed-loop TA sign convention:
+     *        When open-loop SIB31 TA underestimates true RTT by +30.02 us (UL arrives late),
+     *        a positive TA command (+30.02 us, advance UL TX) cancels the error to ~0 us and
+     *        recovers UL decoding, whereas a negative net TA (-30.02 us) doubles the error.
+     */
+    void VerifyClosedLoopTaSignCancelsLateArrival()
+    {
+        const double expectedLateUs = (2.0 * 4500.0 / EMTC_SPEED_OF_LIGHT_MPS) * 1e6;
+        std::vector<CapturedUlSig> ulSigs;
+        std::vector<CapturedUlRx> ulRxs;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<Node> closerVirtualSat = CreateObject<Node>();
+
+            // True satellite at 600 km zenith; virtual closer SIB31 ephemeris at 595.5 km (-4500 m).
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallLeoSatelliteMobility(closerVirtualSat,
+                                                       595.5,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::REGENERATIVE,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetPreCompensationEnabled(true);
+            ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+            ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+            helper->SetEnbAntennaGainDbi(38.0);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 750);
+            helper->AssignStreams(ueDevs, 760);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlSig>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (sig && sig->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            out->push_back(CapturedUlSig{sig->signalType,
+                                                         sig->logicalSubframe,
+                                                         sig->appliedPrecompFreqHz,
+                                                         sig->residualFreqOffsetHz,
+                                                         sig->residualTimingOffsetUs});
+                        }
+                    },
+                    &ulSigs));
+
+            satDev->GetPhy()->TraceConnectWithoutContext(
+                "UlPhyRx",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlRx>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t rxRnti,
+                        uint8_t mcs,
+                        uint16_t /*reps*/,
+                        double sinrDb,
+                        double bler,
+                        bool ok) {
+                        out->push_back(CapturedUlRx{rxRnti, mcs, sinrDb, bler, ok});
+                    },
+                    &ulRxs));
+
+            auto sendPusch = [ueDev, rnti](uint64_t targetSf, uint8_t harqId) {
+                EmtcSchedulingGrant g = MakeProbeUlGrant(rnti, targetSf, harqId);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                ueDev->GetPhy()->SendUlData(g, burst);
+            };
+
+            // At t=20 ms (after t=0 initial SIB31 RX), install SIB31 built from 595.5 km sat
+            // so UE open-loop TA underestimates true RTT by +30.02 us (UL arrives 30.02 us late).
+            Simulator::Schedule(MilliSeconds(20), [ntn, closerVirtualSat, ueNodes, ueDev]() {
+                EmtcNtnSib31Config offsetSib31 = ntn->BuildSib31Config(
+                    closerVirtualSat->GetObject<MobilityModel>(),
+                    EmtcNtnModel::GetEcefPosition(ueNodes.Get(0)->GetObject<MobilityModel>()),
+                    2.0e9);
+                ueDev->GetPhy()->ApplySib31Config(offsetSib31);
+            });
+
+            // Stage B1 (t=30 ms): m_closedLoopTaUs = 0 -> ~30.02 us late arrival -> decode fails.
+            Simulator::Schedule(MilliSeconds(30), [sendPusch]() { sendPusch(60, 0); });
+
+            // Stage B2 (t=80.1 ms): Positive TA (+30.02 us) advances UL TX -> cancels late arrival.
+            Simulator::Schedule(MilliSeconds(80) + MicroSeconds(100),
+                                [satDev, rnti, expectedLateUs]() {
+                                    satDev->GetMac()->SendTaCommand(rnti, expectedLateUs);
+                                });
+            Simulator::Schedule(MilliSeconds(110), [sendPusch]() { sendPusch(140, 1); });
+
+            // Stage B3 (t=160.1 ms): Negative TA (-60.04 us, net -30.02 us) delays UL TX further.
+            Simulator::Schedule(MilliSeconds(160) + MicroSeconds(100),
+                                [satDev, rnti, expectedLateUs]() {
+                                    satDev->GetMac()->SendTaCommand(rnti, -2.0 * expectedLateUs);
+                                });
+            Simulator::Schedule(MilliSeconds(190), [sendPusch]() { sendPusch(220, 2); });
+
+            Simulator::Stop(MilliSeconds(260));
+            Simulator::Run();
+        }
+
+        NS_TEST_ASSERT_MSG_EQ(ulSigs.size(), 3u, "Expected 3 PUSCH probe transmissions");
+        NS_TEST_ASSERT_MSG_EQ(ulRxs.size(), 3u, "Expected 3 eNB UL PUSCH decode evaluations");
+
+        // Stage B1: Uncorrected +30.02 us open-loop underestimate -> ISI collapse.
+        NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulSigs[0].residualTimingOffsetUs),
+                                  expectedLateUs,
+                                  0.5,
+                                  "Stage B1: 4.5 km closer SIB31 must leave ~30.02 us residual TA");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[0].decodedOk,
+                              false,
+                              "Stage B1: 30.02 us late arrival must fail UL PUSCH decode");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[0].bler, 0.99, "Stage B1: 30.02 us residual TA BLER > 0.99");
+
+        // Stage B2: Positive closed-loop TA (+30.02 us) advances TX and cancels late arrival.
+        NS_TEST_EXPECT_MSG_LT(
+            std::abs(ulSigs[1].residualTimingOffsetUs),
+            0.5,
+            "Stage B2: Positive +30.02 us TA command must cancel late arrival to ~0 us");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[1].decodedOk,
+                              true,
+                              "Stage B2: Positive TA correction must recover UL PUSCH decoding");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[1].bler, 0.01, "Stage B2: Corrected UL PUSCH BLER < 0.01");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[1].sinrDb,
+                              ulRxs[0].sinrDb + 15.0,
+                              "Stage B2: Positive TA correction must improve UL SINR by > 15 dB");
+
+        // Stage B3: Net negative closed-loop TA (-30.02 us) doubles the late arrival to ~60.04 us.
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            std::abs(ulSigs[2].residualTimingOffsetUs),
+            2.0 * expectedLateUs,
+            1.0,
+            "Stage B3: Negative net TA (-30.02 us) must double residual timing error to ~60.04 us");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[2].decodedOk,
+                              false,
+                              "Stage B3: Wrong-sign negative TA must fail UL PUSCH decode");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[2].bler, 0.99, "Stage B3: Doubled timing error BLER > 0.99");
+    }
+
+    /**
+     * @brief Part 3A: Verify perturbing ONLY m_sib31.satVelocityEcef at dt=0 (while live satellite
+     *        mobility is unchanged) shifts appliedPrecompFreqHz and residualFreqOffsetHz across
+     *        UL_PUSCH, UL_PUCCH, and UL_PRACH and collapses eNB UL decoding via OFDM ICI.
+     */
+    void VerifyVelocityEphemerisUsedAcrossUlChannels()
+    {
+        constexpr double kUlFreqHz = 1.98e9;
+        constexpr double kDeltaVRadMps = 1500.0;
+        const double expectedDeltaFreqHz =
+            (kDeltaVRadMps / EMTC_SPEED_OF_LIGHT_MPS) * kUlFreqHz;
+
+        auto runCase = [&](bool perturbVelocity) -> UlTripletRunResult {
+            UlTripletRunResult res;
+            std::vector<CapturedUlSig> sigs;
+            std::vector<CapturedUlRx> rxs;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+
+                // Moving off-zenith LEO-600 (argOfLat=6 deg) -> strong true Doppler > 15 kHz.
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           6.0,
+                                                           true);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                Ptr<EmtcNtnModel> ntn =
+                    ntnHelper->ConfigureNtnSystem(helper,
+                                                  EmtcNtnScenario::NTN_RURAL,
+                                                  EmtcNtnOrbitType::LEO_600,
+                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                  2.0e9,
+                                                  kUlFreqHz,
+                                                  25,
+                                                  false);
+                ntn->SetPreCompensationEnabled(true);
+                ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+                ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+                ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+                helper->SetEnbAntennaGainDbi(38.0);
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 770);
+                helper->AssignStreams(ueDevs, 780);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+                helper->GetUlChannel()->TraceConnectWithoutContext(
+                    "TxSigParams",
+                    MakeBoundCallback(
+                        +[](std::vector<CapturedUlSig>* out, Ptr<SpectrumSignalParameters> p) {
+                            auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                            if (sig)
+                            {
+                                out->push_back(CapturedUlSig{sig->signalType,
+                                                             sig->logicalSubframe,
+                                                             sig->appliedPrecompFreqHz,
+                                                             sig->residualFreqOffsetHz,
+                                                             sig->residualTimingOffsetUs});
+                            }
+                        },
+                        &sigs));
+
+                satDev->GetPhy()->TraceConnectWithoutContext(
+                    "UlPhyRx",
+                    MakeBoundCallback(
+                        +[](std::vector<CapturedUlRx>* out,
+                            uint16_t /*cellId*/,
+                            uint16_t rxRnti,
+                            uint8_t mcs,
+                            uint16_t /*reps*/,
+                            double sinrDb,
+                            double bler,
+                            bool ok) {
+                            out->push_back(CapturedUlRx{rxRnti, mcs, sinrDb, bler, ok});
+                        },
+                        &rxs));
+
+                Simulator::Schedule(MilliSeconds(20), [&]() {
+                    Ptr<MobilityModel> satMob = satNodes.Get(0)->GetObject<MobilityModel>();
+                    Ptr<MobilityModel> ueMob = ueNodes.Get(0)->GetObject<MobilityModel>();
+                    Vector satPos = EmtcNtnModel::GetEcefPosition(satMob);
+                    Vector uePos = EmtcNtnModel::GetEcefPosition(ueMob);
+                    Vector rel = satPos - uePos;
+                    double dist = rel.GetLength();
+                    Vector losUnit(rel.x / dist, rel.y / dist, rel.z / dist);
+
+                    EmtcNtnLinkState trueLink = ntn->ComputeLinkState(satMob, ueMob, kUlFreqHz);
+                    res.trueDopplerHz = trueLink.dopplerShiftHz;
+
+                    EmtcNtnSib31Config sib31 = ntn->BuildSib31Config(satMob, uePos, 2.0e9);
+                    if (perturbVelocity)
+                    {
+                        // Perturb ONLY SIB31 satellite velocity along LOS while live satMob is fixed.
+                        sib31.satVelocityEcef = sib31.satVelocityEcef + (losUnit * kDeltaVRadMps);
+                    }
+                    ueDev->GetPhy()->ApplySib31Config(sib31);
+
+                    // Transmit PRACH, PUCCH, and PUSCH at dt = 0.
+                    auto prach = Create<EmtcRachPreambleMessage>();
+                    prach->imsi = ueDev->GetImsi();
+                    prach->preambleId = 5;
+                    prach->startAbsSf = 20;
+                    prach->repetitions = 1;
+                    ueDev->GetPhy()->SendPrachPreamble(prach, 0);
+
+                    auto cqi = Create<EmtcCqiReportMessage>();
+                    cqi->rnti = rnti;
+                    ueDev->GetPhy()->SendUlControl(cqi, 48, 1, EmtcCeMode::CE_MODE_A);
+
+                    EmtcSchedulingGrant g = MakeProbeUlGrant(rnti, 45, 0);
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    ueDev->GetPhy()->SendUlData(g, burst);
+                    res.lastPrecomp = ueDev->GetPhy()->GetLastPrecompResult();
+                });
+
+                Simulator::Stop(MilliSeconds(80));
+                Simulator::Run();
+            }
+
+            for (const auto& s : sigs)
+            {
+                if (s.signalType == EmtcSignalType::UL_PUSCH && s.logicalSubframe == 45)
+                {
+                    res.pusch = s;
+                }
+                else if (s.signalType == EmtcSignalType::UL_PUCCH && s.logicalSubframe == 48)
+                {
+                    res.pucch = s;
+                }
+                else if (s.signalType == EmtcSignalType::UL_PRACH && s.logicalSubframe == 20)
+                {
+                    res.prach = s;
+                }
+            }
+            if (!rxs.empty())
+            {
+                res.puschRx = rxs.front();
+            }
+            return res;
+        };
+
+        UlTripletRunResult accurate = runCase(false);
+        UlTripletRunResult perturbed = runCase(true);
+
+        NS_TEST_ASSERT_MSG_GT(std::abs(accurate.trueDopplerHz),
+                              15000.0,
+                              "Moving off-zenith LEO-600 must exhibit > 15 kHz true Doppler");
+        NS_TEST_ASSERT_MSG_EQ(accurate.pusch.has_value(), true, "Accurate PUSCH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.pucch.has_value(), true, "Accurate PUCCH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.prach.has_value(), true, "Accurate PRACH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.puschRx.has_value(), true, "Accurate PUSCH RX captured");
+
+        NS_TEST_ASSERT_MSG_EQ(perturbed.pusch.has_value(), true, "Perturbed PUSCH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.pucch.has_value(), true, "Perturbed PUCCH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.prach.has_value(), true, "Perturbed PRACH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.puschRx.has_value(), true, "Perturbed PUSCH RX captured");
+
+        // Accurate SIB31 at dt=0: pre-compensation cancels true LEO Doppler across all UL channels.
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.pusch->residualFreqOffsetHz),
+                              25.0,
+                              "Accurate SIB31 PUSCH residual CFO must be < 25 Hz");
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.pucch->residualFreqOffsetHz),
+                              25.0,
+                              "Accurate SIB31 PUCCH residual CFO must be < 25 Hz");
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.prach->residualFreqOffsetHz),
+                              25.0,
+                              "Accurate SIB31 PRACH residual CFO must be < 25 Hz");
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.pusch->appliedPrecompFreqHz + accurate.trueDopplerHz),
+                              50.0,
+                              "Accurate SIB31 precomp Doppler must cancel true LEO Doppler");
+        NS_TEST_EXPECT_MSG_EQ(accurate.puschRx->decodedOk,
+                              true,
+                              "Accurate SIB31 UL PUSCH must decode cleanly");
+        NS_TEST_EXPECT_MSG_LT(accurate.puschRx->bler, 0.01, "Accurate SIB31 UL PUSCH BLER < 0.01");
+
+        // Perturbed sib31.satVelocityEcef (+1500 m/s radial -> ~9907 Hz Doppler error):
+        // Must shift precomp & residual CFO across PUSCH, PUCCH, and PRACH (no live oracle!).
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            std::abs(perturbed.pusch->residualFreqOffsetHz),
+            expectedDeltaFreqHz,
+            100.0,
+            "PUSCH must derive Doppler pre-comp from SIB31 satVelocityEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            std::abs(perturbed.pucch->residualFreqOffsetHz),
+            expectedDeltaFreqHz,
+            100.0,
+            "PUCCH must derive Doppler pre-comp from SIB31 satVelocityEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            std::abs(perturbed.prach->residualFreqOffsetHz),
+            expectedDeltaFreqHz,
+            100.0,
+            "PRACH must derive Doppler pre-comp from SIB31 satVelocityEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            perturbed.pusch->appliedPrecompFreqHz - accurate.pusch->appliedPrecompFreqHz,
+            expectedDeltaFreqHz,
+            100.0,
+            "PUSCH appliedPrecompFreqHz must track SIB31 satVelocityEcef change");
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            std::abs(perturbed.lastPrecomp.residualFreqOffsetHz),
+            expectedDeltaFreqHz,
+            100.0,
+            "GetLastPrecompResult() must reflect SIB31 satVelocityEcef residual CFO");
+        NS_TEST_EXPECT_MSG_LT(perturbed.puschRx->sinrDb,
+                              accurate.puschRx->sinrDb - 20.0,
+                              "~9.9 kHz SIB31 velocity error must collapse UL SINR via OFDM ICI");
+        NS_TEST_EXPECT_MSG_GT(perturbed.puschRx->bler,
+                              0.99,
+                              "~9.9 kHz SIB31 velocity error BLER > 0.99");
+        NS_TEST_EXPECT_MSG_EQ(perturbed.puschRx->decodedOk,
+                              false,
+                              "~9.9 kHz SIB31 velocity error must fail UL PUSCH decoding");
+    }
+
+    /**
+     * @brief Part B: Verify perturbing ONLY m_sib31.satPositionEcef for an off-reference-point UE
+     *        (keeping commonTaSec, referencePointEcef, and live satMobility unchanged) produces
+     *        a large residual timing error across UL_PUSCH, UL_PUCCH, and UL_PRACH and fails UL
+     *        decoding, proving satPositionEcef is actively used for UE-specific TA.
+     */
+    void VerifyPositionEphemerisUsedForOffRefUe()
+    {
+        double singleRangeDiffUs = 0.0;
+
+        auto runCase = [&](bool perturbPosition) -> UlTripletRunResult {
+            UlTripletRunResult res;
+            std::vector<CapturedUlSig> sigs;
+            std::vector<CapturedUlRx> rxs;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                NodeContainer refNodes;
+                refNodes.Create(1);
+                Ptr<Node> shiftedVirtualSat = CreateObject<Node>();
+
+                // True satellite at (0, 0, 600 km); reference point at (0, 0, 0);
+                // ground UE off-reference at (0.8 deg N, 0, 0) (~89 km from nadir).
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallLeoSatelliteMobility(shiftedVirtualSat,
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.8,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(refNodes, 0.0, 0.0, 0.0);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.8, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                Ptr<EmtcNtnModel> ntn =
+                    ntnHelper->ConfigureNtnSystem(helper,
+                                                  EmtcNtnScenario::NTN_RURAL,
+                                                  EmtcNtnOrbitType::LEO_600,
+                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                  2.0e9,
+                                                  1.98e9,
+                                                  25,
+                                                  false);
+                ntn->SetPreCompensationEnabled(true);
+                ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+                ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+                ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+                helper->SetEnbAntennaGainDbi(38.0);
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 790);
+                helper->AssignStreams(ueDevs, 800);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+                helper->GetUlChannel()->TraceConnectWithoutContext(
+                    "TxSigParams",
+                    MakeBoundCallback(
+                        +[](std::vector<CapturedUlSig>* out, Ptr<SpectrumSignalParameters> p) {
+                            auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                            if (sig)
+                            {
+                                out->push_back(CapturedUlSig{sig->signalType,
+                                                             sig->logicalSubframe,
+                                                             sig->appliedPrecompFreqHz,
+                                                             sig->residualFreqOffsetHz,
+                                                             sig->residualTimingOffsetUs});
+                            }
+                        },
+                        &sigs));
+
+                satDev->GetPhy()->TraceConnectWithoutContext(
+                    "UlPhyRx",
+                    MakeBoundCallback(
+                        +[](std::vector<CapturedUlRx>* out,
+                            uint16_t /*cellId*/,
+                            uint16_t rxRnti,
+                            uint8_t mcs,
+                            uint16_t /*reps*/,
+                            double sinrDb,
+                            double bler,
+                            bool ok) {
+                            out->push_back(CapturedUlRx{rxRnti, mcs, sinrDb, bler, ok});
+                        },
+                        &rxs));
+
+                Simulator::Schedule(MilliSeconds(20), [&]() {
+                    Ptr<MobilityModel> satMob = satNodes.Get(0)->GetObject<MobilityModel>();
+                    Ptr<MobilityModel> ueMob = ueNodes.Get(0)->GetObject<MobilityModel>();
+                    Ptr<MobilityModel> refMob = refNodes.Get(0)->GetObject<MobilityModel>();
+                    Ptr<MobilityModel> shiftedMob = shiftedVirtualSat->GetObject<MobilityModel>();
+
+                    Vector trueSatPos = EmtcNtnModel::GetEcefPosition(satMob);
+                    Vector shiftedSatPos = EmtcNtnModel::GetEcefPosition(shiftedMob);
+                    Vector uePos = EmtcNtnModel::GetEcefPosition(ueMob);
+                    Vector refPt = EmtcNtnModel::GetEcefPosition(refMob);
+
+                    double distTrue = (trueSatPos - uePos).GetLength();
+                    double distShifted = (shiftedSatPos - uePos).GetLength();
+                    singleRangeDiffUs =
+                        (2.0 * std::abs(distTrue - distShifted) / EMTC_SPEED_OF_LIGHT_MPS) * 1e6;
+
+                    EmtcNtnSib31Config sib31 = ntn->BuildSib31Config(satMob, refPt, 2.0e9);
+                    if (perturbPosition)
+                    {
+                        // Perturb ONLY satPositionEcef (leave commonTaSec and refPt intact).
+                        sib31.satPositionEcef = shiftedSatPos;
+                    }
+                    ueDev->GetPhy()->ApplySib31Config(sib31);
+
+                    auto prach = Create<EmtcRachPreambleMessage>();
+                    prach->imsi = ueDev->GetImsi();
+                    prach->preambleId = 6;
+                    prach->startAbsSf = 20;
+                    prach->repetitions = 1;
+                    ueDev->GetPhy()->SendPrachPreamble(prach, 0);
+
+                    auto cqi = Create<EmtcCqiReportMessage>();
+                    cqi->rnti = rnti;
+                    ueDev->GetPhy()->SendUlControl(cqi, 48, 1, EmtcCeMode::CE_MODE_A);
+
+                    EmtcSchedulingGrant g = MakeProbeUlGrant(rnti, 45, 0);
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    ueDev->GetPhy()->SendUlData(g, burst);
+                    res.lastPrecomp = ueDev->GetPhy()->GetLastPrecompResult();
+                });
+
+                Simulator::Stop(MilliSeconds(80));
+                Simulator::Run();
+            }
+
+            for (const auto& s : sigs)
+            {
+                if (s.signalType == EmtcSignalType::UL_PUSCH && s.logicalSubframe == 45)
+                {
+                    res.pusch = s;
+                }
+                else if (s.signalType == EmtcSignalType::UL_PUCCH && s.logicalSubframe == 48)
+                {
+                    res.pucch = s;
+                }
+                else if (s.signalType == EmtcSignalType::UL_PRACH && s.logicalSubframe == 20)
+                {
+                    res.prach = s;
+                }
+            }
+            if (!rxs.empty())
+            {
+                res.puschRx = rxs.front();
+            }
+            return res;
+        };
+
+        UlTripletRunResult accurate = runCase(false);
+        UlTripletRunResult perturbed = runCase(true);
+
+        NS_TEST_ASSERT_MSG_GT(singleRangeDiffUs,
+                              35.0,
+                              "89 km off-reference UE must have > 35 us differential slant-range TA");
+        NS_TEST_ASSERT_MSG_EQ(accurate.pusch.has_value(), true, "Accurate off-ref PUSCH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.pucch.has_value(), true, "Accurate off-ref PUCCH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.prach.has_value(), true, "Accurate off-ref PRACH captured");
+        NS_TEST_ASSERT_MSG_EQ(accurate.puschRx.has_value(), true, "Accurate off-ref RX captured");
+
+        NS_TEST_ASSERT_MSG_EQ(perturbed.pusch.has_value(), true, "Perturbed off-ref PUSCH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.pucch.has_value(), true, "Perturbed off-ref PUCCH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.prach.has_value(), true, "Perturbed off-ref PRACH captured");
+        NS_TEST_ASSERT_MSG_EQ(perturbed.puschRx.has_value(), true, "Perturbed off-ref RX captured");
+
+        // Accurate SIB31: off-ref UE computes exact UE-specific TA -> ~0 us residual & clean decode.
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.pusch->residualTimingOffsetUs),
+                              0.5,
+                              "Accurate SIB31 off-ref PUSCH residual TA must be < 0.5 us");
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.pucch->residualTimingOffsetUs),
+                              0.5,
+                              "Accurate SIB31 off-ref PUCCH residual TA must be < 0.5 us");
+        NS_TEST_EXPECT_MSG_LT(std::abs(accurate.prach->residualTimingOffsetUs),
+                              0.5,
+                              "Accurate SIB31 off-ref PRACH residual TA must be < 0.5 us");
+        NS_TEST_EXPECT_MSG_EQ(accurate.puschRx->decodedOk,
+                              true,
+                              "Accurate SIB31 off-ref UL PUSCH must decode cleanly");
+        NS_TEST_EXPECT_MSG_LT(accurate.puschRx->bler, 0.01, "Accurate off-ref UL BLER < 0.01");
+
+        // Perturbed sib31.satPositionEcef only: residual TA must reflect shifted satellite position
+        // across all 3 UL channels and collapse eNB UL decoding (proving no live oracle!).
+        const double minExpectedErrUs = singleRangeDiffUs - 1.0;
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            std::abs(perturbed.pusch->residualTimingOffsetUs),
+            minExpectedErrUs,
+            "PUSCH must compute UE-specific TA from SIB31 satPositionEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            std::abs(perturbed.pucch->residualTimingOffsetUs),
+            minExpectedErrUs,
+            "PUCCH must compute UE-specific TA from SIB31 satPositionEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            std::abs(perturbed.prach->residualTimingOffsetUs),
+            minExpectedErrUs,
+            "PRACH must compute UE-specific TA from SIB31 satPositionEcef, not live oracle");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            std::abs(perturbed.lastPrecomp.residualTimingErrorUs),
+            minExpectedErrUs,
+            "GetLastPrecompResult() must reflect SIB31 satPositionEcef residual timing error");
+        NS_TEST_EXPECT_MSG_LT(perturbed.puschRx->sinrDb,
+                              accurate.puschRx->sinrDb - 20.0,
+                              "Shifted SIB31 satPositionEcef must collapse UL SINR via ISI");
+        NS_TEST_EXPECT_MSG_GT(perturbed.puschRx->bler,
+                              0.99,
+                              "Shifted SIB31 satPositionEcef UL BLER > 0.99");
+        NS_TEST_EXPECT_MSG_EQ(perturbed.puschRx->decodedOk,
+                              false,
+                              "Shifted SIB31 satPositionEcef must fail UL PUSCH decoding");
+    }
+
+    /**
+     * @brief Part C: Verify genuine ephemeris aging over 40 s on a dynamic LEO-600 Transparent
+     *        orbit without SIB31 refresh degrades UL timing (> 10 us) and collapses eNB UL
+     *        decoding even while T317 (60 s) is valid, and a fresh OTA SIB31 broadcast restores
+     *        clean UL synchronization and decoding.
+     */
+    void VerifyDynamicLeoEphemerisAgingAndOtaRefresh()
+    {
+        std::vector<CapturedUlSig> ulSigs;
+        std::vector<CapturedUlRx> ulRxs;
+        bool syncedAt40s = false;
+        double elevAt40s = 0.0;
+        Time epochAt40p6s = Seconds(0.0);
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            // Dynamic LEO-600 Transparent starting at zenith (still > 60 deg elev at t=40 s).
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       true);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetPreCompensationEnabled(true);
+            ntn->SetUlSyncValidityDuration(Seconds(60.0));
+            ntn->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+            ntn->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+            ntn->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+
+            helper->SetEnbAntennaGainDbi(38.0);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 830);
+            helper->AssignStreams(ueDevs, 840);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(100.0));
+            // Stop automatic subframe ticks so no extra SIB31 broadcasts occur during 40 s aging.
+            satDev->GetPhy()->Stop();
+
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlSig>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (sig && sig->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            out->push_back(CapturedUlSig{sig->signalType,
+                                                         sig->logicalSubframe,
+                                                         sig->appliedPrecompFreqHz,
+                                                         sig->residualFreqOffsetHz,
+                                                         sig->residualTimingOffsetUs});
+                        }
+                    },
+                    &ulSigs));
+
+            satDev->GetPhy()->TraceConnectWithoutContext(
+                "UlPhyRx",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlRx>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t rxRnti,
+                        uint8_t mcs,
+                        uint16_t /*reps*/,
+                        double sinrDb,
+                        double bler,
+                        bool ok) { out->push_back(CapturedUlRx{rxRnti, mcs, sinrDb, bler, ok}); },
+                    &ulRxs));
+
+            auto sendPusch = [ueDev, rnti](uint64_t targetSf, uint8_t harqId) {
+                EmtcSchedulingGrant g = MakeProbeUlGrant(rnti, targetSf, harqId);
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(g.tbsBytes));
+                ueDev->GetPhy()->SendUlData(g, burst);
+            };
+
+            // Probe 1 (t=50 ms): Fresh ephemeris from t=0.
+            Simulator::Schedule(MilliSeconds(50), [sendPusch]() { sendPusch(80, 0); });
+
+            // Probe 2 (t=40.0 s): Aged 40 s SIB31 ephemeris while T317 (60 s) is still valid.
+            Simulator::Schedule(Seconds(40.0), [&]() {
+                syncedAt40s = ueDev->GetPhy()->IsUlSynchronized();
+                elevAt40s = ueDev->GetPhy()->GetCurrentNtnLinkState().elevationAngleDeg;
+                sendPusch(40030, 1);
+            });
+
+            // Real fresh OTA SIB31 broadcast at t=40.5 s (arrives at UE at ~40.506 s).
+            Simulator::Schedule(MilliSeconds(40500),
+                                &EmtcEnbPhy::BroadcastSystemInfo,
+                                satDev->GetPhy());
+
+            // Probe 3 (t=40.6 s): Freshly refreshed OTA SIB31 restores clean UL timing & decode.
+            Simulator::Schedule(MilliSeconds(40600), [&]() {
+                epochAt40p6s = ueDev->GetPhy()->GetSib31Config().ephemerisEpoch;
+                sendPusch(40630, 2);
+            });
+
+            Simulator::Stop(MilliSeconds(40800));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(syncedAt40s, true, "T317 (60 s) must still be valid at t=40 s");
+        NS_TEST_EXPECT_MSG_GT(elevAt40s, 50.0, "LEO-600 satellite must remain well visible at 40 s");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(epochAt40p6s,
+                                    MilliSeconds(40500),
+                                    "OTA SIB31 broadcast at t=40.5 s must refresh ephemerisEpoch");
+        NS_TEST_ASSERT_MSG_EQ(ulSigs.size(), 3u, "Expected 3 PUSCH aging probes");
+        NS_TEST_ASSERT_MSG_EQ(ulRxs.size(), 3u, "Expected 3 eNB UL PUSCH decode evaluations");
+
+        // Probe 1: Fresh ephemeris (dt = 0.05 s) -> clean timing & decode.
+        NS_TEST_EXPECT_MSG_LT(std::abs(ulSigs[0].residualTimingOffsetUs),
+                              0.5,
+                              "Fresh LEO-600 ephemeris (50 ms) must have < 0.5 us residual TA");
+        NS_TEST_EXPECT_MSG_LT(std::abs(ulSigs[0].residualFreqOffsetHz),
+                              25.0,
+                              "Fresh LEO-600 ephemeris (50 ms) must have < 25 Hz residual CFO");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[0].decodedOk, true, "Fresh ephemeris UL PUSCH must decode");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[0].bler, 0.01, "Fresh ephemeris UL PUSCH BLER < 0.01");
+
+        // Probe 2: 40 s aged SIB31 ephemeris -> non-zero aging error (> 10 us) collapses UL decode.
+        NS_TEST_EXPECT_MSG_GT(
+            std::abs(ulSigs[1].residualTimingOffsetUs),
+            10.0,
+            "40 s aged LEO-600 SIB31 ephemeris must accumulate > 10 us residual TA (not 0 oracle)");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[1].sinrDb,
+                              ulRxs[0].sinrDb - 8.0,
+                              "40 s ephemeris aging must degrade eNB UL SINR by > 8 dB");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[1].bler, 0.5, "40 s ephemeris aging must cause UL BLER > 0.5");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[1].decodedOk,
+                              false,
+                              "40 s ephemeris aging must fail UL PUSCH decoding");
+
+        // Probe 3: Fresh OTA SIB31 refresh at t=40.5 s -> recovers clean timing and UL decode.
+        NS_TEST_EXPECT_MSG_LT(std::abs(ulSigs[2].residualTimingOffsetUs),
+                              0.5,
+                              "Fresh OTA SIB31 refresh must restore < 0.5 us residual TA");
+        NS_TEST_EXPECT_MSG_LT(std::abs(ulSigs[2].residualFreqOffsetHz),
+                              25.0,
+                              "Fresh OTA SIB31 refresh must restore < 25 Hz residual CFO");
+        NS_TEST_EXPECT_MSG_GT(ulRxs[2].sinrDb,
+                              ulRxs[1].sinrDb + 8.0,
+                              "Fresh OTA SIB31 refresh must recover eNB UL SINR by > 8 dB");
+        NS_TEST_EXPECT_MSG_LT(ulRxs[2].bler, 0.01, "Refreshed OTA SIB31 UL BLER < 0.01");
+        NS_TEST_EXPECT_MSG_EQ(ulRxs[2].decodedOk,
+                              true,
+                              "Fresh OTA SIB31 refresh must restore clean UL PUSCH decoding");
+    }
+
+    void DoRun() override
+    {
+        VerifyUeKOffsetSign();
+        VerifyTaCommandDegradesAndRecoversAlignedLink();
+        VerifyClosedLoopTaSignCancelsLateArrival();
+        VerifyVelocityEphemerisUsedAcrossUlChannels();
+        VerifyPositionEphemerisUsedForOffRefUe();
+        VerifyDynamicLeoEphemerisAgingAndOtaRefresh();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Dedicated test suite for 3GPP Rel-17 eMTC NTN (IoT-NTN).
  */
 class EmtcNtnTestSuite : public TestSuite
@@ -1995,6 +3413,8 @@ class EmtcNtnTestSuite : public TestSuite
         AddTestCase(new EmtcNtnEndToEndLeoAndGeoIpTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcNtnLteHarqAndSib31SchemaTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcNtnT317T318AndOtaSib31ReacqTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase(),
+                    TestCase::Duration::QUICK);
     }
 };
 

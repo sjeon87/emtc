@@ -315,12 +315,45 @@ EmtcNtnModel::BuildSib31Config(Ptr<const MobilityModel> satMobility,
     return sib31;
 }
 
+double
+EmtcNtnModel::ComputePlannedUeTaSec(const EmtcNtnSib31Config& sib31,
+                                    double elapsedSinceSyncSec,
+                                    Ptr<const MobilityModel> ueMobility,
+                                    double closedLoopTaUs) const
+{
+    if (!sib31.ntnEnabled)
+    {
+        return std::max(0.0, closedLoopTaUs * 1e-6);
+    }
+
+    const double dt = std::max(0.0, elapsedSinceSyncSec);
+    const double taCommonSec = sib31.commonTaSec + sib31.commonTaDriftSecPerSec * dt +
+                               0.5 * sib31.commonTaDriftRateSecPerSec2 * dt * dt;
+    const double closedLoopTaSec = closedLoopTaUs * 1e-6;
+
+    if (!m_preCompensationEnabled)
+    {
+        return std::max(0.0, taCommonSec + closedLoopTaSec);
+    }
+
+    // Propagate satellite ECEF position from SIB31 ephemeris state vector over dt.
+    const Vector satPosEst = sib31.satPositionEcef + (sib31.satVelocityEcef * dt);
+    const Vector uePos = ueMobility ? GetEcefPosition(ueMobility) : sib31.referencePointEcef;
+    const double estUeDist = (satPosEst - uePos).GetLength();
+    const double estRefDist = (satPosEst - sib31.referencePointEcef).GetLength();
+    const double taUeSpecificSec = (2.0 * (estUeDist - estRefDist)) / EMTC_SPEED_OF_LIGHT_MPS;
+
+    return std::max(0.0, taCommonSec + taUeSpecificSec + closedLoopTaSec);
+}
+
 EmtcNtnPrecompResult
 EmtcNtnModel::ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
                                        const EmtcNtnSib31Config& sib31,
                                        double carrierFreqHz,
                                        double elapsedSinceSyncSec,
-                                       double continuousUlTxSec) const
+                                       double continuousUlTxSec,
+                                       Ptr<const MobilityModel> ueMobility,
+                                       double closedLoopTaUs) const
 {
     EmtcNtnPrecompResult res;
     if (!sib31.ntnEnabled)
@@ -328,44 +361,73 @@ EmtcNtnModel::ComputeUePrecompensation(const EmtcNtnLinkState& linkState,
         return res;
     }
 
-    double trueTotalTaSec = linkState.totalRtt.GetSeconds();
-    double dt = std::max(0.0, elapsedSinceSyncSec);
+    const double trueTotalTaSec = linkState.totalRtt.GetSeconds();
+    const double dt = std::max(0.0, elapsedSinceSyncSec);
+
+    // 3GPP TS 36.213 Sec. 4.2.3: Common TA polynomial from SIB31 (ta-Common, drift, driftVariant).
     res.taCommonSec = sib31.commonTaSec + sib31.commonTaDriftSecPerSec * dt +
                       0.5 * sib31.commonTaDriftRateSecPerSec2 * dt * dt;
-    res.taUeSpecificSec = trueTotalTaSec - res.taCommonSec;
 
+    // Propagate satellite ECEF state from SIB31 ephemeris (never from live satellite mobility).
+    const Vector satPosEst = sib31.satPositionEcef + (sib31.satVelocityEcef * dt);
+    const Vector satVelEst = sib31.satVelocityEcef;
+
+    const Vector uePos = ueMobility ? GetEcefPosition(ueMobility) : sib31.referencePointEcef;
+    const Vector ueVel = ueMobility ? ueMobility->GetVelocity() : Vector(0.0, 0.0, 0.0);
+
+    // Differential UE-specific TA relative to SIB31 reference point.
+    const Vector estRelPos = satPosEst - uePos;
+    const double estUeDist = estRelPos.GetLength();
+    const double estRefDist = (satPosEst - sib31.referencePointEcef).GetLength();
+    res.taUeSpecificSec = (2.0 * (estUeDist - estRefDist)) / EMTC_SPEED_OF_LIGHT_MPS;
+
+    const double closedLoopTaSec = closedLoopTaUs * 1e-6;
     const double feederDopplerHz =
         (m_payloadType == EmtcNtnPayloadType::TRANSPARENT) ? m_feederLinkDopplerHz : 0.0;
 
     if (!m_preCompensationEnabled)
     {
-        // Without GNSS pre-compensation, UE only applies zero/nominal TA and zero Doppler comp:
-        // full service-link Doppler and full UE-specific differential timing remain as residuals!
-        res.totalTaSec = res.taCommonSec;
-        res.residualTimingErrorUs = res.taUeSpecificSec * 1e6;
+        // Without GNSS pre-compensation, UE applies only common TA + closed-loop TA and no Doppler
+        // pre-compensation; differential propagation delay and full service-link Doppler remain.
+        res.totalTaSec = std::max(0.0, res.taCommonSec + closedLoopTaSec);
+        res.residualTimingErrorUs = (trueTotalTaSec - res.totalTaSec) * 1e6;
         res.precompDopplerHz = 0.0;
         res.residualFreqOffsetHz = linkState.dopplerShiftHz + feederDopplerHz;
         return res;
     }
 
-    // With GNSS pre-compensation:
-    // Timing residual from GNSS 3D position error (~ 2 * err_pos / c) + uncompensated drift.
-    double posErrMeters = m_normalRng->GetValue() * m_gnssPositionErrorStdMeters;
-    double taErrSec = (2.0 * posErrMeters) / EMTC_SPEED_OF_LIGHT_MPS;
-    res.totalTaSec = std::max(0.0, trueTotalTaSec + taErrSec);
-    res.residualTimingErrorUs = taErrSec * 1e6;
+    // With GNSS pre-compensation (TS 36.213 Sec. 4.2.3):
+    // T_TA = T_TA,common + T_TA,UE-specific + T_TA,closed-loop + GNSS position error.
+    // Positive residualTimingErrorUs indicates late UL arrival at eNB (under-advanced TX).
+    const double posErrMeters = m_normalRng->GetValue() * m_gnssPositionErrorStdMeters;
+    const double taGnssErrSec = (2.0 * posErrMeters) / EMTC_SPEED_OF_LIGHT_MPS;
+    res.totalTaSec =
+        std::max(0.0, res.taCommonSec + res.taUeSpecificSec + closedLoopTaSec + taGnssErrSec);
+    res.residualTimingErrorUs = (trueTotalTaSec - res.totalTaSec) * 1e6;
 
-    // Doppler residual from GNSS velocity uncertainty + UE local oscillator ppm +
-    // residual Doppler rate accumulated during continuous UL transmission without DL tracking.
-    double velErrMps = m_normalRng->GetValue() * m_gnssVelocityErrorStdMps;
-    double gnssDopplerErrHz = (velErrMps / EMTC_SPEED_OF_LIGHT_MPS) * carrierFreqHz;
-    double loErrHz = m_normalRng->GetValue() * (m_oscillatorAccuracyPpm * 1e-6 * carrierFreqHz);
-    // Ephemeris/Doppler-rate drift during continuous UL transmission (clamped to effective segment).
-    double effectiveContSec = std::max(0.0, continuousUlTxSec);
-    double driftErrHz = 0.05 * linkState.dopplerRateHzPerSec * effectiveContSec;
+    // Estimate service-link Doppler purely from propagated SIB31 ephemeris and UE GNSS velocity.
+    double estDopplerHz = 0.0;
+    if (estUeDist > 0.0)
+    {
+        const Vector estLosUnit(estRelPos.x / estUeDist,
+                                estRelPos.y / estUeDist,
+                                estRelPos.z / estUeDist);
+        const Vector estRelVel = satVelEst - ueVel;
+        const double estVRad =
+            estRelVel.x * estLosUnit.x + estRelVel.y * estLosUnit.y + estRelVel.z * estLosUnit.z;
+        estDopplerHz = -(estVRad / EMTC_SPEED_OF_LIGHT_MPS) * carrierFreqHz;
+    }
+    res.precompDopplerHz = -estDopplerHz;
 
-    res.precompDopplerHz = -linkState.dopplerShiftHz;
-    res.residualFreqOffsetHz = gnssDopplerErrHz + loErrHz + driftErrHz + feederDopplerHz;
+    // Doppler residual = (true physical Doppler + UE pre-comp) + GNSS velocity / LO / UL drift.
+    const double velErrMps = m_normalRng->GetValue() * m_gnssVelocityErrorStdMps;
+    const double gnssDopplerErrHz = (velErrMps / EMTC_SPEED_OF_LIGHT_MPS) * carrierFreqHz;
+    const double loErrHz = m_normalRng->GetValue() * (m_oscillatorAccuracyPpm * 1e-6 * carrierFreqHz);
+    const double effectiveContSec = std::max(0.0, continuousUlTxSec);
+    const double driftErrHz = 0.05 * linkState.dopplerRateHzPerSec * effectiveContSec;
+
+    res.residualFreqOffsetHz = (linkState.dopplerShiftHz + res.precompDopplerHz) +
+                               gnssDopplerErrHz + loErrHz + driftErrHz + feederDopplerHz;
     return res;
 }
 

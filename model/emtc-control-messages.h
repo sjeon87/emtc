@@ -182,7 +182,7 @@ class EmtcRrcConnSetupMessage : public EmtcControlMessage
     EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A}; ///< Assigned CE mode
     uint8_t numHarqProcesses{8};             ///< Configured HARQ process count (up to 10)
     bool harqFeedbackEnabled{true};          ///< HARQ feedback enabled/disabled
-    uint16_t kUeOffsetMs{0};                 ///< UE-specific K_offset addition (ms)
+    uint16_t kUeOffsetMs{0};                 ///< UE-specific K_UE,offset subtraction (ms)
 };
 
 /**
