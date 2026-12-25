@@ -8,10 +8,14 @@
 #include "ns3/core-module.h"
 #include "ns3/emtc-module.h"
 #include "ns3/internet-module.h"
+#include "ns3/isotropic-antenna-model.h"
 #include "ns3/mobility-module.h"
+#include "ns3/multi-model-spectrum-channel.h"
+#include "ns3/propagation-loss-model.h"
 #include "ns3/test.h"
 
 #include <array>
+#include <cmath>
 #include <vector>
 
 using namespace ns3;
@@ -960,6 +964,1032 @@ class EmtcTbsUlMcsAndBlerAlignmentTestCase : public TestCase
     }
 };
 
+namespace
+{
+
+/**
+ * @brief Lightweight deterministic PHY-level eNB-UE loopback harness with RAII cleanup.
+ *
+ * Uses zero propagation delay and deterministic fixed pathloss so TX/RX subframe timing
+ * boundaries and residual timing ISI penalties can be verified without stochastic channel noise.
+ */
+struct EmtcPhyLoopbackRig
+{
+    static constexpr double kDlFreqHz = 1.8e9;   ///< Downlink carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9;  ///< Uplink carrier frequency (Hz)
+    static constexpr uint16_t kSystemPrbs = 25;  ///< 5 MHz carrier (4 narrowbands)
+    static constexpr uint16_t kCellId = 1;       ///< Serving cell ID
+    static constexpr uint16_t kRnti = 7;         ///< UE C-RNTI
+    static constexpr double kPathlossDb = 110.0; ///< Deterministic channel pathloss (dB)
+
+    Ptr<Node> enbNode;                   ///< eNB node
+    Ptr<Node> ueNode;                    ///< UE node
+    Ptr<MultiModelSpectrumChannel> dlCh; ///< Downlink spectrum channel
+    Ptr<MultiModelSpectrumChannel> ulCh; ///< Uplink spectrum channel
+    Ptr<EmtcSpectrumPhy> enbDlSpec;      ///< eNB DL SpectrumPhy
+    Ptr<EmtcSpectrumPhy> enbUlSpec;      ///< eNB UL SpectrumPhy
+    Ptr<EmtcSpectrumPhy> ulProbeSpec;    ///< Passive UL SpectrumPhy probe on ulCh
+    Ptr<EmtcSpectrumPhy> ueDlSpec;       ///< UE DL SpectrumPhy
+    Ptr<EmtcSpectrumPhy> ueUlSpec;       ///< UE UL SpectrumPhy
+    Ptr<EmtcEnbPhy> enbPhy;              ///< eNB PHY under test
+    Ptr<EmtcUePhy> uePhy;                ///< UE PHY under test
+    Ptr<EmtcNtnModel> ntnModel;          ///< Optional NTN model
+
+    /**
+     * @brief Construct and wire a deterministic TN (or zenith GEO NTN) eNB-UE PHY pair.
+     *
+     * @param duplex UE duplex mode (HD_FDD or FD_FDD).
+     * @param switchGuard HD-FDD switching guard duration.
+     * @param enableGeoNtn If true, configure zenith GEO regenerative NTN with zero GNSS error.
+     */
+    EmtcPhyLoopbackRig(EmtcDuplexMode duplex,
+                       Time switchGuard = MilliSeconds(1),
+                       bool enableGeoNtn = false)
+    {
+        enbNode = CreateObject<Node>();
+        ueNode = CreateObject<Node>();
+
+        if (enableGeoNtn)
+        {
+            EmtcNtnHelper::InstallGeoSatelliteMobility(enbNode, 0.0, 0.0, 35786.0);
+            NodeContainer ueC;
+            ueC.Add(ueNode);
+            EmtcNtnHelper::InstallGroundUeMobility(ueC, 0.0, 0.0, 0.0);
+        }
+        else
+        {
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(100.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNode);
+            mob.Install(ueNode);
+        }
+
+        auto makeChannel = []() {
+            auto ch = CreateObject<MultiModelSpectrumChannel>();
+            auto loss = CreateObject<FixedRssLossModel>();
+            loss->SetAttribute("Rss", DoubleValue(-kPathlossDb));
+            ch->AddPropagationLossModel(loss);
+            return ch;
+        };
+
+        dlCh = makeChannel();
+        ulCh = makeChannel();
+
+        auto makeAnt = []() {
+            auto ant = CreateObject<IsotropicAntennaModel>();
+            ant->SetAttribute("Gain", DoubleValue(0.0));
+            return ant;
+        };
+
+        Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+        Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+        enbDlSpec = CreateObject<EmtcSpectrumPhy>();
+        enbDlSpec->SetMobility(enbMob);
+        enbDlSpec->SetChannel(dlCh);
+        enbDlSpec->SetAntenna(makeAnt());
+
+        enbUlSpec = CreateObject<EmtcSpectrumPhy>();
+        enbUlSpec->SetMobility(enbMob);
+        enbUlSpec->SetChannel(ulCh);
+        enbUlSpec->SetAntenna(makeAnt());
+
+        ulProbeSpec = CreateObject<EmtcSpectrumPhy>();
+        ulProbeSpec->SetMobility(enbMob);
+        ulProbeSpec->SetChannel(ulCh);
+        ulProbeSpec->SetAntenna(makeAnt());
+
+        ueDlSpec = CreateObject<EmtcSpectrumPhy>();
+        ueDlSpec->SetMobility(ueMob);
+        ueDlSpec->SetChannel(dlCh);
+        ueDlSpec->SetAntenna(makeAnt());
+
+        ueUlSpec = CreateObject<EmtcSpectrumPhy>();
+        ueUlSpec->SetMobility(ueMob);
+        ueUlSpec->SetChannel(ulCh);
+        ueUlSpec->SetAntenna(makeAnt());
+
+        enbPhy = CreateObject<EmtcEnbPhy>();
+        enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+        enbPhy->SetCellId(kCellId);
+        enbPhy->SetTxPowerDbm(43.0);
+        enbPhy->SetNoiseFigureDb(5.0);
+        enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+        enbPhy->GetErrorModel()->AssignStreams(100);
+
+        ulProbeSpec->ConfigureSpectrum(kUlFreqHz, kSystemPrbs, 5.0);
+
+        uePhy = CreateObject<EmtcUePhy>();
+        uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+        uePhy->SetCellId(kCellId);
+        uePhy->SetImsi(1);
+        uePhy->SetRnti(kRnti);
+        uePhy->SetUeCategory(EmtcUeCategory::CAT_M1);
+        uePhy->SetDuplexMode(duplex);
+        uePhy->SetAttribute("HdFddSwitchGuard", TimeValue(switchGuard));
+        uePhy->SetTxPowerDbm(23.0);
+        uePhy->SetNoiseFigureDb(7.0);
+        uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+        uePhy->SetServingEnbMobility(enbMob);
+        uePhy->GetErrorModel()->AssignStreams(200);
+
+        if (enableGeoNtn)
+        {
+            ntnModel = CreateObject<EmtcNtnModel>();
+            ntnModel->SetOrbitType(EmtcNtnOrbitType::GEO);
+            ntnModel->SetPayloadType(EmtcNtnPayloadType::REGENERATIVE);
+            ntnModel->SetPreCompensationEnabled(true);
+            ntnModel->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+            ntnModel->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+            ntnModel->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+            ntnModel->AssignStreams(300);
+
+            enbPhy->SetNtnModel(ntnModel);
+            uePhy->SetNtnModel(ntnModel);
+
+            EmtcNtnSib31Config sib31 =
+                ntnModel->BuildSib31Config(enbMob,
+                                           EmtcNtnModel::GetEcefPosition(ueMob),
+                                           kDlFreqHz);
+            enbPhy->SetSib31Config(sib31);
+            uePhy->ApplySib31Config(sib31);
+        }
+
+        ulCh->AddRx(enbUlSpec);
+        ulCh->AddRx(ulProbeSpec);
+        dlCh->AddRx(ueDlSpec);
+
+        enbPhy->Initialize();
+        // Stop periodic SIB broadcasts so test timing is not perturbed by t=0/80ms broadcasts.
+        enbPhy->Stop();
+        uePhy->Initialize();
+    }
+
+    /**
+     * @brief Dispose all ns-3 objects and destroy Simulator state before stack captures unwind.
+     */
+    ~EmtcPhyLoopbackRig()
+    {
+        if (ulProbeSpec)
+        {
+            ulProbeSpec->SetRxEndCallback(
+                MakeNullCallback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>());
+        }
+        if (uePhy)
+        {
+            uePhy->Dispose();
+            uePhy = nullptr;
+        }
+        if (enbPhy)
+        {
+            enbPhy->Dispose();
+            enbPhy = nullptr;
+        }
+        if (ulProbeSpec)
+        {
+            ulProbeSpec->Dispose();
+            ulProbeSpec = nullptr;
+        }
+        if (enbDlSpec)
+        {
+            enbDlSpec->Dispose();
+            enbDlSpec = nullptr;
+        }
+        if (enbUlSpec)
+        {
+            enbUlSpec->Dispose();
+            enbUlSpec = nullptr;
+        }
+        if (ueDlSpec)
+        {
+            ueDlSpec->Dispose();
+            ueDlSpec = nullptr;
+        }
+        if (ueUlSpec)
+        {
+            ueUlSpec->Dispose();
+            ueUlSpec = nullptr;
+        }
+        if (dlCh)
+        {
+            dlCh->Dispose();
+            dlCh = nullptr;
+        }
+        if (ulCh)
+        {
+            ulCh->Dispose();
+            ulCh = nullptr;
+        }
+        if (ntnModel)
+        {
+            ntnModel->Dispose();
+            ntnModel = nullptr;
+        }
+        enbNode = nullptr;
+        ueNode = nullptr;
+        Simulator::Destroy();
+    }
+
+    EmtcPhyLoopbackRig(const EmtcPhyLoopbackRig&) = delete;
+    EmtcPhyLoopbackRig& operator=(const EmtcPhyLoopbackRig&) = delete;
+
+    /**
+     * @brief Build a single-subframe unicast DL PDSCH or MPDCCH signal for the UE.
+     *
+     * @param signalType DL_PDSCH or DL_MPDCCH.
+     * @param logicalSf Logical subframe identifier.
+     * @param harqProcId HARQ process ID.
+     * @param duration Signal duration (default 1 ms).
+     * @return Configured EmtcSpectrumSignalParameters.
+     */
+    Ptr<EmtcSpectrumSignalParameters> MakeDlUnicastSignal(EmtcSignalType signalType,
+                                                          uint64_t logicalSf,
+                                                          uint8_t harqProcId = 0,
+                                                          Time duration = MilliSeconds(1)) const
+    {
+        std::vector<uint16_t> prbs =
+            EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, kSystemPrbs);
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = signalType;
+        sig->cellId = kCellId;
+        sig->rnti = kRnti;
+        sig->narrowbandIndex = 0;
+        sig->activePrbs = prbs;
+        sig->harqProcessId = harqProcId;
+        sig->ndi = true;
+        sig->mcs = 0;
+        sig->tbsBytes = 19;
+        sig->repetitionIndex = 0;
+        sig->totalRepetitions = 1;
+        sig->ceMode = EmtcCeMode::CE_MODE_A;
+        sig->ueCategory = EmtcUeCategory::CAT_M1;
+        sig->logicalSubframe = logicalSf;
+        sig->duration = duration;
+        sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(kDlFreqHz,
+                                                                         kSystemPrbs,
+                                                                         43.0,
+                                                                         prbs);
+        if (signalType == EmtcSignalType::DL_PDSCH)
+        {
+            auto burst = CreateObject<PacketBurst>();
+            burst->AddPacket(Create<Packet>(19));
+            sig->packetBurst = burst;
+        }
+        else if (signalType == EmtcSignalType::DL_MPDCCH)
+        {
+            auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+            dci->grant.rnti = kRnti;
+            sig->ctrlMsgList.push_back(dci);
+        }
+        return sig;
+    }
+
+    /**
+     * @brief Build a Cat-M1 CE Mode A UL PUSCH grant using MCS 9 (117 bytes).
+     *
+     * @param dataStartAbsSf Target eNB arrival subframe index.
+     * @param repetitions Number of PUSCH repetitions.
+     * @param harqProcId HARQ process ID.
+     * @return Configured EmtcSchedulingGrant.
+     */
+    EmtcSchedulingGrant MakeUlGrant(uint64_t dataStartAbsSf,
+                                    uint16_t repetitions = 1,
+                                    uint8_t harqProcId = 0) const
+    {
+        EmtcSchedulingGrant grant;
+        grant.rnti = kRnti;
+        grant.direction = EmtcDirection::UPLINK;
+        grant.ceMode = EmtcCeMode::CE_MODE_A;
+        grant.harqProcessId = harqProcId;
+        grant.ndi = true;
+        grant.mcs = 9;
+        grant.tbsBytes = EmtcCommon::GetTbsBytes(9,
+                                                 EMTC_PRBS_PER_NARROWBAND,
+                                                 EmtcUeCategory::CAT_M1,
+                                                 EmtcCeMode::CE_MODE_A,
+                                                 EmtcDirection::UPLINK);
+        grant.startNarrowband = 0;
+        grant.numNarrowbands = 1;
+        grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+        grant.dataRepetitions = repetitions;
+        grant.dataStartAbsSf = dataStartAbsSf;
+        grant.dataEndAbsSf = dataStartAbsSf + repetitions - 1;
+        return grant;
+    }
+};
+
+} // namespace
+
+/**
+ * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.211 / TS 36.213 Sec. 4.3 HD-FDD Type B UL-to-DL 1 ms switching guard
+ *        algebra in EmtcUePhy::HandleDlSpectrumRxEnd() and UL delay slip reflection in
+ *        EmtcSpectrumSignalParameters::residualTimingOffsetUs with eNB UL ISI degradation.
+ */
+class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
+{
+  public:
+    EmtcHdFddGuardAndUlDelaySlipTestCase()
+        : TestCase("eMTC HD-FDD Type B UL-to-DL 1 ms guard and UL delay slip residual timing ISI")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured UL signal parameters observed at the passive UL spectrum probe.
+     */
+    struct CapturedUlTx
+    {
+        Time rxEndTime;                     ///< Probe EndRx timestamp (with 0 delay: txStart + 1 ms)
+        uint64_t logicalSubframe{0};        ///< Scheduled logical subframe
+        uint16_t repetitionIndex{0};        ///< Repetition index within bundle
+        double residualTimingOffsetUs{0.0}; ///< Emitted residual timing offset (us)
+        double rawSinrLinear{0.0};          ///< Raw linear SINR before timing ISI penalty
+    };
+
+    /**
+     * @brief Captured UL PUSCH decoding metrics reported by EmtcEnbPhy.
+     */
+    struct CapturedUlDecode
+    {
+        uint8_t harqProcId{0}; ///< HARQ process ID
+        bool decodedOk{false}; ///< Whether eNB decoded UL PUSCH
+        double sinrDb{0.0};    ///< Effective SINR reported by eNB PHY (dB)
+        double bler{0.0};      ///< Computed BLER at eNB PHY
+        uint16_t reps{0};      ///< Repetition count
+    };
+
+    /**
+     * @brief Verify HD-FDD Type B UL->DL 1 ms switching guard enforcement in HandleDlSpectrumRxEnd.
+     */
+    void VerifyHdFddUlToDlGuard()
+    {
+        // 1. Default 1 ms HD-FDD Type B switching guard across all boundary cases.
+        {
+            std::vector<uint8_t> decodedHarqProcs;
+            uint32_t decodedMpdcchCount = 0;
+            std::array<uint64_t, 8> dropsAtCheckpoint{};
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<uint8_t>* out,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (decodedOk)
+                    {
+                        out->push_back(harqProcId);
+                    }
+                },
+                &decodedHarqProcs));
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    Ptr<EmtcControlMessage> /*msg*/,
+                    double /*rsrp*/,
+                    double /*sinr*/) { ++(*count); },
+                &decodedMpdcchCount));
+
+            auto scheduleUl = [&](Time at, uint64_t startSf, uint16_t reps = 1) {
+                EmtcSchedulingGrant g = rig.MakeUlGrant(startSf, reps, 0);
+                Simulator::Schedule(at, [phy = rig.uePhy, g]() {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    phy->SendUlData(g, burst);
+                });
+            };
+
+            auto scheduleDl = [&](Time at, EmtcSignalType type, uint64_t sf, uint8_t harqId) {
+                Ptr<EmtcSpectrumSignalParameters> sig = rig.MakeDlUnicastSignal(type, sf, harqId);
+                Simulator::Schedule(at, &EmtcSpectrumPhy::StartTx, rig.enbDlSpec, sig);
+            };
+
+            auto recordDrops = [&](Time at, std::size_t idx) {
+                Simulator::Schedule(at, [phy = rig.uePhy, &dropsAtCheckpoint, idx]() {
+                    dropsAtCheckpoint[idx] = phy->GetHdFddConflictDropCount();
+                });
+            };
+
+            // Probe 0: DL unicast at t=0 ms before any UL TX must NOT be falsely dropped.
+            scheduleDl(MilliSeconds(0), EmtcSignalType::DL_PDSCH, 0, 0);
+            recordDrops(MilliSeconds(2), 0);
+
+            // Probe 1: Simultaneous UL [10, 11) and DL PDSCH [10, 11) -> conflict drop #1.
+            scheduleUl(MilliSeconds(10), 10);
+            scheduleDl(MilliSeconds(10), EmtcSignalType::DL_PDSCH, 10, 1);
+            recordDrops(MilliSeconds(15), 1);
+
+            // Probe 2: 0 ms UL->DL guard: UL [20, 21), DL PDSCH [21, 22) -> conflict drop #2.
+            scheduleUl(MilliSeconds(20), 20);
+            scheduleDl(MilliSeconds(21), EmtcSignalType::DL_PDSCH, 21, 2);
+            recordDrops(MilliSeconds(25), 2);
+
+            // Probe 3: 0 ms UL->DL guard on DL MPDCCH: UL [30, 31), DL MPDCCH [31, 32) -> drop #3.
+            scheduleUl(MilliSeconds(30), 30);
+            scheduleDl(MilliSeconds(31), EmtcSignalType::DL_MPDCCH, 31, 3);
+            recordDrops(MilliSeconds(35), 3);
+
+            // Probe 4: Partial 0.5 ms UL->DL guard: UL [40, 41), DL PDSCH [41.5, 42.5) -> drop #4.
+            scheduleUl(MilliSeconds(40), 40);
+            scheduleDl(MilliSeconds(41) + MicroSeconds(500), EmtcSignalType::DL_PDSCH, 41, 4);
+            recordDrops(MilliSeconds(45), 4);
+
+            // Probe 5: Exact 1.0 ms UL->DL guard: UL [50, 51), DL PDSCH [52, 53) -> accepted.
+            scheduleUl(MilliSeconds(50), 50);
+            scheduleDl(MilliSeconds(52), EmtcSignalType::DL_PDSCH, 52, 5);
+            recordDrops(MilliSeconds(55), 5);
+
+            // Probe 6: Multi-rep UL [60, 62), DL PDSCH [62, 63) (0 ms guard) -> conflict drop #5.
+            scheduleUl(MilliSeconds(60), 60, 2);
+            scheduleDl(MilliSeconds(62), EmtcSignalType::DL_PDSCH, 62, 6);
+            recordDrops(MilliSeconds(65), 6);
+
+            // Probe 7: Multi-rep UL [70, 72), DL PDSCH [73, 74) (1 ms guard) -> accepted.
+            scheduleUl(MilliSeconds(70), 70, 2);
+            scheduleDl(MilliSeconds(73), EmtcSignalType::DL_PDSCH, 73, 7);
+            recordDrops(MilliSeconds(78), 7);
+
+            Simulator::Stop(MilliSeconds(80));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[0],
+                                  0u,
+                                  "DL unicast at t=0 before any UL TX must not trigger HD-FDD drop");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[1],
+                                  1u,
+                                  "Simultaneous UL/DL subframe must trigger HD-FDD conflict drop");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[2],
+                                  2u,
+                                  "0 ms UL->DL guard DL PDSCH [t+1, t+2) must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[3],
+                                  3u,
+                                  "0 ms UL->DL guard DL MPDCCH [t+1, t+2) must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[4],
+                                  4u,
+                                  "0.5 ms partial UL->DL guard DL PDSCH must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[5],
+                                  4u,
+                                  "Exact 1 ms UL->DL guard DL PDSCH [t+2, t+3) must pass");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[6],
+                                  5u,
+                                  "0 ms guard after 2-rep UL bundle must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(dropsAtCheckpoint[7],
+                                  5u,
+                                  "1 ms guard after 2-rep UL bundle must pass");
+            NS_TEST_EXPECT_MSG_EQ(decodedMpdcchCount,
+                                  0u,
+                                  "Unicast DL MPDCCH during 1 ms UL->DL guard must not decode");
+
+            const std::vector<uint8_t> expectedDecoded = {0, 5, 7};
+            NS_TEST_EXPECT_MSG_EQ(decodedHarqProcs.size(),
+                                  expectedDecoded.size(),
+                                  "Only non-conflicting DL PDSCH probes (0, 5, 7) must decode");
+            if (decodedHarqProcs.size() == expectedDecoded.size())
+            {
+                for (std::size_t i = 0; i < expectedDecoded.size(); ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(decodedHarqProcs[i]),
+                                          static_cast<uint32_t>(expectedDecoded[i]),
+                                          "Unexpected decoded DL HARQ process at index " << i);
+                }
+            }
+        }
+
+        // 2. Configurable HdFddSwitchGuard (2 ms): 1 ms gap drops, 2 ms gap passes.
+        {
+            std::vector<uint8_t> decodedHarqProcs;
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(2));
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<uint8_t>* out,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (decodedOk)
+                    {
+                        out->push_back(harqProcId);
+                    }
+                },
+                &decodedHarqProcs));
+
+            auto ul10 = rig.MakeUlGrant(10);
+            auto ul20 = rig.MakeUlGrant(20);
+            Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ul10]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ul10.tbsBytes));
+                phy->SendUlData(ul10, burst);
+            });
+            Simulator::Schedule(MilliSeconds(12),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 12, 1));
+
+            Simulator::Schedule(MilliSeconds(20), [phy = rig.uePhy, ul20]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ul20.tbsBytes));
+                phy->SendUlData(ul20, burst);
+            });
+            Simulator::Schedule(MilliSeconds(23),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 23, 2));
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  1u,
+                                  "With 2 ms guard, 1 ms UL->DL gap must be dropped");
+            NS_TEST_EXPECT_MSG_EQ(decodedHarqProcs.size(),
+                                  1u,
+                                  "With 2 ms guard, only the 2 ms gap DL PDSCH must decode");
+            if (decodedHarqProcs.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(decodedHarqProcs[0]),
+                                      2u,
+                                      "2 ms gap DL PDSCH decoded");
+            }
+        }
+
+        // 3. FD-FDD control case: simultaneous and 0 ms gap DL RX succeed with zero drops.
+        {
+            std::vector<uint8_t> decodedHarqProcs;
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::FD_FDD, MilliSeconds(1));
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<uint8_t>* out,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (decodedOk)
+                    {
+                        out->push_back(harqProcId);
+                    }
+                },
+                &decodedHarqProcs));
+
+            auto ul10 = rig.MakeUlGrant(10);
+            auto ul20 = rig.MakeUlGrant(20);
+            Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ul10]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ul10.tbsBytes));
+                phy->SendUlData(ul10, burst);
+            });
+            Simulator::Schedule(MilliSeconds(10),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 10, 1));
+
+            Simulator::Schedule(MilliSeconds(20), [phy = rig.uePhy, ul20]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ul20.tbsBytes));
+                phy->SendUlData(ul20, burst);
+            });
+            Simulator::Schedule(MilliSeconds(21),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 21, 2));
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  0u,
+                                  "FD-FDD must not incur HD-FDD UL->DL conflict drops");
+            NS_TEST_EXPECT_MSG_EQ(decodedHarqProcs.size(),
+                                  2u,
+                                  "FD-FDD must decode both simultaneous and 0 ms gap DL PDSCH");
+        }
+    }
+
+    /**
+     * @brief Verify UL delay slip reflection in residualTimingOffsetUs and eNB ISI degradation.
+     */
+    void VerifyUlDelaySlipResidualTiming()
+    {
+        // 1. HD-FDD TN: clean reference, 1 ms HD-FDD slip, 20 us partial slip,
+        //    multi-rep 1 ms slip, and causal-clamp late UL grant slip.
+        {
+            std::vector<CapturedUlTx> ulTxs;
+            std::vector<CapturedUlDecode> ulDecodes;
+            std::array<bool, 5> sendResults{};
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+
+            rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlTx>* out,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double rawSinrLinear,
+                    double /*rxPowerDbm*/) {
+                    out->push_back(CapturedUlTx{Simulator::Now(),
+                                                params->logicalSubframe,
+                                                params->repetitionIndex,
+                                                params->residualTimingOffsetUs,
+                                                rawSinrLinear});
+                },
+                &ulTxs));
+
+            rig.enbPhy->SetUlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlDecode>* out,
+                    uint16_t /*rnti*/,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double sinrDb,
+                    double bler,
+                    uint16_t reps) {
+                    out->push_back(CapturedUlDecode{harqProcId, decodedOk, sinrDb, bler, reps});
+                },
+                &ulDecodes));
+
+            // Trigger UL grants directly inside DlDataRxCallback right after m_rxBusyUntil = now.
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](EmtcPhyLoopbackRig* r,
+                    std::array<bool, 5>* results,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (!decodedOk)
+                    {
+                        return;
+                    }
+                    EmtcSchedulingGrant g;
+                    if (harqProcId == 0)
+                    {
+                        // A0: DL ends at 11 ms, UL targets 12 ms (full 1 ms guard -> 0 us slip).
+                        g = r->MakeUlGrant(12, 1, 0);
+                    }
+                    else if (harqProcId == 1)
+                    {
+                        // A1: DL ends at 21 ms, UL targets 21 ms (HD-FDD delays to 22 ms -> 1000 us).
+                        g = r->MakeUlGrant(21, 1, 1);
+                    }
+                    else if (harqProcId == 2)
+                    {
+                        // A2: DL ends at 31.02 ms, UL targets 32 ms (HD-FDD delays to 32.02 ms -> 20 us).
+                        g = r->MakeUlGrant(32, 1, 2);
+                    }
+                    else if (harqProcId == 3)
+                    {
+                        // A3: DL ends at 41 ms, 2-rep UL targets 41 ms (both reps delayed 1000 us).
+                        g = r->MakeUlGrant(41, 2, 3);
+                    }
+                    else
+                    {
+                        return;
+                    }
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    (*results)[harqProcId] = r->uePhy->SendUlData(g, burst);
+                },
+                &rig,
+                &sendResults));
+
+            Simulator::Schedule(MilliSeconds(10),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 10, 0));
+            Simulator::Schedule(MilliSeconds(20),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 20, 1));
+            Simulator::Schedule(MilliSeconds(30) + MicroSeconds(20),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 30, 2));
+            Simulator::Schedule(MilliSeconds(40),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 40, 3));
+
+            // A4: Late causal-clamp UL grant at t=50.5 ms targeting sf 50 (500 us slip).
+            EmtcSchedulingGrant lateGrant = rig.MakeUlGrant(50, 1, 4);
+            Simulator::Schedule(MilliSeconds(50) + MicroSeconds(500),
+                                [phy = rig.uePhy, lateGrant, &sendResults]() {
+                                    auto burst = CreateObject<PacketBurst>();
+                                    burst->AddPacket(Create<Packet>(lateGrant.tbsBytes));
+                                    sendResults[4] = phy->SendUlData(lateGrant, burst);
+                                });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            for (std::size_t i = 0; i < sendResults.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(sendResults[i],
+                                      true,
+                                      "SendUlData must schedule UL grant for case " << i);
+            }
+
+            // 1 + 1 + 1 + 2 + 1 = 6 UL subframes, 5 decoded bundles.
+            NS_TEST_EXPECT_MSG_EQ(ulTxs.size(), 6u, "Expected 6 transmitted UL subframes");
+            NS_TEST_EXPECT_MSG_EQ(ulDecodes.size(), 5u, "Expected 5 eNB UL decode evaluations");
+            if (ulTxs.size() == 6u && ulDecodes.size() == 5u)
+            {
+                // A0: Clean reference (0 us slip, TX at 12 ms -> EndRx at 13 ms).
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[0].rxEndTime,
+                                      MilliSeconds(13),
+                                      "A0 TX starts at 12 ms");
+                NS_TEST_EXPECT_MSG_EQ_TOL(ulTxs[0].residualTimingOffsetUs,
+                                          0.0,
+                                          1e-9,
+                                          "A0 clean UL must have zero residual timing offset");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[0].decodedOk, true, "A0 clean UL must decode");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[0].bler,
+                                      0.01,
+                                      "A0 clean UL BLER must be negligible");
+                const double cleanSinrDb = ulDecodes[0].sinrDb;
+                NS_TEST_EXPECT_MSG_GT(cleanSinrDb, 15.0, "A0 clean UL SINR sanity check");
+
+                // A1: 1 ms HD-FDD UL delay slip (TX delayed 21 -> 22 ms -> EndRx at 23 ms).
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[1].rxEndTime,
+                                      MilliSeconds(23),
+                                      "A1 HD-FDD guard must delay UL TX to 22 ms");
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulTxs[1].residualTimingOffsetUs),
+                                          1000.0,
+                                          1e-3,
+                                          "A1 1 ms HD-FDD UL slip must be reflected as 1000 us");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[1].sinrDb,
+                                      cleanSinrDb - 35.0,
+                                      "A1 1 ms UL slip must cause ~40 dB ISI SINR collapse at eNB");
+                NS_TEST_EXPECT_MSG_GT(ulDecodes[1].bler,
+                                      0.99,
+                                      "A1 1 ms UL slip BLER must exceed 0.99");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[1].decodedOk,
+                                      false,
+                                      "A1 1 ms UL slip must fail decode");
+
+                // A2: 20 us partial sub-symbol HD-FDD UL slip (TX delayed 32.00 -> 32.02 ms).
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[2].rxEndTime,
+                                      MilliSeconds(33) + MicroSeconds(20),
+                                      "A2 HD-FDD guard must delay UL TX to 32.02 ms");
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulTxs[2].residualTimingOffsetUs),
+                                          20.0,
+                                          1e-3,
+                                          "A2 20 us HD-FDD UL slip must be reflected as 20 us");
+                const double expected20UsSinrDb = EmtcCommon::LinearToDb(
+                    rig.enbPhy->GetErrorModel()->ComputeSubframeEffectiveSinr(ulTxs[2].rawSinrLinear,
+                                                                              false,
+                                                                              0.0,
+                                                                              20.0));
+                NS_TEST_EXPECT_MSG_EQ_TOL(ulDecodes[2].sinrDb,
+                                          expected20UsSinrDb,
+                                          0.1,
+                                          "A2 eNB UL SINR must match error-model 20 us partial ISI");
+                NS_TEST_EXPECT_MSG_LT(
+                    ulDecodes[2].sinrDb,
+                    cleanSinrDb - 15.0,
+                    "A2 20 us UL slip (> 4.69 us CP) must significantly degrade SINR");
+                NS_TEST_EXPECT_MSG_GT(
+                    ulDecodes[2].sinrDb,
+                    ulDecodes[1].sinrDb + 10.0,
+                    "A2 20 us partial slip must stay above complete 1 ms ISI collapse");
+
+                // A3: Multi-repetition 2-rep HD-FDD 1 ms slip (both reps carry 1000 us slip).
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[3].rxEndTime,
+                                      MilliSeconds(43),
+                                      "A3 rep 0 delayed to 42 ms");
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[4].rxEndTime,
+                                      MilliSeconds(44),
+                                      "A3 rep 1 delayed to 43 ms");
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulTxs[3].residualTimingOffsetUs),
+                                          1000.0,
+                                          1e-3,
+                                          "A3 rep 0 must reflect 1000 us UL delay slip");
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulTxs[4].residualTimingOffsetUs),
+                                          1000.0,
+                                          1e-3,
+                                          "A3 rep 1 must reflect 1000 us UL delay slip");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[3].sinrDb,
+                                      cleanSinrDb - 30.0,
+                                      "A3 2-rep 1 ms UL slip must still collapse combined SINR");
+                NS_TEST_EXPECT_MSG_GT(ulDecodes[3].bler,
+                                      0.99,
+                                      "A3 2-rep 1 ms UL slip BLER > 0.99");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[3].decodedOk,
+                                      false,
+                                      "A3 2-rep 1 ms UL slip fails");
+
+                // A4: Causal-clamp late UL grant slip (500 us slip without HD-FDD conflict).
+                NS_TEST_EXPECT_MSG_EQ(ulTxs[5].rxEndTime,
+                                      MilliSeconds(51) + MicroSeconds(500),
+                                      "A4 causal-clamped UL TX starts at 50.5 ms");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    std::abs(ulTxs[5].residualTimingOffsetUs),
+                    500.0,
+                    1e-3,
+                    "A4 500 us causal-clamp slip must be reflected in residualTimingOffsetUs");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[4].sinrDb,
+                                      cleanSinrDb - 35.0,
+                                      "A4 500 us causal-clamp UL slip must collapse eNB UL SINR");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[4].decodedOk,
+                                      false,
+                                      "A4 500 us UL slip must fail decode");
+            }
+        }
+
+        // 2. FD-FDD control case: DL ends at 11 ms, UL targets 11 ms -> no delay, 0 us slip.
+        {
+            std::vector<CapturedUlTx> ulTxs;
+            std::vector<CapturedUlDecode> ulDecodes;
+            bool sendOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::FD_FDD, MilliSeconds(1));
+
+            rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlTx>* out,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double rawSinrLinear,
+                    double /*rxPowerDbm*/) {
+                    out->push_back(CapturedUlTx{Simulator::Now(),
+                                                params->logicalSubframe,
+                                                params->repetitionIndex,
+                                                params->residualTimingOffsetUs,
+                                                rawSinrLinear});
+                },
+                &ulTxs));
+
+            rig.enbPhy->SetUlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlDecode>* out,
+                    uint16_t /*rnti*/,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double sinrDb,
+                    double bler,
+                    uint16_t reps) {
+                    out->push_back(CapturedUlDecode{harqProcId, decodedOk, sinrDb, bler, reps});
+                },
+                &ulDecodes));
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](EmtcPhyLoopbackRig* r,
+                    bool* okOut,
+                    uint8_t /*harqProcId*/,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (!decodedOk)
+                    {
+                        return;
+                    }
+                    EmtcSchedulingGrant g = r->MakeUlGrant(11, 1, 0);
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    *okOut = r->uePhy->SendUlData(g, burst);
+                },
+                &rig,
+                &sendOk));
+
+            Simulator::Schedule(MilliSeconds(10),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 10, 0));
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(sendOk, true, "FD-FDD UL grant scheduled");
+            NS_TEST_EXPECT_MSG_EQ(ulTxs.size(), 1u, "FD-FDD transmitted 1 UL subframe");
+            NS_TEST_EXPECT_MSG_EQ(ulDecodes.size(), 1u, "FD-FDD decoded 1 UL bundle");
+            if (ulTxs.size() == 1u && ulDecodes.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulTxs[0].rxEndTime,
+                    MilliSeconds(12),
+                    "FD-FDD must transmit immediately at 11 ms without switching delay");
+                NS_TEST_EXPECT_MSG_EQ_TOL(ulTxs[0].residualTimingOffsetUs,
+                                          0.0,
+                                          1e-9,
+                                          "FD-FDD unslipped UL must have zero residual timing");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[0].decodedOk,
+                                      true,
+                                      "FD-FDD unslipped UL must decode");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[0].bler, 0.01, "FD-FDD unslipped UL BLER < 0.01");
+            }
+        }
+
+        // 3. NTN GEO HD-FDD 1 ms UL delay slip: slip must still be reflected when ntnEnabled is true.
+        {
+            std::vector<CapturedUlTx> ulTxs;
+            std::vector<CapturedUlDecode> ulDecodes;
+            bool sendOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1), true);
+            const Time oneWayDelay = rig.uePhy->GetCurrentNtnLinkState().totalOneWayDelay;
+            const uint64_t targetSf = 300;
+            const Time nominalTxStart = MilliSeconds(targetSf) - oneWayDelay;
+
+            rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlTx>* out,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double rawSinrLinear,
+                    double /*rxPowerDbm*/) {
+                    out->push_back(CapturedUlTx{Simulator::Now(),
+                                                params->logicalSubframe,
+                                                params->repetitionIndex,
+                                                params->residualTimingOffsetUs,
+                                                rawSinrLinear});
+                },
+                &ulTxs));
+
+            rig.enbPhy->SetUlDataRxCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlDecode>* out,
+                    uint16_t /*rnti*/,
+                    uint8_t harqProcId,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double sinrDb,
+                    double bler,
+                    uint16_t reps) {
+                    out->push_back(CapturedUlDecode{harqProcId, decodedOk, sinrDb, bler, reps});
+                },
+                &ulDecodes));
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](EmtcPhyLoopbackRig* r,
+                    uint64_t sf,
+                    bool* okOut,
+                    uint8_t /*harqProcId*/,
+                    bool decodedOk,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinrDb*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (!decodedOk)
+                    {
+                        return;
+                    }
+                    EmtcSchedulingGrant g = r->MakeUlGrant(sf, 1, 0);
+                    g.kOffsetMs = r->uePhy->GetSib31Config().kCellOffsetMs;
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(g.tbsBytes));
+                    *okOut = r->uePhy->SendUlData(g, burst);
+                },
+                &rig,
+                targetSf,
+                &sendOk));
+
+            Simulator::Schedule(nominalTxStart - MilliSeconds(1),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                rig.MakeDlUnicastSignal(EmtcSignalType::DL_PDSCH, 100, 0));
+
+            Simulator::Stop(MilliSeconds(250));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(sendOk, true, "NTN HD-FDD UL grant scheduled");
+            NS_TEST_EXPECT_MSG_EQ(ulTxs.size(), 1u, "NTN HD-FDD transmitted 1 UL subframe");
+            NS_TEST_EXPECT_MSG_EQ(ulDecodes.size(), 1u, "NTN HD-FDD evaluated 1 UL bundle");
+            if (ulTxs.size() == 1u && ulDecodes.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulTxs[0].rxEndTime,
+                    nominalTxStart + MilliSeconds(2),
+                    "NTN HD-FDD guard must delay UL TX by 1 ms past nominalTxStart");
+                NS_TEST_EXPECT_MSG_EQ_TOL(std::abs(ulTxs[0].residualTimingOffsetUs),
+                                          1000.0,
+                                          1e-3,
+                                          "NTN HD-FDD 1 ms UL slip must be reflected as 1000 us");
+                NS_TEST_EXPECT_MSG_LT(ulDecodes[0].sinrDb,
+                                      -10.0,
+                                      "NTN HD-FDD 1 ms UL slip must collapse eNB UL SINR via ISI");
+                NS_TEST_EXPECT_MSG_GT(ulDecodes[0].bler,
+                                      0.99,
+                                      "NTN HD-FDD 1 ms UL slip BLER > 0.99");
+                NS_TEST_EXPECT_MSG_EQ(ulDecodes[0].decodedOk,
+                                      false,
+                                      "NTN HD-FDD 1 ms UL slip must fail UL decoding");
+            }
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyHdFddUlToDlGuard();
+        VerifyUlDelaySlipResidualTiming();
+    }
+};
+
 /**
  * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
@@ -978,6 +2008,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcPowerSavingPsmEdrxTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcRachCeLevelsAndCollisionTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcTnEndToEndUdpAndSchedulerTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcHdFddGuardAndUlDelaySlipTestCase(), TestCase::Duration::QUICK);
     }
 };
 
