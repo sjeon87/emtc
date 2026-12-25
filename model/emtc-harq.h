@@ -64,6 +64,17 @@ struct EmtcHarqRxProcess
 
 /**
  * @ingroup emtc
+ * @brief Descriptor for an in-flight feedback-disabled (Mode B or downgraded Mode A->B)
+ *        UL PUSCH occasion awaiting arrival over NTN K_offset RTT after early HARQ release.
+ */
+struct EmtcDisabledUlOccasion
+{
+    uint64_t dataStartAbsSf{0}; ///< Scheduled UL PUSCH start subframe (logicalSubframe)
+    uint64_t dataEndAbsSf{0};   ///< Scheduled UL PUSCH end subframe (inclusive)
+};
+
+/**
+ * @ingroup emtc
  * @brief Aggregate HARQ statistics for a UE/direction entity.
  */
 struct EmtcHarqStats
@@ -156,6 +167,20 @@ class EmtcHarqEntity : public Object
     std::optional<uint8_t> PeekIdleProcess() const;
 
     /**
+     * @brief Inspect the next IDLE feedback-disabled (Mode B) HARQ process without advancing
+     *        the allocation cursor.
+     * @return Process ID if an idle Mode B process is available, std::nullopt otherwise.
+     */
+    std::optional<uint8_t> PeekIdleProcessWithFeedbackDisabled() const;
+
+    /**
+     * @brief Commit allocation of a specific IDLE HARQ process and advance the cursor past it.
+     * @param processId Process index to allocate.
+     * @return True if @p processId was valid and IDLE, false otherwise.
+     */
+    bool AllocateSpecificIdleProcess(uint8_t processId);
+
+    /**
      * @brief Find an IDLE HARQ process available for a new TB.
      * @return Process ID if available, std::nullopt if all processes are busy (HARQ stall).
      */
@@ -208,6 +233,43 @@ class EmtcHarqEntity : public Object
     const EmtcHarqTxProcess& GetTxProcess(uint8_t processId) const;
 
     /**
+     * @brief Check whether an arriving UL PUSCH bundle at @p logicalSubframe corresponds to
+     *        an in-flight Mode B or downgraded Mode A->B UL grant occasion.
+     * @param processId Process index.
+     * @param logicalSubframe Scheduled UL PUSCH start subframe (grant.dataStartAbsSf).
+     * @return True if this UL PUSCH occasion was scheduled without HARQ feedback.
+     */
+    bool IsDisabledUlOccasion(uint8_t processId, uint64_t logicalSubframe) const;
+
+    /**
+     * @brief Check whether an arriving UL PUSCH bundle at @p logicalSubframe may read,
+     *        update, or clear the RX soft-combining buffer for @p processId.
+     *
+     * Bypasses soft combining for in-flight Mode B/downgraded UL occasions, Mode B processes,
+     * and stale UL arrivals that do not match an active Mode A UL grant's dataStartAbsSf,
+     * while preserving direct PHY Mode A soft-combining probes when the process is IDLE.
+     *
+     * @param processId Process index.
+     * @param logicalSubframe Scheduled UL PUSCH start subframe (grant.dataStartAbsSf).
+     * @return True if the UL PUSCH arrival should use the RX soft buffer.
+     */
+    bool ShouldUseUlRxSoftBuffer(uint8_t processId, uint64_t logicalSubframe) const;
+
+    /**
+     * @brief Check whether an arriving UL PUSCH bundle at @p logicalSubframe should drive
+     *        HARQ ACK/NACK feedback for @p processId.
+     *
+     * Returns true only when @p processId is actively tracking a Mode A UL grant whose
+     * scheduled dataStartAbsSf matches @p logicalSubframe and the occasion is not a tracked
+     * feedback-disabled/downgraded UL grant.
+     *
+     * @param processId Process index.
+     * @param logicalSubframe Scheduled UL PUSCH start subframe (grant.dataStartAbsSf).
+     * @return True if ReceiveFeedback() should be invoked for this UL PUSCH arrival.
+     */
+    bool IsUlRxFeedbackEligible(uint8_t processId, uint64_t logicalSubframe) const;
+
+    /**
      * @brief Update RX soft-combining buffer upon receiving a TB repetition bundle.
      *
      * For feedback-disabled (Mode B) processes, soft combining is bypassed and the RX soft
@@ -241,8 +303,20 @@ class EmtcHarqEntity : public Object
     EmtcHarqStats GetStats() const;
 
   private:
+    /**
+     * @brief Record an in-flight feedback-disabled/downgraded UL PUSCH occasion for @p processId.
+     * @param processId Process index.
+     * @param dataStartAbsSf Scheduled UL PUSCH start subframe.
+     * @param dataEndAbsSf Scheduled UL PUSCH end subframe (inclusive).
+     */
+    void RecordDisabledUlOccasion(uint8_t processId,
+                                  uint64_t dataStartAbsSf,
+                                  uint64_t dataEndAbsSf);
+
     std::vector<EmtcHarqTxProcess> m_txProcesses; ///< TX HARQ processes
     std::vector<EmtcHarqRxProcess> m_rxProcesses; ///< RX soft-combining buffers
+    std::vector<std::vector<EmtcDisabledUlOccasion>>
+        m_disabledUlOccasions;                    ///< In-flight Mode B/downgraded UL PUSCH windows
     uint8_t m_numProcesses{8};                    ///< Active HARQ process count
     uint8_t m_maxRetx{3};                         ///< Max retransmissions
     uint8_t m_nextAllocCursor{0};                 ///< Round-robin allocation cursor

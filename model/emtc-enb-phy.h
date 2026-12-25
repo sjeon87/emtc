@@ -43,6 +43,18 @@ class EmtcEnbPhy : public EmtcPhy
     /// (rnti, harqProcId, decodedOk, burst, combinedSinrDb, bler, repetitions)
     using UlDataRxCallback =
         Callback<void, uint16_t, uint8_t, bool, Ptr<PacketBurst>, double, double, uint16_t>;
+    /// Extended callback invoked when UL PUSCH TB decoding finishes, including the scheduled
+    /// PUSCH start subframe (logicalSubframe / grant.dataStartAbsSf):
+    /// (rnti, harqProcId, decodedOk, burst, combinedSinrDb, bler, repetitions, logicalSubframe)
+    using UlDataRxWithSubframeCallback = Callback<void,
+                                                  uint16_t,
+                                                  uint8_t,
+                                                  bool,
+                                                  Ptr<PacketBurst>,
+                                                  double,
+                                                  double,
+                                                  uint16_t,
+                                                  uint64_t>;
     /// Callback invoked when UL control message (PRACH, HARQ-ACK, BSR, CQI, Msg3) is decoded
     using UlCtrlRxCallback = Callback<void, Ptr<EmtcControlMessage>, double>;
 
@@ -143,6 +155,11 @@ class EmtcEnbPhy : public EmtcPhy
     // Upper-layer callback setters
     void SetSubframeIndicationCallback(SubframeIndicationCallback cb);
     void SetUlDataRxCallback(UlDataRxCallback cb);
+    /**
+     * @brief Register UL data reception callback including the scheduled logical subframe.
+     * @param cb Extended callback carrying logicalSubframe (grant.dataStartAbsSf).
+     */
+    void SetUlDataRxWithSubframeCallback(UlDataRxWithSubframeCallback cb);
     void SetUlCtrlRxCallback(UlCtrlRxCallback cb);
 
     /**
@@ -161,6 +178,7 @@ class EmtcEnbPhy : public EmtcPhy
         uint16_t tbsBytes{0};
         uint8_t numPrbs{0};
         uint16_t totalRepetitions{1};
+        uint64_t logicalSubframe{0};
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
         std::vector<double> subframeSinrs;
@@ -214,6 +232,7 @@ class EmtcEnbPhy : public EmtcPhy
 
     SubframeIndicationCallback m_subframeCb;
     UlDataRxCallback m_ulDataRxCb;
+    UlDataRxWithSubframeCallback m_ulDataRxWithSfCb;
     UlCtrlRxCallback m_ulCtrlRxCb;
 
     /// Trace fired on every UL TB decode: (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)

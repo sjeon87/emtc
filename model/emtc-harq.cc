@@ -89,8 +89,10 @@ EmtcHarqEntity::Configure(uint8_t numProcesses, uint8_t maxRetx, bool defaultFee
 
     m_txProcesses.clear();
     m_rxProcesses.clear();
+    m_disabledUlOccasions.clear();
     m_txProcesses.resize(m_numProcesses);
     m_rxProcesses.resize(m_numProcesses);
+    m_disabledUlOccasions.resize(m_numProcesses);
 
     for (uint8_t i = 0; i < m_numProcesses; ++i)
     {
@@ -112,9 +114,20 @@ EmtcHarqEntity::SetProcessFeedbackEnabled(uint8_t processId, bool enabled)
     if (!enabled)
     {
         ClearRxSoftBuffer(processId);
+        if ((proc.state == EmtcHarqTxState::TRANSMITTING ||
+             proc.state == EmtcHarqTxState::AWAITING_FEEDBACK) &&
+            proc.lastGrant.direction == EmtcDirection::UPLINK &&
+            proc.lastGrant.harqFeedbackEnabled)
+        {
+            RecordDisabledUlOccasion(processId,
+                                     proc.lastGrant.dataStartAbsSf,
+                                     proc.lastGrant.dataEndAbsSf);
+        }
+
         if (proc.state == EmtcHarqTxState::AWAITING_FEEDBACK ||
             proc.state == EmtcHarqTxState::RETX_REQUIRED)
         {
+            proc.lastGrant.harqFeedbackEnabled = false;
             proc.state = EmtcHarqTxState::IDLE;
             proc.payloadBurst = nullptr;
             proc.retxCount = 0;
@@ -158,6 +171,22 @@ EmtcHarqEntity::IsProcessFeedbackEnabled(uint8_t processId) const
 void
 EmtcHarqEntity::UpdateSubframe(uint64_t currentAbsSf)
 {
+    // Retain in-flight Mode B/downgraded UL PUSCH windows past dataEndAbsSf to cover
+    // feeder/HD-FDD arrival slip before pruning unarrived occasions.
+    constexpr uint64_t kDisabledUlOccasionRetentionSf = 64;
+    for (auto& occasions : m_disabledUlOccasions)
+    {
+        occasions.erase(
+            std::remove_if(occasions.begin(),
+                           occasions.end(),
+                           [currentAbsSf](const EmtcDisabledUlOccasion& occ) {
+                               return currentAbsSf > occ.dataEndAbsSf &&
+                                      (currentAbsSf - occ.dataEndAbsSf) >
+                                          kDisabledUlOccasionRetentionSf;
+                           }),
+            occasions.end());
+    }
+
     for (auto& proc : m_txProcesses)
     {
         const bool grantFeedbackEnabled =
@@ -224,12 +253,38 @@ EmtcHarqEntity::PeekIdleProcess() const
 }
 
 std::optional<uint8_t>
+EmtcHarqEntity::PeekIdleProcessWithFeedbackDisabled() const
+{
+    for (uint8_t offset = 0; offset < m_numProcesses; ++offset)
+    {
+        uint8_t idx = static_cast<uint8_t>((m_nextAllocCursor + offset) % m_numProcesses);
+        if (m_txProcesses[idx].state == EmtcHarqTxState::IDLE &&
+            !m_txProcesses[idx].feedbackEnabled)
+        {
+            return idx;
+        }
+    }
+    return std::nullopt;
+}
+
+bool
+EmtcHarqEntity::AllocateSpecificIdleProcess(uint8_t processId)
+{
+    if (processId >= m_numProcesses || m_txProcesses[processId].state != EmtcHarqTxState::IDLE)
+    {
+        return false;
+    }
+    m_nextAllocCursor = static_cast<uint8_t>((processId + 1) % m_numProcesses);
+    return true;
+}
+
+std::optional<uint8_t>
 EmtcHarqEntity::AllocateIdleProcess()
 {
     auto idx = PeekIdleProcess();
     if (idx.has_value())
     {
-        m_nextAllocCursor = static_cast<uint8_t>((*idx + 1) % m_numProcesses);
+        AllocateSpecificIdleProcess(*idx);
     }
     return idx;
 }
@@ -252,10 +307,14 @@ EmtcHarqEntity::StartNewTransmission(uint8_t processId,
     proc.lastGrant = grant;
     proc.payloadBurst = (proc.feedbackEnabled && burst) ? burst->Copy() : nullptr;
 
+    ClearRxSoftBuffer(processId);
     ++m_stats.newTxCount;
     if (!proc.feedbackEnabled)
     {
-        ClearRxSoftBuffer(processId);
+        if (grant.direction == EmtcDirection::UPLINK)
+        {
+            RecordDisabledUlOccasion(processId, grant.dataStartAbsSf, grant.dataEndAbsSf);
+        }
         ++m_stats.feedbackDisabledTxCount;
     }
 }
@@ -309,6 +368,7 @@ EmtcHarqEntity::ReceiveFeedback(uint8_t processId, bool ack)
             proc.state = EmtcHarqTxState::IDLE;
             proc.payloadBurst = nullptr;
             proc.retxCount = 0;
+            ClearRxSoftBuffer(processId);
         }
         else
         {
@@ -341,6 +401,97 @@ EmtcHarqEntity::GetTxProcess(uint8_t processId) const
 {
     NS_ABORT_MSG_IF(processId >= m_numProcesses, "HARQ processId out of range");
     return m_txProcesses[processId];
+}
+
+bool
+EmtcHarqEntity::IsDisabledUlOccasion(uint8_t processId, uint64_t logicalSubframe) const
+{
+    if (processId >= m_numProcesses)
+    {
+        return false;
+    }
+    for (const auto& occ : m_disabledUlOccasions[processId])
+    {
+        if (occ.dataStartAbsSf == logicalSubframe)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+EmtcHarqEntity::ShouldUseUlRxSoftBuffer(uint8_t processId, uint64_t logicalSubframe) const
+{
+    if (processId >= m_numProcesses)
+    {
+        return false;
+    }
+    if (IsDisabledUlOccasion(processId, logicalSubframe))
+    {
+        return false;
+    }
+    const auto& proc = m_txProcesses[processId];
+    if (!proc.feedbackEnabled)
+    {
+        return false;
+    }
+    if (proc.state == EmtcHarqTxState::TRANSMITTING ||
+        proc.state == EmtcHarqTxState::AWAITING_FEEDBACK)
+    {
+        return proc.lastGrant.harqFeedbackEnabled &&
+               proc.lastGrant.direction == EmtcDirection::UPLINK &&
+               proc.lastGrant.dataStartAbsSf == logicalSubframe;
+    }
+    if (proc.state == EmtcHarqTxState::RETX_REQUIRED)
+    {
+        return false;
+    }
+    // proc.state == IDLE, feedback enabled, and not a tracked disabled UL occasion:
+    // preserve direct PHY Mode A soft-combining probes.
+    return true;
+}
+
+bool
+EmtcHarqEntity::IsUlRxFeedbackEligible(uint8_t processId, uint64_t logicalSubframe) const
+{
+    if (processId >= m_numProcesses)
+    {
+        return false;
+    }
+    if (IsDisabledUlOccasion(processId, logicalSubframe))
+    {
+        return false;
+    }
+    const auto& proc = m_txProcesses[processId];
+    if (!proc.feedbackEnabled || !proc.lastGrant.harqFeedbackEnabled)
+    {
+        return false;
+    }
+    if (proc.state != EmtcHarqTxState::TRANSMITTING &&
+        proc.state != EmtcHarqTxState::AWAITING_FEEDBACK)
+    {
+        return false;
+    }
+    return proc.lastGrant.direction == EmtcDirection::UPLINK &&
+           proc.lastGrant.dataStartAbsSf == logicalSubframe;
+}
+
+void
+EmtcHarqEntity::RecordDisabledUlOccasion(uint8_t processId,
+                                         uint64_t dataStartAbsSf,
+                                         uint64_t dataEndAbsSf)
+{
+    auto& list = m_disabledUlOccasions[processId];
+    for (auto& occ : list)
+    {
+        if (occ.dataStartAbsSf == dataStartAbsSf)
+        {
+            occ.dataEndAbsSf = std::max(occ.dataEndAbsSf, dataEndAbsSf);
+            return;
+        }
+    }
+    list.push_back(EmtcDisabledUlOccasion{dataStartAbsSf, dataEndAbsSf});
 }
 
 std::pair<double, uint8_t>

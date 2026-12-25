@@ -109,7 +109,7 @@ EmtcEnbMac::SetPhy(Ptr<EmtcEnbPhy> phy)
     if (m_phy)
     {
         m_phy->SetSubframeIndicationCallback(MakeCallback(&EmtcEnbMac::OnSubframeIndication, this));
-        m_phy->SetUlDataRxCallback(MakeCallback(&EmtcEnbMac::OnUlDataRx, this));
+        m_phy->SetUlDataRxWithSubframeCallback(MakeCallback(&EmtcEnbMac::OnUlDataRx, this));
         m_phy->SetUlCtrlRxCallback(MakeCallback(&EmtcEnbMac::OnUlCtrlRx, this));
         m_phy->SetRachCeConfigs(m_rachCeConfigs);
         if (m_scheduler)
@@ -588,7 +588,8 @@ EmtcEnbMac::OnUlDataRx(uint16_t rnti,
                        Ptr<PacketBurst> burst,
                        double combinedSinrDb,
                        double bler,
-                       uint16_t repetitions)
+                       uint16_t repetitions,
+                       uint64_t logicalSubframe)
 {
     (void)bler;
     auto ueIt = m_ueSchedMap.find(rnti);
@@ -599,15 +600,14 @@ EmtcEnbMac::OnUlDataRx(uint16_t rnti,
 
     // Estimate per-subframe UL SINR from repetition-combined SINR for adaptive MCS/reps.
     double perSfSinrDb =
-        combinedSinrDb - EmtcCommon::LinearToDb(static_cast<double>(std::max<uint16_t>(1, repetitions)));
+        combinedSinrDb -
+        EmtcCommon::LinearToDb(static_cast<double>(std::max<uint16_t>(1, repetitions)));
     ueIt->second.ulSinrDb = 0.7 * ueIt->second.ulSinrDb + 0.3 * perSfSinrDb;
 
-    if (ueIt->second.ulHarq && harqProcId < ueIt->second.ulHarq->GetNumProcesses())
+    if (ueIt->second.ulHarq &&
+        ueIt->second.ulHarq->IsUlRxFeedbackEligible(harqProcId, logicalSubframe))
     {
-        if (ueIt->second.ulHarq->IsProcessFeedbackEnabled(harqProcId))
-        {
-            ueIt->second.ulHarq->ReceiveFeedback(harqProcId, decodedOk);
-        }
+        ueIt->second.ulHarq->ReceiveFeedback(harqProcId, decodedOk);
     }
 
     if (decodedOk && burst)

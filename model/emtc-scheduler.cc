@@ -415,12 +415,24 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
                                         uePucchStart,
                                         uePucchEnd))
     {
-        return std::nullopt;
+        if (isRetx)
+        {
+            return std::nullopt;
+        }
+        // Mixed DL Mode A/B fallback: when the UL PUCCH window is blocked (e.g., by pipelined
+        // UL Mode B PUSCHs), fall back to an idle feedback-disabled DL process requiring no PUCCH.
+        auto fallbackId = ue.dlHarq->PeekIdleProcessWithFeedbackDisabled();
+        if (!fallbackId.has_value())
+        {
+            return std::nullopt;
+        }
+        harqId = fallbackId;
+        fbEnabled = false;
     }
 
-    if (!isRetx)
+    if (!isRetx && !ue.dlHarq->AllocateSpecificIdleProcess(*harqId))
     {
-        ue.dlHarq->AllocateIdleProcess();
+        return std::nullopt;
     }
 
     // Reserve DL narrowbands and UE busy window.
