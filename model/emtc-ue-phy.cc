@@ -464,7 +464,8 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
     Time targetEnbTime = MilliSeconds(grant.dataStartAbsSf);
     Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
 
-    Time txStartTime = targetEnbTime - oneWayDelay;
+    Time nominalTxStartTime = targetEnbTime - oneWayDelay;
+    Time txStartTime = nominalTxStartTime;
     if (txStartTime < now)
     {
         // Allow small sub-millisecond timing jitter in TN, but reject non-causal NTN K_offset!
@@ -481,10 +482,15 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
     }
 
     // HD-FDD guard check: ensure at least m_hdFddSwitchGuard after last RX if HD-FDD.
-    if (m_duplexMode == EmtcDuplexMode::HD_FDD && txStartTime < m_rxBusyUntil + m_hdFddSwitchGuard)
+    if (m_duplexMode == EmtcDuplexMode::HD_FDD && m_rxBusyUntil.IsStrictlyPositive() &&
+        txStartTime < m_rxBusyUntil + m_hdFddSwitchGuard)
     {
         txStartTime = m_rxBusyUntil + m_hdFddSwitchGuard;
     }
+
+    // Any causal clamp or HD-FDD switching delay relative to nominal TA-aligned TX start
+    // manifests as UL arrival timing slip at the eNB receiver (causing ISI beyond normal CP).
+    double ulDelaySlipUs = (txStartTime - nominalTxStartTime).GetSeconds() * 1e6;
 
     uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
     uint8_t numSystemNbs = GetNumNarrowbands();
@@ -557,7 +563,7 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
         sig->logicalSubframe = grant.dataStartAbsSf;
         sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
         sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
-        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs;
+        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs + ulDelaySlipUs;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
                                                                          m_systemPrbs,
@@ -605,6 +611,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
 
     Time now = Simulator::Now();
     Time txStartTime = now;
+    double ulDelaySlipUs = 0.0;
     if (targetEnbAbsSf > 0)
     {
         Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
@@ -613,11 +620,18 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
         {
             txStartTime = desired;
         }
+        if (m_duplexMode == EmtcDuplexMode::HD_FDD && m_rxBusyUntil.IsStrictlyPositive() &&
+            txStartTime < m_rxBusyUntil + m_hdFddSwitchGuard)
+        {
+            txStartTime = m_rxBusyUntil + m_hdFddSwitchGuard;
+        }
+        ulDelaySlipUs = (txStartTime - desired).GetSeconds() * 1e6;
     }
     else if (m_duplexMode == EmtcDuplexMode::HD_FDD)
     {
         // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
-        if (!m_dlAccumulators.empty() || now < m_rxBusyUntil + m_hdFddSwitchGuard)
+        if (!m_dlAccumulators.empty() ||
+            (m_rxBusyUntil.IsStrictlyPositive() && now < m_rxBusyUntil + m_hdFddSwitchGuard))
         {
             return false;
         }
@@ -655,7 +669,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
             (targetEnbAbsSf > 0) ? targetEnbAbsSf : static_cast<uint64_t>(now.GetMilliSeconds());
         sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
         sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
-        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs;
+        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs + ulDelaySlipUs;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
                                                                          m_systemPrbs,
@@ -735,15 +749,17 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     }
 
     Time now = Simulator::Now();
+    Time rxStart = (now > params->duration) ? (now - params->duration) : Seconds(0.0);
 
-    // HD-FDD collision check: if UE is actively transmitting or within TX->RX guard time,
-    // DL unicast reception collides with UL TX (broadcasts are exempt when idle).
+    // HD-FDD Type B UL->DL guard check (TS 36.211 / TS 36.213 Sec. 4.3):
+    // Unicast DL reception must start at least m_hdFddSwitchGuard after UL TX completion.
     if (m_duplexMode == EmtcDuplexMode::HD_FDD && !isBroadcast &&
-        now < m_txBusyUntil + m_hdFddSwitchGuard)
+        m_txBusyUntil.IsStrictlyPositive() && rxStart < m_txBusyUntil + m_hdFddSwitchGuard)
     {
         ++m_hdFddConflictDrops;
-        NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at t=" << now.GetMilliSeconds()
-                                << " ms");
+        NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at rxStart="
+                                << rxStart.GetMilliSeconds() << " ms (txBusyUntil="
+                                << m_txBusyUntil.GetMilliSeconds() << " ms)");
         return;
     }
 
