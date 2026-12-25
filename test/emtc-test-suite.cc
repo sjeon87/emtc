@@ -11753,7 +11753,10 @@ class EmtcCatM2SingleNarrowbandDlBlerTestCase : public TestCase
             cell.ueDev->GetPhy()->TraceConnectWithoutContext("DlPhyRx", cell.traceCb);
             cell.traceConnected = true;
 
-            cell.helper->Attach(cell.ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            cell.helper->Attach(cell.ueDevs,
+                                enbDev,
+                                EmtcCeMode::CE_MODE_A,
+                                EmtcCeLevel::CE_LEVEL_0);
             const uint16_t rnti = cell.ueDev->GetRrc()->GetRnti();
             enbDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{24}, uint16_t{1});
 
@@ -11896,6 +11899,1692 @@ class EmtcCatM2SingleNarrowbandDlBlerTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Sec. 4.3 (HD-FDD Type B), TS 36.321 Sec. 5.4.5 (BSR), and
+ *        TS 36.331 Sec. 5.3.8.3 & Sec. 5.3.11 (RRC Release / RLF PHY reset) against leaked
+ *        EmtcUePhy m_dlAccumulators entries permanently deadlocking HD-FDD UL BSR and CQI.
+ */
+class EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase : public TestCase
+{
+  public:
+    EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase()
+        : TestCase("eMTC UE PHY DL accumulator cleanup and HD-FDD UL BSR and CQI deadlock "
+                   "prevention")
+    {
+    }
+
+  private:
+    static constexpr uint16_t kRnti = EmtcPhyLoopbackRig::kRnti; ///< Default connected UE C-RNTI
+
+    /**
+     * @brief Captured UL_PUCCH control message observed on the passive UL spectrum probe.
+     */
+    struct CapturedUlCtrl
+    {
+        Time rxEndTime;                                    ///< Probe EndRx timestamp
+        EmtcControlMessage::MessageType msgType{
+            EmtcControlMessage::MessageType::BSR};         ///< Decoded control message type
+        uint16_t rnti{0};                                  ///< Source UE RNTI on UL_PUCCH
+        uint32_t bufferBytes{0};                           ///< Reported BSR bytes (0 for CQI)
+    };
+
+    /**
+     * @brief Attach passive UL_PUCCH control capture callback on an EmtcPhyLoopbackRig.
+     *
+     * @param rig PHY loopback rig owning ulProbeSpec.
+     * @param out Destination vector (must outlive @p rig).
+     */
+    static void AttachUlControlProbe(EmtcPhyLoopbackRig& rig, std::vector<CapturedUlCtrl>* out)
+    {
+        rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+            +[](std::vector<CapturedUlCtrl>* dst,
+                Ptr<const EmtcSpectrumSignalParameters> params,
+                double /*rawSinrLinear*/,
+                double /*rxPowerDbm*/) {
+                if (!dst || !params || params->signalType != EmtcSignalType::UL_PUCCH)
+                {
+                    return;
+                }
+                for (const auto& msg : params->ctrlMsgList)
+                {
+                    if (!msg)
+                    {
+                        continue;
+                    }
+                    uint32_t bufBytes = 0;
+                    if (msg->GetMessageType() == EmtcControlMessage::MessageType::BSR)
+                    {
+                        auto bsr = DynamicCast<EmtcBsrMessage>(msg);
+                        if (bsr)
+                        {
+                            bufBytes = bsr->bufferBytes;
+                        }
+                    }
+                    dst->push_back(CapturedUlCtrl{Simulator::Now(),
+                                                  msg->GetMessageType(),
+                                                  params->rnti,
+                                                  bufBytes});
+                }
+            },
+            out));
+    }
+
+    /**
+     * @brief Count captured UL_PUCCH messages matching a specific message type.
+     *
+     * @param captured Captured UL control trace.
+     * @param type Target EmtcControlMessage::MessageType.
+     * @param minTime Optional lower bound on rxEndTime (inclusive).
+     * @return Number of matching UL_PUCCH control messages.
+     */
+    static std::size_t CountCapturedUlCtrl(const std::vector<CapturedUlCtrl>& captured,
+                                           EmtcControlMessage::MessageType type,
+                                           Time minTime = Seconds(0.0))
+    {
+        std::size_t count = 0;
+        for (const auto& entry : captured)
+        {
+            if (entry.msgType == type && entry.rxEndTime >= minTime)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Create a BSR control message.
+     *
+     * @param rnti UE C-RNTI.
+     * @param bytes Queued UL buffer size in bytes.
+     * @return EmtcBsrMessage instance.
+     */
+    static Ptr<EmtcBsrMessage> MakeBsr(uint16_t rnti, uint32_t bytes = 128)
+    {
+        auto bsr = Create<EmtcBsrMessage>();
+        bsr->rnti = rnti;
+        bsr->bufferBytes = bytes;
+        return bsr;
+    }
+
+    /**
+     * @brief Create a CQI measurement report control message.
+     *
+     * @param rnti UE C-RNTI.
+     * @return EmtcCqiReportMessage instance.
+     */
+    static Ptr<EmtcCqiReportMessage> MakeCqi(uint16_t rnti)
+    {
+        auto cqi = Create<EmtcCqiReportMessage>();
+        cqi->rnti = rnti;
+        cqi->rsrpDbm = -95.0;
+        cqi->sinrDb = 15.0;
+        cqi->recommendedMcs = 9;
+        cqi->recommendedReps = 1;
+        return cqi;
+    }
+
+    /**
+     * @brief Build one repetition subframe of a multi-repetition DL signal across any DL channel.
+     *
+     * @param signalType DL_BROADCAST, DL_MPDCCH, DL_PDSCH, or DL_CONTROL.
+     * @param targetRnti Unicast C-RNTI (or 0 for broadcast / RAR / IMSI paging).
+     * @param logicalSf Logical bundle start subframe.
+     * @param repIdx Zero-based repetition index (0..totalReps-1).
+     * @param totalReps Total repetitions R in the bundle.
+     * @param harqProcId HARQ process ID (for MPDCCH / PDSCH).
+     * @param isRar True for non-HARQ Msg2 RAR (RA-RNTI, signal rnti=0).
+     * @param pdschSfForDci Scheduled PDSCH subframe carried inside MPDCCH_DL_DCI.
+     * @return Configured EmtcSpectrumSignalParameters for one 1 ms subframe.
+     */
+    static Ptr<EmtcSpectrumSignalParameters> MakeMultiRepDlSignal(EmtcSignalType signalType,
+                                                                  uint16_t targetRnti,
+                                                                  uint64_t logicalSf,
+                                                                  uint16_t repIdx,
+                                                                  uint16_t totalReps,
+                                                                  uint8_t harqProcId = 0,
+                                                                  bool isRar = false,
+                                                                  uint64_t pdschSfForDci = 0)
+    {
+        std::vector<uint16_t> prbs =
+            EmtcCommon::GetAllocatedPrbs(0,
+                                         1,
+                                         EMTC_PRBS_PER_NARROWBAND,
+                                         EmtcPhyLoopbackRig::kSystemPrbs);
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = signalType;
+        sig->cellId = EmtcPhyLoopbackRig::kCellId;
+        sig->rnti = (signalType == EmtcSignalType::DL_BROADCAST || isRar) ? 0 : targetRnti;
+        sig->narrowbandIndex = 0;
+        sig->activePrbs = prbs;
+        sig->harqProcessId = (signalType == EmtcSignalType::DL_BROADCAST) ? 0 : harqProcId;
+        sig->ndi = true;
+        sig->mcs = 0;
+        sig->tbsBytes = 19;
+        sig->repetitionIndex = repIdx;
+        sig->totalRepetitions = totalReps;
+        sig->isRar = isRar;
+        sig->ceMode = EmtcCeMode::CE_MODE_A;
+        sig->ueCategory = EmtcUeCategory::CAT_M1;
+        sig->logicalSubframe = logicalSf;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(
+            EmtcPhyLoopbackRig::kDlFreqHz,
+            EmtcPhyLoopbackRig::kSystemPrbs,
+            43.0,
+            prbs);
+
+        if (repIdx + 1 >= totalReps)
+        {
+            if (signalType == EmtcSignalType::DL_BROADCAST)
+            {
+                auto sib1 = Create<EmtcSib1BrMessage>();
+                sib1->cellId = EmtcPhyLoopbackRig::kCellId;
+                sib1->systemPrbs = EmtcPhyLoopbackRig::kSystemPrbs;
+                sib1->carrierFreqHz = EmtcPhyLoopbackRig::kDlFreqHz;
+                sib1->enbTxPowerDbm = 43.0;
+                sig->ctrlMsgList.push_back(sib1);
+            }
+            else if (signalType == EmtcSignalType::DL_MPDCCH)
+            {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant.rnti = targetRnti;
+                dci->grant.direction = EmtcDirection::DOWNLINK;
+                dci->grant.ceMode = EmtcCeMode::CE_MODE_A;
+                dci->grant.harqProcessId = harqProcId;
+                dci->grant.ndi = true;
+                dci->grant.mcs = 0;
+                dci->grant.tbsBytes = 19;
+                dci->grant.startNarrowband = 0;
+                dci->grant.mpdcchStartNarrowband = 0;
+                dci->grant.numNarrowbands = 1;
+                dci->grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                dci->grant.mpdcchRepetitions = totalReps;
+                dci->grant.dataRepetitions = totalReps;
+                dci->grant.mpdcchStartAbsSf = logicalSf;
+                dci->grant.mpdcchEndAbsSf = logicalSf + totalReps - 1;
+                const uint64_t dataSf = (pdschSfForDci > 0) ? pdschSfForDci : (logicalSf + 2);
+                dci->grant.dataStartAbsSf = dataSf;
+                dci->grant.dataEndAbsSf = dataSf + totalReps - 1;
+                dci->grant.isRar = isRar;
+                sig->ctrlMsgList.push_back(dci);
+            }
+            else if (signalType == EmtcSignalType::DL_PDSCH)
+            {
+                if (isRar)
+                {
+                    auto rar = Create<EmtcRachRarMessage>();
+                    rar->preambleId = 1;
+                    rar->targetImsi = 1;
+                    rar->tempCRnti = targetRnti;
+                    sig->ctrlMsgList.push_back(rar);
+                }
+                else
+                {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(19));
+                    sig->packetBurst = burst;
+                }
+            }
+            else if (signalType == EmtcSignalType::DL_CONTROL)
+            {
+                if (targetRnti == 0)
+                {
+                    auto paging = Create<EmtcPagingMessage>();
+                    paging->imsi = 1;
+                    paging->rnti = 0;
+                    sig->ctrlMsgList.push_back(paging);
+                }
+                else
+                {
+                    auto ta = Create<EmtcTaCommandMessage>();
+                    ta->rnti = targetRnti;
+                    ta->taAdjustmentUs = 0.0;
+                    ta->activationAbsSf = logicalSf + 10;
+                    sig->ctrlMsgList.push_back(ta);
+                }
+            }
+        }
+        return sig;
+    }
+
+    /**
+     * @brief Schedule a subset [0, countToSend) of repetitions of a multi-rep DL bundle.
+     *
+     * @param rig PHY loopback rig owning enbDlSpec.
+     * @param startTime Transmission start time of repetition 0.
+     * @param signalType DL channel type.
+     * @param targetRnti Target RNTI (or 0 for broadcast / RAR / paging).
+     * @param logicalSf Logical bundle start subframe.
+     * @param totalReps Total repetition factor R advertised in signal metadata.
+     * @param countToSend Number of repetitions to actually transmit (1..totalReps).
+     * @param harqProcId HARQ process ID.
+     * @param isRar True for non-HARQ Msg2 RAR.
+     * @param pdschSfForDci Scheduled PDSCH subframe for MPDCCH_DL_DCI.
+     */
+    static void ScheduleMultiRepDlBundle(EmtcPhyLoopbackRig& rig,
+                                         Time startTime,
+                                         EmtcSignalType signalType,
+                                         uint16_t targetRnti,
+                                         uint64_t logicalSf,
+                                         uint16_t totalReps,
+                                         uint16_t countToSend,
+                                         uint8_t harqProcId = 0,
+                                         bool isRar = false,
+                                         uint64_t pdschSfForDci = 0)
+    {
+        for (uint16_t r = 0; r < countToSend; ++r)
+        {
+            Ptr<EmtcSpectrumSignalParameters> sig = MakeMultiRepDlSignal(signalType,
+                                                                         targetRnti,
+                                                                         logicalSf,
+                                                                         r,
+                                                                         totalReps,
+                                                                         harqProcId,
+                                                                         isRar,
+                                                                         pdschSfForDci);
+            Simulator::Schedule(startTime + MilliSeconds(r),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                sig);
+        }
+    }
+
+    /**
+     * @brief Verify active multi-rep DL bundle still blocks unscheduled HD-FDD BSR/CQI while
+     *        in progress, then allows BSR/CQI cleanly once completed (plus FD-FDD control case).
+     */
+    void VerifyActiveBundleProtectionAndNormalCompletion()
+    {
+        // 1a. With 0 ms HdFddSwitchGuard, mid-bundle blocking at t=11.5 ms relies solely on the
+        // active m_dlAccumulators entry (m_rxBusyUntil=11.0 ms already elapsed), then succeeds
+        // after final repetition completes at t=14.0 ms.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t mpdcchDecoded = 0;
+            bool bsrDuringActive = true;
+            bool cqiDuringActive = true;
+            bool bsrAfterComplete = false;
+            bool cqiAfterComplete = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, Seconds(0));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    Ptr<EmtcControlMessage> msg,
+                    double /*rsrp*/,
+                    double /*sinr*/) {
+                    if (count && msg &&
+                        msg->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                    {
+                        ++(*count);
+                    }
+                },
+                &mpdcchDecoded));
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     false,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(500), [&]() {
+                bsrDuringActive =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                cqiDuringActive =
+                    rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(14) + MicroSeconds(500), [&]() {
+                bsrAfterComplete =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(16) + MicroSeconds(500), [&]() {
+                cqiAfterComplete =
+                    rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(mpdcchDecoded,
+                                  1u,
+                                  "1a: 4-rep DL_MPDCCH bundle must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringActive,
+                                  false,
+                                  "1a: Active HD-FDD DL bundle must defer unscheduled UL BSR");
+            NS_TEST_EXPECT_MSG_EQ(cqiDuringActive,
+                                  false,
+                                  "1a: Active HD-FDD DL bundle must defer unscheduled UL CQI");
+            NS_TEST_EXPECT_MSG_EQ(bsrAfterComplete,
+                                  true,
+                                  "1a: HD-FDD UL BSR must succeed once active DL bundle completes");
+            NS_TEST_EXPECT_MSG_EQ(cqiAfterComplete,
+                                  true,
+                                  "1a: HD-FDD UL CQI must succeed once active DL bundle completes");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "1a: Exactly 1 UL_PUCCH BSR transmitted after bundle completion");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "1a: Exactly 1 UL_PUCCH CQI transmitted after bundle completion");
+        }
+
+        // 1b. With default 1 ms HdFddSwitchGuard after clean 4-rep DL_PDSCH [10, 14):
+        // blocked during 1 ms RX->TX guard at t=14.5 ms, allowed at t=15.0 ms.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t dataDecoded = 0;
+            bool bsrDuringGuard = true;
+            bool bsrAfterGuard = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    uint8_t /*harqId*/,
+                    bool ok,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinr*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (count && ok)
+                    {
+                        ++(*count);
+                    }
+                },
+                &dataDecoded));
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(5),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     5,
+                                     1,
+                                     1,
+                                     0,
+                                     false,
+                                     10);
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_PDSCH,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     false);
+
+            Simulator::Schedule(MilliSeconds(14) + MicroSeconds(500), [&]() {
+                bsrDuringGuard =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                bsrAfterGuard =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded, 1u, "1b: 4-rep DL_PDSCH must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringGuard,
+                                  false,
+                                  "1b: Unscheduled BSR inside 1 ms RX->TX guard must be deferred");
+            NS_TEST_EXPECT_MSG_EQ(bsrAfterGuard,
+                                  true,
+                                  "1b: Unscheduled BSR at exact 1 ms RX->TX guard must succeed");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "1b: Post-guard UL_PUCCH BSR transmitted");
+        }
+
+        // 1c. FD-FDD control case: unscheduled BSR is permitted mid-DL-bundle with zero drops.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t mpdcchDecoded = 0;
+            bool bsrMidBundle = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::FD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    Ptr<EmtcControlMessage> msg,
+                    double /*rsrp*/,
+                    double /*sinr*/) {
+                    if (count && msg &&
+                        msg->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                    {
+                        ++(*count);
+                    }
+                },
+                &mpdcchDecoded));
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     false,
+                                     16);
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(500), [&]() {
+                bsrMidBundle =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrMidBundle,
+                true,
+                "1c: FD-FDD must allow UL BSR during active DL repetition bundle");
+            NS_TEST_EXPECT_MSG_EQ(mpdcchDecoded,
+                                  1u,
+                                  "1c: FD-FDD DL bundle must still decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  0u,
+                                  "1c: FD-FDD must incur zero HD-FDD conflict drops");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "1c: FD-FDD UL_PUCCH BSR transmitted");
+        }
+    }
+
+    /**
+     * @brief Verify mid-bundle HD-FDD UL->DL collision dropping final repetition(s) of
+     *        DL_MPDCCH, DL_PDSCH, and DL_CONTROL does not leak m_dlAccumulators or deadlock
+     *        subsequent HD-FDD UL BSR and CQI (3GPP TS 36.213 Sec. 4.3 / TS 36.321 Sec. 5.4.5).
+     */
+    void VerifyHdFddMidBundleCollisionClearsAccumulator()
+    {
+        // 2a. 4-rep unicast DL_MPDCCH [10, 14): UL PUSCH at [12, 13) drops reps 2 & 3.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t ctrlDecoded = 0;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    Ptr<EmtcControlMessage> /*msg*/,
+                    double /*rsrp*/,
+                    double /*sinr*/) {
+                    if (count)
+                    {
+                        ++(*count);
+                    }
+                },
+                &ctrlDecoded));
+
+            // Schedule UL grant at t=11.001 ms (after rep 1 StartTx at t=11.0 ms queued its
+            // EndRx at t=12.0 ms) so HD-FDD RX->TX guard places UL TX at [12, 13) strictly after
+            // rep 1 completes, dropping exactly reps 2 & 3 [12, 14).
+            EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(11, 1, 0);
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(1), [phy = rig.uePhy, ulGrant]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                phy->SendUlData(ulGrant, burst);
+            });
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     false,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(22), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(27), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(32));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  2u,
+                                  "2a: UL TX at [12,13) must drop reps 2 & 3 of 4-rep DL_MPDCCH");
+            NS_TEST_EXPECT_MSG_EQ(ctrlDecoded,
+                                  0u,
+                                  "2a: Collided DL_MPDCCH without final rep must not decode");
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrOk,
+                true,
+                "2a: HD-FDD UL BSR must not deadlock after mid-bundle MPDCCH drop");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiOk,
+                true,
+                "2a: HD-FDD UL CQI must not deadlock after mid-bundle MPDCCH drop");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "2a: Post-collision UL_PUCCH BSR must be transmitted on air");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "2a: Post-collision UL_PUCCH CQI must be transmitted on air");
+        }
+
+        // 2b. 4-rep authorized DL_PDSCH [10, 14): UL PUSCH at [13, 14) drops ONLY final rep 3.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t dataDecoded = 0;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    uint8_t /*harqId*/,
+                    bool /*ok*/,
+                    Ptr<PacketBurst> /*burst*/,
+                    double /*sinr*/,
+                    double /*bler*/,
+                    uint16_t /*reps*/) {
+                    if (count)
+                    {
+                        ++(*count);
+                    }
+                },
+                &dataDecoded));
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(2),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     2,
+                                     1,
+                                     1,
+                                     1,
+                                     false,
+                                     10);
+            // Schedule UL grant at t=12.001 ms (after rep 2 StartTx at t=12.0 ms queued its
+            // EndRx at t=13.0 ms) so HD-FDD RX->TX guard places UL TX at [13, 14) strictly after
+            // rep 2 completes, dropping only final rep 3 [13, 14).
+            EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(12, 1, 0);
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(1), [phy = rig.uePhy, ulGrant]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                phy->SendUlData(ulGrant, burst);
+            });
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_PDSCH,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     1,
+                                     false);
+
+            Simulator::Schedule(MilliSeconds(22), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(27), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(32));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  1u,
+                                  "2b: UL TX at [13,14) must drop final rep 3 of 4-rep DL_PDSCH");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded,
+                                  0u,
+                                  "2b: Collided DL_PDSCH missing final rep must not deliver TB");
+            NS_TEST_EXPECT_MSG_EQ(bsrOk,
+                                  true,
+                                  "2b: HD-FDD UL BSR must not deadlock after final-rep PDSCH drop");
+            NS_TEST_EXPECT_MSG_EQ(cqiOk,
+                                  true,
+                                  "2b: HD-FDD UL CQI must not deadlock after final-rep PDSCH drop");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "2b: Post-collision UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "2b: Post-collision UL_PUCCH CQI transmitted");
+        }
+
+        // 2c. 4-rep unicast DL_CONTROL collided at [12, 14), followed by a clean 4-rep DL_MPDCCH
+        // at [30, 34): completing the later bundle must not mask a leaked earlier DL_CONTROL entry.
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t taDecoded = 0;
+            uint32_t mpdcchDecoded = 0;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* taCnt,
+                    uint32_t* dciCnt,
+                    Ptr<EmtcControlMessage> msg,
+                    double /*rsrp*/,
+                    double /*sinr*/) {
+                    if (!msg)
+                    {
+                        return;
+                    }
+                    if (msg->GetMessageType() == EmtcControlMessage::MessageType::TA_COMMAND)
+                    {
+                        ++(*taCnt);
+                    }
+                    else if (msg->GetMessageType() ==
+                             EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                    {
+                        ++(*dciCnt);
+                    }
+                },
+                &taDecoded,
+                &mpdcchDecoded));
+
+            // Schedule UL grant at t=11.001 ms (after rep 1 StartTx at t=11.0 ms queued its
+            // EndRx at t=12.0 ms) so HD-FDD RX->TX guard places UL TX at [12, 13) strictly after
+            // rep 1 completes, dropping exactly reps 2 & 3 [12, 14).
+            EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(11, 1, 0);
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(1), [phy = rig.uePhy, ulGrant]() {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                phy->SendUlData(ulGrant, burst);
+            });
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_CONTROL,
+                                     kRnti,
+                                     10,
+                                     4,
+                                     4);
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(30),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     30,
+                                     4,
+                                     4,
+                                     2,
+                                     false,
+                                     36);
+
+            Simulator::Schedule(MilliSeconds(36), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(45));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  2u,
+                                  "2c: UL TX at [12,13) must drop reps 2 & 3 of 4-rep DL_CONTROL");
+            NS_TEST_EXPECT_MSG_EQ(taDecoded, 0u, "2c: Collided DL_CONTROL must not decode");
+            NS_TEST_EXPECT_MSG_EQ(mpdcchDecoded,
+                                  1u,
+                                  "2c: Subsequent clean 4-rep DL_MPDCCH must decode");
+            NS_TEST_EXPECT_MSG_EQ(bsrOk,
+                                  true,
+                                  "2c: HD-FDD UL BSR must succeed after collided DL_CONTROL");
+            NS_TEST_EXPECT_MSG_EQ(cqiOk,
+                                  true,
+                                  "2c: HD-FDD UL CQI must succeed after collided DL_CONTROL");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "2c: UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "2c: UL_PUCCH CQI transmitted");
+        }
+    }
+
+    /**
+     * @brief Verify truncated / incomplete multi-rep DL bundles whose final repetitions never
+     *        arrive expire and unblock HD-FDD UL BSR/CQI across all DL signal types and R values.
+     */
+    void VerifyTruncatedIncompleteBundlesExpireAcrossAllChannelTypes()
+    {
+        struct TruncatedCase
+        {
+            const char* label;
+            EmtcSignalType signalType;
+            uint16_t targetRnti;
+            bool isRar;
+            bool needsMpdcchAuth;
+            uint16_t totalReps;
+            uint16_t repsSent;
+            uint64_t bsrCheckMs;
+            uint64_t cqiCheckMs;
+        };
+
+        const std::vector<TruncatedCase> cases = {
+            {"E1 unicast DL_MPDCCH R=4",
+             EmtcSignalType::DL_MPDCCH,
+             kRnti,
+             false,
+             false,
+             4,
+             1,
+             25,
+             30},
+            {"E2 authorized unicast DL_PDSCH R=4",
+             EmtcSignalType::DL_PDSCH,
+             kRnti,
+             false,
+             true,
+             4,
+             2,
+             25,
+             30},
+            {"E3 unicast DL_CONTROL R=4",
+             EmtcSignalType::DL_CONTROL,
+             kRnti,
+             false,
+             false,
+             4,
+             1,
+             25,
+             30},
+            {"E4 paging DL_CONTROL rnti=0 R=4",
+             EmtcSignalType::DL_CONTROL,
+             0,
+             false,
+             false,
+             4,
+             1,
+             25,
+             30},
+            {"E5 multi-rep DL_BROADCAST rnti=0 R=4",
+             EmtcSignalType::DL_BROADCAST,
+             0,
+             false,
+             false,
+             4,
+             2,
+             25,
+             30},
+            {"E6 RAR DL_MPDCCH rnti=0 R=4",
+             EmtcSignalType::DL_MPDCCH,
+             kRnti,
+             true,
+             false,
+             4,
+             1,
+             25,
+             30},
+            {"E7 authorized RAR DL_PDSCH rnti=0 R=4",
+             EmtcSignalType::DL_PDSCH,
+             kRnti,
+             true,
+             true,
+             4,
+             1,
+             25,
+             30},
+            {"E8 long CE Mode B unicast DL_MPDCCH R=32",
+             EmtcSignalType::DL_MPDCCH,
+             kRnti,
+             false,
+             false,
+             32,
+             1,
+             55,
+             60},
+        };
+
+        for (const auto& tc : cases)
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            if (tc.needsMpdcchAuth)
+            {
+                ScheduleMultiRepDlBundle(rig,
+                                         MilliSeconds(2),
+                                         EmtcSignalType::DL_MPDCCH,
+                                         tc.targetRnti,
+                                         2,
+                                         1,
+                                         1,
+                                         0,
+                                         tc.isRar,
+                                         10);
+            }
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     tc.signalType,
+                                     tc.targetRnti,
+                                     10,
+                                     tc.totalReps,
+                                     tc.repsSent,
+                                     0,
+                                     tc.isRar,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(tc.bsrCheckMs), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(tc.cqiCheckMs), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(tc.cqiCheckMs + 5));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
+                                  0u,
+                                  tc.label << ": No HD-FDD UL->DL collision expected");
+            NS_TEST_EXPECT_MSG_EQ(bsrOk,
+                                  true,
+                                  tc.label << ": Expired incomplete bundle must not block UL BSR");
+            NS_TEST_EXPECT_MSG_EQ(cqiOk,
+                                  true,
+                                  tc.label << ": Expired incomplete bundle must not block UL CQI");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  tc.label << ": UL_PUCCH BSR must be transmitted after expiry");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                tc.label << ": UL_PUCCH CQI must be transmitted after expiry");
+        }
+    }
+
+    /**
+     * @brief Verify mid-bundle eDRX and PSM deep sleep drops (!IsReachableForDl()) do not leak
+     *        rnti=0 or unicast DL accumulators across sleep and wake-up.
+     */
+    void VerifyMidBundleSleepEdrxAndPsmClearsAccumulator()
+    {
+        struct SleepCase
+        {
+            const char* label;
+            bool usePsm;
+            EmtcSignalType signalType;
+            bool isRar;
+        };
+
+        const std::vector<SleepCase> cases = {
+            {"4a eDRX sleep mid DL_BROADCAST R=4", false, EmtcSignalType::DL_BROADCAST, false},
+            {"4b eDRX sleep mid DL_CONTROL paging R=4", false, EmtcSignalType::DL_CONTROL, false},
+            {"4c PSM sleep mid RAR DL_MPDCCH R=4", true, EmtcSignalType::DL_MPDCCH, true},
+        };
+
+        for (const auto& sc : cases)
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t ctrlDecoded = 0;
+            bool asleepAt15 = false;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            // Declare powerModel holder after ulCtrl and before rig so RAII disposes pm first
+            // (before Simulator::Destroy() in rig destructor).
+            struct PowerHolder
+            {
+                Ptr<EmtcPowerSavingModel> pm;
+                ~PowerHolder()
+                {
+                    if (pm)
+                    {
+                        pm->Dispose();
+                        pm = nullptr;
+                    }
+                }
+            };
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            PowerHolder pmHolder{CreateObject<EmtcPowerSavingModel>()};
+            if (sc.usePsm)
+            {
+                pmHolder.pm->SetPsmEnabled(true);
+                pmHolder.pm->SetT3324(MilliSeconds(10));
+                pmHolder.pm->SetT3412(MilliSeconds(100));
+            }
+            else
+            {
+                pmHolder.pm->SetEdrxEnabled(true);
+                pmHolder.pm->SetPagingTimeWindow(MilliSeconds(10));
+                pmHolder.pm->SetEdrxCycle(MilliSeconds(40));
+            }
+
+            rig.uePhy->SetPowerSavingModel(pmHolder.pm);
+            rig.uePhy->SetRnti(0);
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                +[](uint32_t* count,
+                    Ptr<EmtcControlMessage> /*msg*/,
+                    double /*rsrp*/,
+                    double /*sinr*/) {
+                    if (count)
+                    {
+                        ++(*count);
+                    }
+                },
+                &ctrlDecoded));
+
+            // Enter IDLE at t=1.5 ms so PTW/T3324 (10 ms) expires at t=11.5 ms, right after rep 0
+            // finishes at t=11.0 ms and before reps 1..3 finish at t=12, 13, 14 ms.
+            Simulator::Schedule(MilliSeconds(1) + MicroSeconds(500),
+                                &EmtcPowerSavingModel::EnterIdle,
+                                pmHolder.pm);
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     sc.signalType,
+                                     sc.isRar ? kRnti : 0,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     sc.isRar,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                asleepAt15 = !pmHolder.pm->IsReachableForDl() &&
+                             (sc.usePsm ? pmHolder.pm->IsInPsm() : pmHolder.pm->IsInEdrxSleep());
+            });
+
+            // Wake up and reconnect via SetRnti(kRnti) without an intervening SetRnti(0).
+            Simulator::Schedule(MilliSeconds(25), [&]() {
+                pmHolder.pm->WakeUpForMoData();
+                pmHolder.pm->EnterConnected();
+                rig.uePhy->SetRnti(kRnti);
+            });
+            Simulator::Schedule(MilliSeconds(26), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(35));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(asleepAt15,
+                                  true,
+                                  sc.label << ": UE must have entered deep sleep mid-bundle");
+            NS_TEST_EXPECT_MSG_EQ(ctrlDecoded,
+                                  0u,
+                                  sc.label << ": Interrupted bundle must not decode during sleep");
+            NS_TEST_EXPECT_MSG_EQ(bsrOk,
+                                  true,
+                                  sc.label << ": Post-wakeup HD-FDD UL BSR must not deadlock");
+            NS_TEST_EXPECT_MSG_EQ(cqiOk,
+                                  true,
+                                  sc.label << ": Post-wakeup HD-FDD UL CQI must not deadlock");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  sc.label << ": Post-wakeup UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                sc.label << ": Post-wakeup UL_PUCCH CQI transmitted");
+        }
+    }
+
+    /**
+     * @brief Verify RRC Release / RLF PHY reset via SetRnti(0) (3GPP TS 36.331 Sec. 5.3.8.3 &
+     *        Sec. 5.3.11) immediately clears ALL m_dlAccumulators entries -- including rnti=0
+     *        broadcast/RAR/paging entries and when m_rnti is already 0.
+     */
+    void VerifyRrcReleaseAndRlfPhyResetClearsAllAccumulators()
+    {
+        struct ResetCase
+        {
+            const char* label;
+            uint16_t initialUeRnti;
+            EmtcSignalType signalType;
+            uint16_t targetRnti;
+            bool isRar;
+            bool needsMpdcchAuth;
+        };
+
+        const std::vector<ResetCase> cases = {
+            {"5a connected SetRnti(0) clears DL_BROADCAST rnti=0",
+             kRnti,
+             EmtcSignalType::DL_BROADCAST,
+             0,
+             false,
+             false},
+            {"5b connected SetRnti(0) clears RAR DL_MPDCCH rnti=0",
+             kRnti,
+             EmtcSignalType::DL_MPDCCH,
+             kRnti,
+             true,
+             false},
+            {"5c connected SetRnti(0) clears RAR DL_PDSCH rnti=0",
+             kRnti,
+             EmtcSignalType::DL_PDSCH,
+             kRnti,
+             true,
+             true},
+            {"5d connected SetRnti(0) clears paging DL_CONTROL rnti=0",
+             kRnti,
+             EmtcSignalType::DL_CONTROL,
+             0,
+             false,
+             false},
+            {"5e idle m_rnti=0 SetRnti(0) clears RAR DL_MPDCCH rnti=0",
+             0,
+             EmtcSignalType::DL_MPDCCH,
+             kRnti,
+             true,
+             false},
+            {"5f idle m_rnti=0 SetRnti(0) clears DL_BROADCAST rnti=0",
+             0,
+             EmtcSignalType::DL_BROADCAST,
+             0,
+             false,
+             false},
+        };
+
+        // Use 0 ms switch guard and check at t=11.2 ms (before SetRnti(0)) vs t=11.5 ms
+        // (immediately after SetRnti(0) -> SetRnti(kRnti+1)), strictly before rep 1 [11, 12)
+        // of the R=32 bundle would even complete so timeout-only cleanup cannot mask SetRnti(0).
+        for (const auto& rc : cases)
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            bool bsrBeforeReset = true;
+            bool bsrAfterReset = false;
+            bool cqiAfterReset = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, Seconds(0));
+            AttachUlControlProbe(rig, &ulCtrl);
+            rig.uePhy->SetRnti(rc.initialUeRnti);
+
+            if (rc.needsMpdcchAuth)
+            {
+                ScheduleMultiRepDlBundle(rig,
+                                         MilliSeconds(2),
+                                         EmtcSignalType::DL_MPDCCH,
+                                         rc.targetRnti,
+                                         2,
+                                         1,
+                                         1,
+                                         0,
+                                         rc.isRar,
+                                         10);
+            }
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     rc.signalType,
+                                     rc.targetRnti,
+                                     10,
+                                     32,
+                                     1,
+                                     0,
+                                     rc.isRar,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(200), [&]() {
+                bsrBeforeReset = rig.uePhy->SendUlControl(MakeBsr(rc.initialUeRnti),
+                                                          0,
+                                                          1,
+                                                          EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(400), [&]() {
+                rig.uePhy->SetRnti(0);
+                rig.uePhy->SetRnti(kRnti + 1);
+            });
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(500), [&]() {
+                bsrAfterReset =
+                    rig.uePhy->SendUlControl(MakeBsr(kRnti + 1), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(13), [&]() {
+                cqiAfterReset =
+                    rig.uePhy->SendUlControl(MakeCqi(kRnti + 1), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(18));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrBeforeReset,
+                false,
+                rc.label << ": Active R=32 accumulator must block BSR before SetRnti(0)");
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrAfterReset,
+                true,
+                rc.label << ": SetRnti(0) PHY reset must immediately clear accumulator for BSR");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiAfterReset,
+                true,
+                rc.label << ": SetRnti(0) PHY reset must immediately clear accumulator for CQI");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  rc.label << ": Post-reset UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                rc.label << ": Post-reset UL_PUCCH CQI transmitted");
+        }
+
+        // 5g. Same-RNTI reconnect (kRnti -> 0 -> kRnti) with default 1 ms HdFddSwitchGuard:
+        // both unicast DL_MPDCCH (R=32) and DL_BROADCAST (R=32) entries cleared by SetRnti(0).
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     10,
+                                     32,
+                                     1,
+                                     0,
+                                     false,
+                                     50);
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(11),
+                                     EmtcSignalType::DL_BROADCAST,
+                                     0,
+                                     11,
+                                     32,
+                                     1);
+
+            Simulator::Schedule(MilliSeconds(12) + MicroSeconds(500),
+                                [&]() { rig.uePhy->SetRnti(0); });
+            Simulator::Schedule(MilliSeconds(13) + MicroSeconds(100), [&]() {
+                rig.uePhy->SetRnti(kRnti);
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(20));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrOk,
+                true,
+                "5g: Same-RNTI reconnect after SetRnti(0) must allow HD-FDD UL BSR immediately "
+                "after 1 ms guard");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiOk,
+                true,
+                "5g: Same-RNTI reconnect after SetRnti(0) must allow HD-FDD UL CQI");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "5g: UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "5g: UL_PUCCH CQI transmitted");
+        }
+    }
+
+    /**
+     * @brief Verify mid-bundle NTN satellite visibility loss (!dlLink.isVisible) and NTN RLF
+     *        recovery do not leak m_dlAccumulators entries or deadlock HD-FDD BSR/CQI once the
+     *        satellite returns above minimum elevation (3GPP TS 36.331 Sec. 5.3.11).
+     */
+    void VerifyNtnVisibilityLossAndRlfRecovery()
+    {
+        // 6a. Mid-bundle NTN visibility loss without RNTI change (both unicast DL_MPDCCH and
+        // rnti=0 DL_BROADCAST R=4 bundles).
+        const std::vector<std::pair<const char*, EmtcSignalType>> ntnCases = {
+            {"6a NTN visibility loss mid unicast DL_MPDCCH R=4", EmtcSignalType::DL_MPDCCH},
+            {"6b NTN visibility loss mid DL_BROADCAST rnti=0 R=4", EmtcSignalType::DL_BROADCAST},
+        };
+
+        for (const auto& nc : ntnCases)
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            bool visibleDuringOutage = true;
+            bool syncedAfterRecovery = false;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1), true);
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            auto satMob =
+                DynamicCast<GeocentricEcefMobilityModel>(rig.enbNode->GetObject<MobilityModel>());
+            Ptr<MobilityModel> ueMob = rig.ueNode->GetObject<MobilityModel>();
+            NS_TEST_ASSERT_MSG_NE(satMob, nullptr, "Expected GeocentricEcefMobilityModel on GEO");
+
+            // Rep 0 finishes at t=11.0 ms while satellite is overhead; move below horizon at
+            // t=11.2 ms so reps 1..3 finish at t=12, 13, 14 ms while !isVisible.
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     nc.second,
+                                     (nc.second == EmtcSignalType::DL_BROADCAST) ? 0 : kRnti,
+                                     10,
+                                     4,
+                                     4,
+                                     0,
+                                     false,
+                                     16);
+
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(200), [&]() {
+                satMob->SetGeographicPosition(Vector(0.0, 120.0, 35786000.0));
+                visibleDuringOutage = rig.uePhy->GetCurrentNtnLinkState().isVisible;
+            });
+
+            Simulator::Schedule(MilliSeconds(30), [&]() {
+                satMob->SetGeographicPosition(Vector(0.0, 0.0, 35786000.0));
+                EmtcNtnSib31Config freshSib31 =
+                    rig.ntnModel->BuildSib31Config(satMob,
+                                                   EmtcNtnModel::GetEcefPosition(ueMob),
+                                                   EmtcPhyLoopbackRig::kDlFreqHz);
+                rig.uePhy->ApplySib31Config(freshSib31);
+                syncedAfterRecovery = rig.uePhy->IsUlSynchronized();
+            });
+
+            Simulator::Schedule(MilliSeconds(35), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(40), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(45));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(visibleDuringOutage,
+                                  false,
+                                  nc.first << ": Satellite at 120 deg lon must be out of coverage");
+            NS_TEST_EXPECT_MSG_EQ(syncedAfterRecovery,
+                                  true,
+                                  nc.first << ": UE must regain UL sync after fresh SIB31");
+            NS_TEST_EXPECT_MSG_EQ(bsrOk,
+                                  true,
+                                  nc.first << ": Post-outage HD-FDD UL BSR must not deadlock");
+            NS_TEST_EXPECT_MSG_EQ(cqiOk,
+                                  true,
+                                  nc.first << ": Post-outage HD-FDD UL CQI must not deadlock");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  nc.first << ": Post-outage UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                nc.first << ": Post-outage UL_PUCCH CQI transmitted");
+        }
+
+        // 6c. NTN RLF callback -> SetRnti(0) during long R=32 RAR DL_MPDCCH (rnti=0), then fast
+        // recovery at t=15 ms (well before t=42 ms bundle end).
+        {
+            std::vector<CapturedUlCtrl> ulCtrl;
+            uint32_t rlfCallbacks = 0;
+            bool bsrOk = false;
+            bool cqiOk = false;
+
+            EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1), true);
+            AttachUlControlProbe(rig, &ulCtrl);
+
+            auto satMob =
+                DynamicCast<GeocentricEcefMobilityModel>(rig.enbNode->GetObject<MobilityModel>());
+            Ptr<MobilityModel> ueMob = rig.ueNode->GetObject<MobilityModel>();
+            NS_TEST_ASSERT_MSG_NE(satMob, nullptr, "Expected GeocentricEcefMobilityModel on GEO");
+
+            rig.uePhy->SetNtnSyncStatusCallback(MakeBoundCallback(
+                +[](EmtcUePhy* phy, uint32_t* rlfCnt, bool isVisible, bool /*isUlSynced*/) {
+                    if (!isVisible && phy && rlfCnt)
+                    {
+                        ++(*rlfCnt);
+                        phy->SetRnti(0);
+                    }
+                },
+                PeekPointer(rig.uePhy),
+                &rlfCallbacks));
+
+            ScheduleMultiRepDlBundle(rig,
+                                     MilliSeconds(10),
+                                     EmtcSignalType::DL_MPDCCH,
+                                     kRnti,
+                                     10,
+                                     32,
+                                     2,
+                                     0,
+                                     true,
+                                     50);
+
+            Simulator::Schedule(MilliSeconds(11) + MicroSeconds(200), [&]() {
+                satMob->SetGeographicPosition(Vector(0.0, 120.0, 35786000.0));
+            });
+
+            Simulator::Schedule(MilliSeconds(15), [&]() {
+                satMob->SetGeographicPosition(Vector(0.0, 0.0, 35786000.0));
+                EmtcNtnSib31Config freshSib31 =
+                    rig.ntnModel->BuildSib31Config(satMob,
+                                                   EmtcNtnModel::GetEcefPosition(ueMob),
+                                                   EmtcPhyLoopbackRig::kDlFreqHz);
+                rig.uePhy->ApplySib31Config(freshSib31);
+                rig.uePhy->SetRnti(kRnti + 1);
+            });
+
+            Simulator::Schedule(MilliSeconds(16), [&]() {
+                bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti + 1), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(20), [&]() {
+                cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti + 1), 0, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            NS_TEST_EXPECT_MSG_EQ(rlfCallbacks,
+                                  1u,
+                                  "6c: Satellite visibility loss must fire NTN RLF callback");
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrOk,
+                true,
+                "6c: Post-NTN-RLF reconnect must not deadlock HD-FDD UL BSR on rnti=0 RAR entry");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiOk,
+                true,
+                "6c: Post-NTN-RLF reconnect must not deadlock HD-FDD UL CQI on rnti=0 RAR entry");
+            NS_TEST_EXPECT_MSG_EQ(CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR),
+                                  1u,
+                                  "6c: Post-NTN-RLF UL_PUCCH BSR transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::CQI_REPORT),
+                1u,
+                "6c: Post-NTN-RLF UL_PUCCH CQI transmitted");
+        }
+    }
+
+    /**
+     * @brief End-to-end HD-FDD cell verification: after a mid-bundle HD-FDD UL->DL collision drops
+     *        reps 2 & 3 of a 4-rep DL_CONTROL bundle, EmtcUeMac event-triggered BSR, periodic CQI,
+     *        UL grant scheduling, and UL RLC packet delivery must continue without deadlocking.
+     */
+    void VerifyEndToEndHdFddUlBsrCqiAndDataRecoveryAfterCollision()
+    {
+        std::vector<CapturedUlCtrl> ulCtrl;
+        uint32_t ulRxTotal = 0;
+        uint32_t ulRxAt50 = 0;
+        uint64_t ulGrantsAt50 = 0;
+        uint64_t ulGrantsTotal = 0;
+        uint64_t dropsAt72 = 0;
+        uint64_t taAppliedAt72 = 0;
+
+        {
+            struct E2eCellGuard
+            {
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<MultiModelSpectrumChannel> dlCh;
+                Ptr<MultiModelSpectrumChannel> ulCh;
+                Ptr<EmtcSpectrumPhy> ulProbeSpec;
+                Ptr<EmtcHelper> helper;
+
+                ~E2eCellGuard()
+                {
+                    if (ulProbeSpec)
+                    {
+                        ulProbeSpec->SetRxEndCallback(
+                            MakeNullCallback<void,
+                                             Ptr<const EmtcSpectrumSignalParameters>,
+                                             double,
+                                             double>());
+                        ulProbeSpec->Dispose();
+                        ulProbeSpec = nullptr;
+                    }
+                    for (uint32_t i = 0; i < enbDevs.GetN(); ++i)
+                    {
+                        enbDevs.Get(i)->Dispose();
+                    }
+                    for (uint32_t i = 0; i < ueDevs.GetN(); ++i)
+                    {
+                        ueDevs.Get(i)->Dispose();
+                    }
+                    if (dlCh)
+                    {
+                        dlCh->Dispose();
+                        dlCh = nullptr;
+                    }
+                    if (ulCh)
+                    {
+                        ulCh->Dispose();
+                        ulCh = nullptr;
+                    }
+                    helper = nullptr;
+                    enbDevs = NetDeviceContainer();
+                    ueDevs = NetDeviceContainer();
+                    enbNodes = NodeContainer();
+                    ueNodes = NodeContainer();
+                    Simulator::Destroy();
+                }
+            } cell;
+
+            cell.enbNodes.Create(1);
+            cell.ueNodes.Create(1);
+
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(100.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(cell.enbNodes);
+            mob.Install(cell.ueNodes);
+
+            Ptr<MobilityModel> enbMob = cell.enbNodes.Get(0)->GetObject<MobilityModel>();
+            Ptr<MobilityModel> ueMob = cell.ueNodes.Get(0)->GetObject<MobilityModel>();
+
+            cell.dlCh = CreateObject<MultiModelSpectrumChannel>();
+            auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(100.0);
+            dlLoss->SetLoss(enbMob, ueMob, 100.0, true);
+            cell.dlCh->AddPropagationLossModel(dlLoss);
+
+            cell.ulCh = CreateObject<MultiModelSpectrumChannel>();
+            auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+            ulLoss->SetDefaultLoss(100.0);
+            ulLoss->SetLoss(enbMob, ueMob, 100.0, true);
+            cell.ulCh->AddPropagationLossModel(ulLoss);
+
+            cell.helper = CreateObject<EmtcHelper>();
+            cell.helper->SetCarrierConfiguration(EmtcPhyLoopbackRig::kDlFreqHz,
+                                                 EmtcPhyLoopbackRig::kUlFreqHz,
+                                                 EmtcPhyLoopbackRig::kSystemPrbs);
+            cell.helper->SetSchedulerType("ns3::EmtcRrScheduler");
+            cell.helper->SetChannels(cell.dlCh, cell.ulCh);
+            cell.helper->SetEnbAntennaGainDbi(0.0);
+            cell.helper->SetUeAntennaGainDbi(0.0);
+            cell.helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+            cell.helper->SetHarqConfiguration(8, 3, true);
+
+            cell.enbDevs = cell.helper->InstallEnbDevice(cell.enbNodes);
+            cell.ueDevs = cell.helper->InstallUeDevice(cell.ueNodes);
+            cell.helper->AssignStreams(cell.enbDevs, 6100);
+            cell.helper->AssignStreams(cell.ueDevs, 6150);
+
+            auto enbDev = DynamicCast<EmtcEnbNetDevice>(cell.enbDevs.Get(0));
+            auto ueDev = DynamicCast<EmtcUeNetDevice>(cell.ueDevs.Get(0));
+            enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+            ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(20)));
+
+            cell.ulProbeSpec = CreateObject<EmtcSpectrumPhy>();
+            auto probeAnt = CreateObject<IsotropicAntennaModel>();
+            probeAnt->SetAttribute("Gain", DoubleValue(0.0));
+            cell.ulProbeSpec->SetMobility(enbMob);
+            cell.ulProbeSpec->SetChannel(cell.ulCh);
+            cell.ulProbeSpec->SetAntenna(probeAnt);
+            cell.ulProbeSpec->ConfigureSpectrum(EmtcPhyLoopbackRig::kUlFreqHz,
+                                                EmtcPhyLoopbackRig::kSystemPrbs,
+                                                5.0);
+            cell.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                +[](std::vector<CapturedUlCtrl>* dst,
+                    Ptr<const EmtcSpectrumSignalParameters> params,
+                    double /*rawSinr*/,
+                    double /*rxPower*/) {
+                    if (!dst || !params || params->signalType != EmtcSignalType::UL_PUCCH)
+                    {
+                        return;
+                    }
+                    for (const auto& msg : params->ctrlMsgList)
+                    {
+                        if (!msg)
+                        {
+                            continue;
+                        }
+                        uint32_t bufBytes = 0;
+                        if (msg->GetMessageType() == EmtcControlMessage::MessageType::BSR)
+                        {
+                            auto bsr = DynamicCast<EmtcBsrMessage>(msg);
+                            if (bsr)
+                            {
+                                bufBytes = bsr->bufferBytes;
+                            }
+                        }
+                        dst->push_back(CapturedUlCtrl{Simulator::Now(),
+                                                      msg->GetMessageType(),
+                                                      params->rnti,
+                                                      bufBytes});
+                    }
+                },
+                &ulCtrl));
+            cell.ulCh->AddRx(cell.ulProbeSpec);
+
+            enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                +[](uint32_t* count, Ptr<Packet> /*pkt*/, uint16_t /*rnti*/) {
+                    if (count)
+                    {
+                        ++(*count);
+                    }
+                },
+                &ulRxTotal));
+
+            cell.helper->Attach(cell.ueDevs,
+                                enbDev,
+                                EmtcCeMode::CE_MODE_A,
+                                EmtcCeLevel::CE_LEVEL_0);
+            const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            // Phase 1: baseline UL packet before any collision.
+            Simulator::Schedule(MilliSeconds(5), [ueDev]() {
+                ueDev->GetRrc()->SendUlData(Create<Packet>(80));
+            });
+            Simulator::Schedule(MilliSeconds(50), [&]() {
+                ulRxAt50 = ulRxTotal;
+                ulGrantsAt50 = enbDev->GetMac()->GetTotalUlGrants();
+            });
+
+            // Phase 2: mid-bundle HD-FDD UL->DL collision on a 4-rep DL_CONTROL [65, 69).
+            // Scheduled UL_PUCCH at [67, 68) drops reps 2 & 3 [67, 69).
+            Simulator::Schedule(MilliSeconds(63), [ueDev, rnti]() {
+                ueDev->GetPhy()->SendUlControl(MakeCqi(rnti), 67, 1, EmtcCeMode::CE_MODE_A);
+            });
+            Simulator::Schedule(MilliSeconds(65), [enbDev, rnti]() {
+                auto ta = Create<EmtcTaCommandMessage>();
+                ta->rnti = rnti;
+                ta->taAdjustmentUs = 0.0;
+                ta->activationAbsSf = 80;
+                enbDev->GetPhy()->SendDlControl(rnti, ta, 4);
+            });
+            Simulator::Schedule(MilliSeconds(72), [&]() {
+                dropsAt72 = ueDev->GetPhy()->GetHdFddConflictDropCount();
+                taAppliedAt72 = ueDev->GetMac()->GetAppliedTaCommands();
+            });
+
+            // Phase 3: enqueue 3 post-collision UL packets; periodic CQI and BSR must recover.
+            Simulator::Schedule(MilliSeconds(105), [ueDev]() {
+                ueDev->GetRrc()->SendUlData(Create<Packet>(80));
+            });
+            Simulator::Schedule(MilliSeconds(135), [ueDev]() {
+                ueDev->GetRrc()->SendUlData(Create<Packet>(80));
+            });
+            Simulator::Schedule(MilliSeconds(165), [ueDev]() {
+                ueDev->GetRrc()->SendUlData(Create<Packet>(80));
+            });
+            Simulator::Schedule(MilliSeconds(255), [&]() {
+                ulGrantsTotal = enbDev->GetMac()->GetTotalUlGrants();
+            });
+
+            Simulator::Stop(MilliSeconds(260));
+            Simulator::Run();
+        }
+
+        const std::size_t postCollisionBsr =
+            CountCapturedUlCtrl(ulCtrl, EmtcControlMessage::MessageType::BSR, MilliSeconds(100));
+        const std::size_t postCollisionCqi =
+            CountCapturedUlCtrl(ulCtrl,
+                                EmtcControlMessage::MessageType::CQI_REPORT,
+                                MilliSeconds(80));
+
+        NS_TEST_EXPECT_MSG_EQ(ulRxAt50, 1u, "7: Baseline pre-collision UL packet must be received");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            dropsAt72,
+            2u,
+            "7: Mid-bundle collision must drop reps 2 & 3 of 4-rep DL_CONTROL");
+        NS_TEST_EXPECT_MSG_EQ(taAppliedAt72,
+                              0u,
+                              "7: Collided 4-rep DL_CONTROL TA command must not decode");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            postCollisionBsr,
+            3u,
+            "7: HD-FDD UE must transmit BSR for all 3 post-collision UL packets");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            postCollisionCqi,
+            1u,
+            "7: HD-FDD UE must resume periodic CQI after mid-bundle collision");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ulGrantsTotal,
+            ulGrantsAt50 + 3u,
+            "7: eNB must schedule UL grants for all 3 post-collision UL packets");
+        NS_TEST_EXPECT_MSG_EQ(ulRxTotal,
+                              4u,
+                              "7: All 3 post-collision UL packets must be delivered to eNB RRC");
+    }
+
+    void DoRun() override
+    {
+        VerifyActiveBundleProtectionAndNormalCompletion();
+        VerifyHdFddMidBundleCollisionClearsAccumulator();
+        VerifyTruncatedIncompleteBundlesExpireAcrossAllChannelTypes();
+        VerifyMidBundleSleepEdrxAndPsmClearsAccumulator();
+        VerifyRrcReleaseAndRlfPhyResetClearsAllAccumulators();
+        VerifyNtnVisibilityLossAndRlfRecovery();
+        VerifyEndToEndHdFddUlBsrCqiAndDataRecoveryAfterCollision();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -11920,6 +13609,7 @@ class EmtcTestSuite : public TestSuite
                     TestCase::Duration::QUICK);
         AddTestCase(new EmtcPsmIdleRachAndOtaTauTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcCatM2SingleNarrowbandDlBlerTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase(), TestCase::Duration::QUICK);
     }
 };
 

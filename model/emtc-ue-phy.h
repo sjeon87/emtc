@@ -210,6 +210,7 @@ class EmtcUePhy : public EmtcPhy
         bool isRar{false};            ///< True if bundle carries non-HARQ Msg2 RAR (RA-RNTI)
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
+        Time expiryTime{Seconds(0.0)}; ///< Absolute time after which an incomplete bundle expires
         std::vector<double> subframeSinrs;
         std::vector<double> rsrpDbmSamples;
         Ptr<PacketBurst> packetBurst;
@@ -256,6 +257,30 @@ class EmtcUePhy : public EmtcPhy
      * @param currentLogicalSf Current eNB-reference logical subframe.
      */
     void PruneStaleAuthorizedGrants(uint64_t currentLogicalSf);
+
+    /**
+     * @brief Handle power-saving state transitions and clear in-flight DL accumulators on deep
+     *        sleep (eDRX/PSM).
+     *
+     * @param oldState Previous EmtcPowerState value.
+     * @param newState New EmtcPowerState value.
+     * @param totalEnergyJoules Cumulative energy consumed in Joules.
+     */
+    void OnPowerStateChange(uint8_t oldState, uint8_t newState, double totalEnergyJoules);
+
+    /**
+     * @brief Clear all in-flight DL repetition accumulators and pending MPDCCH DL/RAR grant
+     *        authorizations.
+     */
+    void ClearDlAccumulatorsAndGrants();
+
+    /**
+     * @brief Discard expired incomplete DL repetition accumulators and release their single-use
+     *        PDSCH grant authorizations.
+     *
+     * @param now Current simulation time.
+     */
+    void PruneExpiredDlAccumulators(Time now);
 
     uint64_t m_imsi{0};
     uint16_t m_rnti{0};

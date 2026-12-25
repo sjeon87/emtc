@@ -50,6 +50,29 @@ ComputeAverageRsrpDbm(const std::vector<double>& rsrpSamples, double fallbackDbm
     return EmtcCommon::WattsToDbm(sumRsrpWatts / static_cast<double>(rsrpSamples.size()));
 }
 
+/**
+ * @brief Compute the expiration timestamp for an incomplete DL repetition bundle.
+ *
+ * Allows remaining consecutive repetition subframes plus one subframe of propagation-drift
+ * tolerance before pruning an incomplete bundle.
+ *
+ * @param rxEndTime End time of the current repetition subframe reception.
+ * @param params Received DL spectrum signal parameters.
+ * @return Absolute simulation time after which the accumulator is considered expired.
+ */
+Time
+ComputeDlBundleExpiry(Time rxEndTime, const EmtcSpectrumSignalParameters& params)
+{
+    const uint16_t remainingReps =
+        (params.repetitionIndex + 1 < params.totalRepetitions)
+            ? static_cast<uint16_t>(params.totalRepetitions - 1 - params.repetitionIndex)
+            : 0;
+    const Time stepDuration =
+        params.duration.IsStrictlyPositive() ? params.duration : MilliSeconds(EMTC_TTI_MS);
+    return rxEndTime + stepDuration * static_cast<int64_t>(remainingReps) +
+           MilliSeconds(EMTC_TTI_MS);
+}
+
 } // namespace
 
 TypeId
@@ -122,9 +145,13 @@ EmtcUePhy::DoDispose()
     m_t317ExpiryEvent.Cancel();
     CancelPendingUlTransmissions();
     m_closedLoopTaUs = 0.0;
-    m_dlAccumulators.clear();
-    m_authorizedDlGrants.clear();
-    m_authorizedRarGrants.clear();
+    ClearDlAccumulatorsAndGrants();
+    if (m_powerModel)
+    {
+        m_powerModel->TraceDisconnectWithoutContext(
+            "PowerStateChange",
+            MakeCallback(&EmtcUePhy::OnPowerStateChange, this));
+    }
     m_servingEnbMobility = nullptr;
     m_dlHarqEntity = nullptr;
     m_powerModel = nullptr;
@@ -149,18 +176,27 @@ EmtcUePhy::GetImsi() const
 void
 EmtcUePhy::SetRnti(uint16_t rnti)
 {
+    if (rnti == 0)
+    {
+        // 3GPP TS 36.331 Sec. 5.3.8.3 & Sec. 5.3.11 / TS 36.321 Sec. 5.1.5:
+        // RRC Release, RLF, or RACH reset clears all pending UL TX, TA, HARQ soft buffers,
+        // DL grants, and DL repetition accumulators (including rnti=0 broadcast/RAR/paging),
+        // even when m_rnti is already 0.
+        CancelPendingUlTransmissions();
+        m_closedLoopTaUs = 0.0;
+        if (m_dlHarqEntity)
+        {
+            m_dlHarqEntity->ClearAllRxSoftBuffers();
+        }
+        ClearDlAccumulatorsAndGrants();
+        m_rnti = 0;
+        return;
+    }
+
     if (rnti != m_rnti)
     {
-        if (rnti == 0 && m_rnti != 0)
-        {
-            CancelPendingUlTransmissions();
-            m_closedLoopTaUs = 0.0;
-            if (m_dlHarqEntity)
-            {
-                m_dlHarqEntity->ClearAllRxSoftBuffers();
-            }
-        }
         m_authorizedDlGrants.clear();
+        PruneExpiredDlAccumulators(Simulator::Now());
         for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
         {
             const uint16_t accRnti = std::get<1>(it->first);
@@ -222,7 +258,27 @@ EmtcUePhy::SetDlHarqEntity(Ptr<EmtcHarqEntity> harqEntity)
 void
 EmtcUePhy::SetPowerSavingModel(Ptr<EmtcPowerSavingModel> powerModel)
 {
+    if (m_powerModel == powerModel)
+    {
+        return;
+    }
+    if (m_powerModel)
+    {
+        m_powerModel->TraceDisconnectWithoutContext(
+            "PowerStateChange",
+            MakeCallback(&EmtcUePhy::OnPowerStateChange, this));
+    }
     m_powerModel = powerModel;
+    if (m_powerModel)
+    {
+        m_powerModel->TraceConnectWithoutContext(
+            "PowerStateChange",
+            MakeCallback(&EmtcUePhy::OnPowerStateChange, this));
+        if (!m_powerModel->IsReachableForDl())
+        {
+            ClearDlAccumulatorsAndGrants();
+        }
+    }
 }
 
 void
@@ -255,6 +311,10 @@ EmtcUePhy::ApplySib31Config(const EmtcNtnSib31Config& sib31)
     {
         m_t317Expired = true;
         CancelPendingUlTransmissions();
+        if (!m_lastVisible)
+        {
+            ClearDlAccumulatorsAndGrants();
+        }
         if (wasSynced)
         {
             ++m_t317ExpiryCount;
@@ -270,6 +330,7 @@ EmtcUePhy::ApplySib31Config(const EmtcNtnSib31Config& sib31)
     if (!m_lastVisible)
     {
         CancelPendingUlTransmissions();
+        ClearDlAccumulatorsAndGrants();
     }
     m_t317ExpiryEvent = Simulator::Schedule(expiryTime - now, &EmtcUePhy::OnT317Expiry, this);
 
@@ -408,6 +469,7 @@ EmtcUePhy::CheckT317AndVisibility(EmtcNtnLinkState& outLinkState)
     if (!outLinkState.isVisible)
     {
         CancelPendingUlTransmissions();
+        ClearDlAccumulatorsAndGrants();
         if (m_lastVisible)
         {
             m_lastVisible = false;
@@ -493,6 +555,67 @@ EmtcUePhy::PruneStaleAuthorizedGrants(uint64_t currentLogicalSf)
         if (it->first < cutoffSf)
         {
             it = m_authorizedRarGrants.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+}
+
+void
+EmtcUePhy::OnPowerStateChange(uint8_t /*oldState*/,
+                              uint8_t newState,
+                              double /*totalEnergyJoules*/)
+{
+    const auto state = static_cast<EmtcPowerState>(newState);
+    if (state == EmtcPowerState::EDRX_SLEEP || state == EmtcPowerState::PSM_SLEEP)
+    {
+        ClearDlAccumulatorsAndGrants();
+    }
+}
+
+void
+EmtcUePhy::ClearDlAccumulatorsAndGrants()
+{
+    m_dlAccumulators.clear();
+    m_authorizedDlGrants.clear();
+    m_authorizedRarGrants.clear();
+}
+
+void
+EmtcUePhy::PruneExpiredDlAccumulators(Time now)
+{
+    for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
+    {
+        if (now >= it->second.expiryTime)
+        {
+            const auto signalType = static_cast<EmtcSignalType>(std::get<0>(it->first));
+            const uint64_t logicalSf = std::get<3>(it->first);
+            if (signalType == EmtcSignalType::DL_PDSCH)
+            {
+                if (it->second.isRar)
+                {
+                    auto rarIt = m_authorizedRarGrants.find(logicalSf);
+                    if (rarIt != m_authorizedRarGrants.end())
+                    {
+                        if (rarIt->second <= 1)
+                        {
+                            m_authorizedRarGrants.erase(rarIt);
+                        }
+                        else
+                        {
+                            --rarIt->second;
+                        }
+                    }
+                }
+                else
+                {
+                    m_authorizedDlGrants.erase(
+                        AuthorizedDlGrantKey{it->second.harqProcessId, logicalSf});
+                }
+            }
+            it = m_dlAccumulators.erase(it);
         }
         else
         {
@@ -805,6 +928,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     }
 
     Time now = Simulator::Now();
+    PruneExpiredDlAccumulators(now);
     if (targetEnbAbsSf == 0 && m_duplexMode == EmtcDuplexMode::HD_FDD)
     {
         // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
@@ -917,6 +1041,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     // If UE is in PSM or eDRX deep sleep, DL signals are not received.
     if (m_powerModel && !m_powerModel->IsReachableForDl())
     {
+        ClearDlAccumulatorsAndGrants();
         return;
     }
 
@@ -933,6 +1058,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         if (!dlLink.isVisible)
         {
             CancelPendingUlTransmissions();
+            ClearDlAccumulatorsAndGrants();
             if (m_lastVisible)
             {
                 m_lastVisible = false;
@@ -965,6 +1091,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
 
     Time now = Simulator::Now();
     Time rxStart = (now > params->duration) ? (now - params->duration) : Seconds(0.0);
+    PruneExpiredDlAccumulators(now);
 
     // 3GPP TS 36.213 Sec. 7.1 / 9.1.5: UE only attempts DL PDSCH reception/decoding when
     // authorized by a prior successfully decoded MPDCCH DL DCI.
@@ -992,6 +1119,19 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         m_txBusyUntil.IsStrictlyPositive() && rxStart < m_txBusyUntil + m_hdFddSwitchGuard)
     {
         ++m_hdFddConflictDrops;
+        if (params->repetitionIndex + 1 >= params->totalRepetitions)
+        {
+            DlAccKey key{static_cast<uint8_t>(params->signalType),
+                         params->rnti,
+                         params->harqProcessId,
+                         params->logicalSubframe};
+            m_dlAccumulators.erase(key);
+            if (isPdsch && isAuthorizedPdsch && !params->isRar)
+            {
+                m_authorizedDlGrants.erase(
+                    AuthorizedDlGrantKey{params->harqProcessId, params->logicalSubframe});
+            }
+        }
         NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at rxStart="
                                 << rxStart.GetMilliSeconds() << " ms (txBusyUntil="
                                 << m_txBusyUntil.GetMilliSeconds() << " ms)");
@@ -1080,6 +1220,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             acc.totalRepetitions = params->totalRepetitions;
             acc.ceMode = params->ceMode;
             acc.ueCategory = EmtcUeCategory::CAT_M1;
+            acc.expiryTime = ComputeDlBundleExpiry(now, *params);
             acc.subframeSinrs.push_back(effSinrLinear);
             acc.rsrpDbmSamples.push_back(rsrpDbm);
             if (!params->ctrlMsgList.empty())
@@ -1149,6 +1290,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     acc.ueCategory = (params->signalType == EmtcSignalType::DL_PDSCH && !params->isRar)
                          ? m_ueCategory
                          : params->ueCategory;
+    acc.expiryTime = ComputeDlBundleExpiry(now, *params);
     acc.subframeSinrs.push_back(effSinrLinear);
     acc.rsrpDbmSamples.push_back(rsrpDbm);
 
