@@ -20,6 +20,29 @@ NS_LOG_COMPONENT_DEFINE("EmtcMac");
 NS_OBJECT_ENSURE_REGISTERED(EmtcEnbMac);
 NS_OBJECT_ENSURE_REGISTERED(EmtcUeMac);
 
+namespace
+{
+
+/**
+ * @brief Compute effective Rel-17 NTN K_offset per 3GPP TS 36.213:
+ *        K_offset = max(0, K_cell,offset - K_UE,offset).
+ *
+ * @param sib31 Active cell SIB31 NTN configuration.
+ * @param kUeOffsetMs UE-specific K_UE,offset subtraction in ms.
+ * @return Effective K_offset in ms (0 when NTN is disabled or K_UE,offset >= K_cell,offset).
+ */
+uint16_t
+ComputeEffectiveKOffsetMs(const EmtcNtnSib31Config& sib31, uint16_t kUeOffsetMs)
+{
+    if (!sib31.ntnEnabled || sib31.kCellOffsetMs <= kUeOffsetMs)
+    {
+        return 0;
+    }
+    return static_cast<uint16_t>(sib31.kCellOffsetMs - kUeOffsetMs);
+}
+
+} // namespace
+
 // =========================================================================
 // EmtcEnbMac
 // =========================================================================
@@ -72,6 +95,8 @@ EmtcEnbMac::DoDispose()
     m_ueSchedMap.clear();
     m_ueDlRlcMap.clear();
     m_ueUlRlcMap.clear();
+    m_rntiToImsi.clear();
+    m_ueKOffsetOverride.clear();
     m_pendingRachUes.clear();
     m_rachCompleteCb.Nullify();
     Object::DoDispose();
@@ -199,7 +224,13 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
     bool fbEnabled = m_defaultHarqFeedbackEnabled;
     if (m_phy && m_phy->GetSib31Config().ntnEnabled)
     {
-        info.kOffsetMs = m_phy->GetSib31Config().kCellOffsetMs;
+        uint16_t kUeOffset = 0;
+        auto kIt = m_ueKOffsetOverride.find(rnti);
+        if (kIt != m_ueKOffsetOverride.end())
+        {
+            kUeOffset = kIt->second;
+        }
+        info.kOffsetMs = ComputeEffectiveKOffsetMs(m_phy->GetSib31Config(), kUeOffset);
     }
 
     auto dlHarq = CreateObject<EmtcHarqEntity>();
@@ -286,8 +317,7 @@ EmtcEnbMac::SetUeKOffsetMs(uint16_t rnti, uint16_t kUeOffsetMs)
     auto it = m_ueSchedMap.find(rnti);
     if (it != m_ueSchedMap.end() && m_phy)
     {
-        it->second.kOffsetMs =
-            static_cast<uint16_t>(m_phy->GetSib31Config().kCellOffsetMs + kUeOffsetMs);
+        it->second.kOffsetMs = ComputeEffectiveKOffsetMs(m_phy->GetSib31Config(), kUeOffsetMs);
     }
 }
 
@@ -411,13 +441,13 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
 
         if (sib31.ntnEnabled)
         {
-            uint16_t ueExtra = 0;
+            uint16_t kUeOffset = 0;
             auto kIt = m_ueKOffsetOverride.find(rnti);
             if (kIt != m_ueKOffsetOverride.end())
             {
-                ueExtra = kIt->second;
+                kUeOffset = kIt->second;
             }
-            ue.kOffsetMs = static_cast<uint16_t>(sib31.kCellOffsetMs + ueExtra);
+            ue.kOffsetMs = ComputeEffectiveKOffsetMs(sib31, kUeOffset);
             ue.oneWayPropDelayMs = sib31.commonTaSec * 500.0;
         }
         else

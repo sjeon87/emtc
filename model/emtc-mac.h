@@ -147,9 +147,10 @@ class EmtcEnbMac : public Object
                                      std::optional<uint16_t> fixedReps);
 
     /**
-     * @brief Configure UE-specific K_offset addition (ms) on top of SIB31 K_cell_offset.
+     * @brief Configure UE-specific K_UE,offset (ms) subtracted from SIB31 K_cell,offset
+     *        per 3GPP TS 36.213 Rel-17 NTN (K_offset = max(0, K_cell,offset - K_UE,offset)).
      * @param rnti UE C-RNTI.
-     * @param kUeOffsetMs UE-specific K_offset (ms).
+     * @param kUeOffsetMs UE-specific K_UE,offset subtraction (ms).
      */
     void SetUeKOffsetMs(uint16_t rnti, uint16_t kUeOffsetMs);
 
@@ -244,7 +245,7 @@ class EmtcEnbMac : public Object
     std::map<uint16_t, Ptr<EmtcRlc>> m_ueDlRlcMap;        ///< RNTI -> DL RLC
     std::map<uint16_t, Ptr<EmtcRlc>> m_ueUlRlcMap;        ///< RNTI -> UL RLC
     std::map<uint16_t, uint64_t> m_rntiToImsi;            ///< RNTI -> IMSI
-    std::map<uint16_t, uint16_t> m_ueKOffsetOverride;     ///< RNTI -> UE-specific K_offset addition
+    std::map<uint16_t, uint16_t> m_ueKOffsetOverride;     ///< RNTI -> UE-specific K_UE,offset (ms)
 
     RachCompleteCallback m_rachCompleteCb;
 

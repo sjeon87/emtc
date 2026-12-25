@@ -116,6 +116,12 @@ class EmtcUePhy : public EmtcPhy
     void ApplyClosedLoopTaAdjustment(double deltaTaUs);
 
     /**
+     * @brief Get accumulated closed-loop Timing Advance offset (N_TA) in microseconds.
+     * @return Closed-loop TA adjustment in microseconds.
+     */
+    double GetClosedLoopTaUs() const;
+
+    /**
      * @brief Transmit a Msg1 PRACH preamble repetition bundle on the UL channel.
      * @param preambleMsg PRACH preamble message.
      * @param narrowbandIndex Narrowband used for PRACH.

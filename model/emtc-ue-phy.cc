@@ -121,6 +121,7 @@ EmtcUePhy::DoDispose()
     NS_LOG_FUNCTION(this);
     m_t317ExpiryEvent.Cancel();
     CancelPendingUlTransmissions();
+    m_closedLoopTaUs = 0.0;
     m_dlAccumulators.clear();
     m_authorizedDlGrants.clear();
     m_authorizedRarGrants.clear();
@@ -153,6 +154,7 @@ EmtcUePhy::SetRnti(uint16_t rnti)
         if (rnti == 0 && m_rnti != 0)
         {
             CancelPendingUlTransmissions();
+            m_closedLoopTaUs = 0.0;
         }
         m_authorizedDlGrants.clear();
         for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
@@ -283,6 +285,12 @@ void
 EmtcUePhy::ApplyClosedLoopTaAdjustment(double deltaTaUs)
 {
     m_closedLoopTaUs += deltaTaUs;
+}
+
+double
+EmtcUePhy::GetClosedLoopTaUs() const
+{
+    return m_closedLoopTaUs;
 }
 
 EmtcNtnLinkState
@@ -572,10 +580,13 @@ EmtcUePhy::SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t n
     EmtcNtnPrecompResult precomp;
     if (m_ntnModel && m_sib31.ntnEnabled)
     {
+        // PRACH Msg1 uses open-loop SIB31 TA only (closed-loop N_TA = 0; TS 36.213 Sec. 4.2.3).
         precomp = m_ntnModel->ComputeUePrecompensation(linkState,
                                                        m_sib31,
                                                        m_ulCarrierFreqHz,
                                                        elapsedSinceSyncSec,
+                                                       0.0,
+                                                       m_ulSpectrumPhy->GetMobility(),
                                                        0.0);
         m_lastPrecomp = precomp;
     }
@@ -627,14 +638,28 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
     }
 
     Time now = Simulator::Now();
-    // Causal TA-compensated UL transmission start time:
-    // To arrive at eNB at targetEnbTime = grant.dataStartAbsSf * 1 ms, UE transmits
-    // one-way propagation delay earlier (equivalent to applying TA = 2 * T_oneWay relative to DL).
-    Time targetEnbTime = MilliSeconds(grant.dataStartAbsSf);
-    Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
+    double elapsedSinceSyncSec =
+        std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
+    Ptr<const MobilityModel> ueMob = m_ulSpectrumPhy->GetMobility();
 
-    Time nominalTxStartTime = targetEnbTime - oneWayDelay;
-    Time txStartTime = nominalTxStartTime;
+    // Planned UL transmission start time using UE's applied TA (SIB31 open-loop + closed-loop
+    // N_TA in NTN, or closed-loop N_TA in TN) relative to the DL arrival of targetEnbTime.
+    Time targetEnbTime = MilliSeconds(grant.dataStartAbsSf);
+    Time plannedTxStartTime;
+    if (m_ntnModel && m_sib31.ntnEnabled)
+    {
+        double plannedTaSec = m_ntnModel->ComputePlannedUeTaSec(m_sib31,
+                                                                elapsedSinceSyncSec,
+                                                                ueMob,
+                                                                m_closedLoopTaUs);
+        plannedTxStartTime = targetEnbTime + linkState.totalOneWayDelay - Seconds(plannedTaSec);
+    }
+    else
+    {
+        plannedTxStartTime = targetEnbTime - MicroSeconds(m_closedLoopTaUs);
+    }
+
+    Time txStartTime = plannedTxStartTime;
     if (txStartTime < now)
     {
         // Allow small sub-millisecond timing jitter in TN, but reject non-causal NTN K_offset!
@@ -657,9 +682,10 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
         txStartTime = m_rxBusyUntil + m_hdFddSwitchGuard;
     }
 
-    // Any causal clamp or HD-FDD switching delay relative to nominal TA-aligned TX start
-    // manifests as UL arrival timing slip at the eNB receiver (causing ISI beyond normal CP).
-    double ulDelaySlipUs = (txStartTime - nominalTxStartTime).GetSeconds() * 1e6;
+    // Extra causal-clamp or HD-FDD switching delay relative to UE's TA-planned TX start.
+    // Combined with precomp.residualTimingErrorUs (true TA - applied TA), total residual
+    // equals the actual UL arrival timing offset at the eNB receiver.
+    double ulDelaySlipUs = (txStartTime - plannedTxStartTime).GetSeconds() * 1e6;
 
     uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
     uint8_t numSystemNbs = GetNumNarrowbands();
@@ -674,8 +700,6 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
 
     uint8_t prevNb = grant.startNarrowband;
     uint32_t cumulativeGapMs = 0;
-    double elapsedSinceSyncSec =
-        std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
 
     for (uint16_t r = 0; r < reps; ++r)
     {
@@ -695,7 +719,9 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
                                                            m_sib31,
                                                            m_ulCarrierFreqHz,
                                                            elapsedSinceSyncSec,
-                                                           contSec);
+                                                           contSec,
+                                                           ueMob,
+                                                           m_closedLoopTaUs);
             if (r == reps - 1)
             {
                 m_lastPrecomp = precomp;
@@ -733,7 +759,9 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
         sig->logicalSubframe = grant.dataStartAbsSf;
         sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
         sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
-        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs + ulDelaySlipUs;
+        const double baseResidualTimingUs =
+            (m_ntnModel && m_sib31.ntnEnabled) ? precomp.residualTimingErrorUs : -m_closedLoopTaUs;
+        sig->residualTimingOffsetUs = baseResidualTimingUs + ulDelaySlipUs;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
                                                                          m_systemPrbs,
@@ -773,12 +801,46 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     }
 
     Time now = Simulator::Now();
+    if (targetEnbAbsSf == 0 && m_duplexMode == EmtcDuplexMode::HD_FDD)
+    {
+        // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
+        if (!m_dlAccumulators.empty() ||
+            (m_rxBusyUntil.IsStrictlyPositive() && now < m_rxBusyUntil + m_hdFddSwitchGuard))
+        {
+            return false;
+        }
+    }
+
+    Ptr<const MobilityModel> ueMob = m_ulSpectrumPhy->GetMobility();
+    EmtcNtnPrecompResult precomp;
+    if (m_ntnModel && m_sib31.ntnEnabled)
+    {
+        double elapsedSinceSyncSec =
+            std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
+        precomp = m_ntnModel->ComputeUePrecompensation(linkState,
+                                                       m_sib31,
+                                                       m_ulCarrierFreqHz,
+                                                       elapsedSinceSyncSec,
+                                                       0.0,
+                                                       ueMob,
+                                                       m_closedLoopTaUs);
+        m_lastPrecomp = precomp;
+    }
+
     Time txStartTime = now;
     double ulDelaySlipUs = 0.0;
     if (targetEnbAbsSf > 0)
     {
-        Time oneWayDelay = m_sib31.ntnEnabled ? linkState.totalOneWayDelay : Seconds(0.0);
-        Time desired = MilliSeconds(targetEnbAbsSf) - oneWayDelay;
+        Time targetEnbTime = MilliSeconds(targetEnbAbsSf);
+        Time desired;
+        if (m_ntnModel && m_sib31.ntnEnabled)
+        {
+            desired = targetEnbTime + linkState.totalOneWayDelay - Seconds(precomp.totalTaSec);
+        }
+        else
+        {
+            desired = targetEnbTime - MicroSeconds(m_closedLoopTaUs);
+        }
         if (desired > now)
         {
             txStartTime = desired;
@@ -790,31 +852,11 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
         }
         ulDelaySlipUs = (txStartTime - desired).GetSeconds() * 1e6;
     }
-    else if (m_duplexMode == EmtcDuplexMode::HD_FDD)
-    {
-        // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
-        if (!m_dlAccumulators.empty() ||
-            (m_rxBusyUntil.IsStrictlyPositive() && now < m_rxBusyUntil + m_hdFddSwitchGuard))
-        {
-            return false;
-        }
-    }
-
-    EmtcNtnPrecompResult precomp;
-    if (m_ntnModel && m_sib31.ntnEnabled)
-    {
-        double elapsedSinceSyncSec =
-            std::max(0.0, (now - m_sib31.ephemerisEpoch).GetSeconds());
-        precomp = m_ntnModel->ComputeUePrecompensation(linkState,
-                                                       m_sib31,
-                                                       m_ulCarrierFreqHz,
-                                                       elapsedSinceSyncSec,
-                                                       0.0);
-        m_lastPrecomp = precomp;
-    }
 
     uint16_t reps = std::max<uint16_t>(1, repetitions);
     std::vector<uint16_t> prbs = EmtcCommon::GetAllocatedPrbs(0, 1, 1, m_systemPrbs);
+    const double baseResidualTimingUs =
+        (m_ntnModel && m_sib31.ntnEnabled) ? precomp.residualTimingErrorUs : -m_closedLoopTaUs;
 
     for (uint16_t r = 0; r < reps; ++r)
     {
@@ -833,7 +875,7 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
             (targetEnbAbsSf > 0) ? targetEnbAbsSf : static_cast<uint64_t>(now.GetMilliSeconds());
         sig->appliedPrecompFreqHz = precomp.precompDopplerHz;
         sig->residualFreqOffsetHz = precomp.residualFreqOffsetHz;
-        sig->residualTimingOffsetUs = precomp.residualTimingErrorUs + ulDelaySlipUs;
+        sig->residualTimingOffsetUs = baseResidualTimingUs + ulDelaySlipUs;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(m_ulCarrierFreqHz,
                                                                          m_systemPrbs,
