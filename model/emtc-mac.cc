@@ -549,9 +549,13 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
         }
         else
         {
-            // Store a tiny placeholder burst so HARQ retx tracking knows a TB is in flight.
-            Ptr<PacketBurst> placeholder = CreateObject<PacketBurst>();
-            placeholder->AddPacket(Create<Packet>(1));
+            // Store a tiny placeholder burst for Mode A retx tracking; Mode B needs no retx buffer.
+            Ptr<PacketBurst> placeholder;
+            if (grant.harqFeedbackEnabled)
+            {
+                placeholder = CreateObject<PacketBurst>();
+                placeholder->AddPacket(Create<Packet>(1));
+            }
             ue.ulHarq->StartNewTransmission(grant.harqProcessId, grant, placeholder);
 
             // Optimistically decrement estimated UL buffer bytes by granted TBS.
@@ -647,7 +651,9 @@ EmtcEnbMac::OnUlCtrlRx(Ptr<EmtcControlMessage> msg, double combinedSinrDb)
         if (fb)
         {
             auto it = m_ueSchedMap.find(fb->rnti);
-            if (it != m_ueSchedMap.end() && it->second.dlHarq)
+            if (it != m_ueSchedMap.end() && it->second.dlHarq &&
+                fb->harqProcessId < it->second.dlHarq->GetNumProcesses() &&
+                it->second.dlHarq->IsProcessFeedbackEnabled(fb->harqProcessId))
             {
                 it->second.dlHarq->ReceiveFeedback(fb->harqProcessId, fb->ack);
             }
@@ -1306,6 +1312,11 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
         if (dci && !dci->grant.isRar && !dci->grant.isMsg4 &&
             m_rachState == RachState::CONNECTED && m_rnti != 0 && dci->grant.rnti == m_rnti)
         {
+            if (m_dlHarq && dci->grant.harqProcessId < m_dlHarq->GetNumProcesses())
+            {
+                m_dlHarq->SetProcessFeedbackEnabled(dci->grant.harqProcessId,
+                                                    dci->grant.harqFeedbackEnabled);
+            }
             m_activeDlGrants[dci->grant.harqProcessId] = dci->grant;
         }
         break;
@@ -1320,19 +1331,36 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
         const auto& grant = dci->grant;
         Ptr<PacketBurst> burst;
 
-        auto bufIt = m_ulHarqBuffers.find(grant.harqProcessId);
-        if (bufIt != m_ulHarqBuffers.end() && bufIt->second.first == grant.ndi &&
-            bufIt->second.second)
+        if (!grant.harqFeedbackEnabled)
         {
-            // HARQ retransmission of previously buffered TB.
-            burst = bufIt->second.second->Copy();
-        }
-        else if (m_ulRlc)
-        {
-            burst = m_ulRlc->BuildTransportBlock(grant.tbsBytes);
-            if (burst)
+            // 3GPP TS 36.321 Sec. 5.4.2.1 (Rel-17 UL HARQ Mode B): treat every UL grant as a
+            // new transmission; never retransmit a stale buffered TB on wrapped 1-bit NDI.
+            m_ulHarqBuffers.erase(grant.harqProcessId);
+            if (m_ulRlc)
             {
-                m_ulHarqBuffers[grant.harqProcessId] = {grant.ndi, burst->Copy()};
+                burst = m_ulRlc->BuildTransportBlock(grant.tbsBytes);
+            }
+        }
+        else
+        {
+            auto bufIt = m_ulHarqBuffers.find(grant.harqProcessId);
+            if (bufIt != m_ulHarqBuffers.end() && bufIt->second.first == grant.ndi &&
+                bufIt->second.second)
+            {
+                // HARQ retransmission of previously buffered TB (UL HARQ Mode A).
+                burst = bufIt->second.second->Copy();
+            }
+            else if (m_ulRlc)
+            {
+                burst = m_ulRlc->BuildTransportBlock(grant.tbsBytes);
+                if (burst)
+                {
+                    m_ulHarqBuffers[grant.harqProcessId] = {grant.ndi, burst->Copy()};
+                }
+                else
+                {
+                    m_ulHarqBuffers.erase(grant.harqProcessId);
+                }
             }
         }
 

@@ -43,7 +43,7 @@ struct EmtcHarqTxProcess
     bool ndi{true};                               ///< Current NDI toggle
     uint8_t retxCount{0};                         ///< Retransmission count for current TB
     uint8_t maxRetx{3};                           ///< Max retransmissions before TB discard
-    uint64_t txEndAbsSf{0};                       ///< Last subframe of active repetition bundle
+    uint64_t txEndAbsSf{0};                       ///< Last active TX sf (MPDCCH end for UL Mode B)
     uint64_t feedbackDueAbsSf{0};                 ///< Expected feedback subframe (eNB timeline)
     EmtcSchedulingGrant lastGrant;                ///< Grant used for last transmission
     Ptr<PacketBurst> payloadBurst;                ///< Buffered TB payload for retransmission
@@ -104,9 +104,14 @@ class EmtcHarqEntity : public Object
     void Configure(uint8_t numProcesses, uint8_t maxRetx, bool defaultFeedbackEnabled);
 
     /**
-     * @brief Enable or disable HARQ feedback for a specific process (Rel-17 IoT-NTN).
+     * @brief Enable or disable HARQ feedback for a specific process (Rel-17 IoT-NTN,
+     *        3GPP TS 36.331 ul-HARQ-Mode-r17).
+     *
+     * Disabling feedback (Mode B) clears any pending RX soft buffer and releases any
+     * awaiting-feedback or retransmission state on @p processId without waiting for RTT.
+     *
      * @param processId Process index.
-     * @param enabled True to enable HARQ-ACK/NACK, false to disable.
+     * @param enabled True to enable HARQ-ACK/NACK (Mode A), false to disable (Mode B).
      */
     void SetProcessFeedbackEnabled(uint8_t processId, bool enabled);
 
@@ -131,7 +136,8 @@ class EmtcHarqEntity : public Object
 
     /**
      * @brief Advance timers and transition completed TRANSMITTING processes to
-     *        IDLE (if feedback disabled) or AWAITING_FEEDBACK (if feedback enabled),
+     *        IDLE (if feedback disabled; UL Mode B releases after MPDCCH grant dispatch
+     *        without waiting for K_offset RTT) or AWAITING_FEEDBACK (if feedback enabled),
      *        and handle timed-out feedbacks.
      * @param currentAbsSf Current absolute subframe index.
      */
@@ -142,6 +148,12 @@ class EmtcHarqEntity : public Object
      * @return Process ID if one is in RETX_REQUIRED state.
      */
     std::optional<uint8_t> GetPendingRetxProcess() const;
+
+    /**
+     * @brief Inspect the next IDLE HARQ process without advancing the allocation cursor.
+     * @return Process ID if available, std::nullopt if all processes are busy.
+     */
+    std::optional<uint8_t> PeekIdleProcess() const;
 
     /**
      * @brief Find an IDLE HARQ process available for a new TB.
@@ -169,6 +181,9 @@ class EmtcHarqEntity : public Object
 
     /**
      * @brief Process incoming HARQ ACK/NACK feedback at the transmitter.
+     *
+     * Feedback targeting an IDLE or feedback-disabled (Mode B) process is ignored.
+     *
      * @param processId Process ID.
      * @param ack True for ACK, false for NACK.
      */
@@ -194,6 +209,10 @@ class EmtcHarqEntity : public Object
 
     /**
      * @brief Update RX soft-combining buffer upon receiving a TB repetition bundle.
+     *
+     * For feedback-disabled (Mode B) processes, soft combining is bypassed and the RX soft
+     * buffer is kept cleared so wrapped 1-bit NDIs never combine independent TBs.
+     *
      * @param processId Process index.
      * @param ndi New Data Indicator.
      * @param bundleSinrLinear Combined linear SINR of the current transmission's repetitions.
