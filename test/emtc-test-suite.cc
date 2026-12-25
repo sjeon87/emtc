@@ -406,6 +406,141 @@ class EmtcTnEndToEndUdpAndSchedulerTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.211 Sec. 6.2.7 narrowband PRB indexing for 1.4 MHz (6 PRB) and all
+ *        standard LTE bandwidths, and full-power TX PSD generation without PRB truncation.
+ */
+class EmtcNarrowband1p4MhzTestCase : public TestCase
+{
+  public:
+    EmtcNarrowband1p4MhzTestCase()
+        : TestCase("eMTC 1.4 MHz (6 PRB) narrowband start PRB and TX PSD power conservation")
+    {
+    }
+
+  private:
+    void DoRun() override
+    {
+        // 3GPP TS 36.211 Sec. 6.2.7: i_0 = floor(N_RB / 2) - 3 * N_NB.
+        // For N_RB = 6 (1.4 MHz), N_NB = 1 => i_0 = 3 - 3 = 0, NB 0 spans PRBs 0..5.
+        NS_TEST_EXPECT_MSG_EQ(EmtcCommon::GetNumNarrowbands(6),
+                              1,
+                              "1.4 MHz (6 PRB) carrier must have 1 narrowband");
+        NS_TEST_EXPECT_MSG_EQ(EmtcCommon::GetNarrowbandStartPrb(0, 6),
+                              0,
+                              "1.4 MHz (6 PRB) NB 0 must start at PRB 0 (i_0 = 0)");
+
+        // Allocated PRBs for 1.4 MHz must stay within [0, 5] without out-of-range indices.
+        const std::vector<uint16_t> fullNbPrbs = EmtcCommon::GetAllocatedPrbs(0, 1, 6, 6);
+        NS_TEST_ASSERT_MSG_EQ(fullNbPrbs.size(),
+                              6u,
+                              "1.4 MHz full narrowband allocation must contain 6 PRBs");
+        for (uint16_t i = 0; i < 6; ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(fullNbPrbs[i],
+                                  i,
+                                  "1.4 MHz NB 0 PRB index mismatch at position " << i);
+        }
+
+        const std::vector<uint16_t> singlePrb = EmtcCommon::GetAllocatedPrbs(0, 1, 1, 6);
+        NS_TEST_ASSERT_MSG_EQ(singlePrb.size(), 1u, "Single-PRB allocation size must be 1");
+        NS_TEST_EXPECT_MSG_EQ(singlePrb[0], 0, "1.4 MHz 1-PRB allocation must start at PRB 0");
+
+        // Verify TX PSD covers all 6 carrier PRBs with zero silent power drop.
+        const double carrierFreqHz = 1.8e9;
+        const double txPowerDbm = 23.0;
+        const double noiseFigureDb = 7.0;
+        Ptr<SpectrumValue> txPsd = EmtcSpectrumValueHelper::CreateTxPowerSpectralDensity(
+            carrierFreqHz,
+            6,
+            txPowerDbm,
+            fullNbPrbs);
+        NS_TEST_ASSERT_MSG_EQ(txPsd->GetValuesN(),
+                              6u,
+                              "1.4 MHz SpectrumModel must have 6 PRB bands");
+
+        const double expectedPsdWattsPerHz =
+            EmtcCommon::DbmToWatts(txPowerDbm) / (6.0 * EMTC_PRB_BANDWIDTH_HZ);
+        for (uint16_t prb = 0; prb < 6; ++prb)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL((*txPsd)[prb],
+                                      expectedPsdWattsPerHz,
+                                      expectedPsdWattsPerHz * 1e-6,
+                                      "1.4 MHz TX PSD must be uniform across PRB " << prb);
+        }
+
+        const std::vector<uint16_t> allCarrierPrbs = {0, 1, 2, 3, 4, 5};
+        const double rxPowerFromAllocDbm =
+            EmtcSpectrumValueHelper::ComputeRxPowerDbm(txPsd, fullNbPrbs);
+        const double rxPowerAllPrbsDbm =
+            EmtcSpectrumValueHelper::ComputeRxPowerDbm(txPsd, allCarrierPrbs);
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxPowerFromAllocDbm,
+                                  txPowerDbm,
+                                  1e-6,
+                                  "1.4 MHz TX power across allocated PRBs must match txPowerDbm");
+        NS_TEST_EXPECT_MSG_EQ_TOL(rxPowerAllPrbsDbm,
+                                  txPowerDbm,
+                                  1e-6,
+                                  "1.4 MHz TX power across PRBs 0..5 must match txPowerDbm");
+
+        Ptr<SpectrumValue> noisePsd =
+            EmtcSpectrumValueHelper::CreateNoisePowerSpectralDensity(carrierFreqHz,
+                                                                     6,
+                                                                     noiseFigureDb);
+        const double expectedSnrLinear =
+            expectedPsdWattsPerHz /
+            EmtcCommon::DbmToWatts(EMTC_THERMAL_NOISE_DBM_PER_HZ + noiseFigureDb);
+        const double avgSnrLinear = EmtcSpectrumValueHelper::ComputeAverageSinrLinear(
+            txPsd,
+            noisePsd,
+            nullptr,
+            allCarrierPrbs);
+        NS_TEST_EXPECT_MSG_EQ_TOL(avgSnrLinear,
+                                  expectedSnrLinear,
+                                  expectedSnrLinear * 1e-6,
+                                  "1.4 MHz average linear SNR across PRBs 0..5 must not drop");
+
+        // Regression check for all standard LTE bandwidths per 3GPP TS 36.211 Sec. 6.2.7.
+        struct BwExpectation
+        {
+            uint16_t systemPrbs;                  ///< LTE carrier bandwidth in PRBs
+            std::vector<uint16_t> expectedStarts; ///< Expected start PRB per narrowband
+        };
+
+        const std::vector<BwExpectation> cases = {
+            {6, {0}},
+            {15, {1, 8}},
+            {25, {0, 6, 13, 19}},
+            {50, {1, 7, 13, 19, 25, 31, 37, 43}},
+            {75, {1, 7, 13, 19, 25, 31, 38, 44, 50, 56, 62, 68}},
+            {100, {2, 8, 14, 20, 26, 32, 38, 44, 50, 56, 62, 68, 74, 80, 86, 92}},
+        };
+
+        for (const auto& c : cases)
+        {
+            const uint8_t numNbs = EmtcCommon::GetNumNarrowbands(c.systemPrbs);
+            NS_TEST_ASSERT_MSG_EQ(static_cast<std::size_t>(numNbs),
+                                  c.expectedStarts.size(),
+                                  "Unexpected narrowband count for systemPrbs=" << c.systemPrbs);
+            for (uint8_t nb = 0; nb < numNbs; ++nb)
+            {
+                const uint16_t start = EmtcCommon::GetNarrowbandStartPrb(nb, c.systemPrbs);
+                NS_TEST_EXPECT_MSG_EQ(start,
+                                      c.expectedStarts[nb],
+                                      "Start PRB mismatch for systemPrbs="
+                                          << c.systemPrbs << " nb=" << static_cast<uint32_t>(nb));
+                const uint16_t endPrbExclusive =
+                    static_cast<uint16_t>(start + EMTC_PRBS_PER_NARROWBAND);
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(endPrbExclusive,
+                                            c.systemPrbs,
+                                            "Narrowband exceeds carrier bounds for systemPrbs="
+                                                << c.systemPrbs);
+            }
+        }
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -415,6 +550,7 @@ class EmtcTestSuite : public TestSuite
         : TestSuite("emtc", Type::UNIT)
     {
         AddTestCase(new EmtcNarrowbandAndTbsTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcNarrowband1p4MhzTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcErrorModelRepetitionCombiningTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcRlcSegmentationReassemblyTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcPowerSavingPsmEdrxTestCase(), TestCase::Duration::QUICK);
