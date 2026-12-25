@@ -278,8 +278,6 @@ EmtcHelper::InstallEnbDevice(NodeContainer enbNodes)
             }
             EmtcNtnSib31Config sib31 =
                 m_ntnModel->BuildSib31Config(mob, refPt, m_dlCarrierFreqHz);
-            sib31.numHarqProcesses = m_numHarqProcesses;
-            sib31.defaultHarqFeedbackEnabled = m_harqFeedbackEnabled;
             phy->SetSib31Config(sib31);
             mac->SetRachCeConfigs(EmtcCommon::GetDefaultRachCeConfigs(sib31.ntnEnabled));
         }

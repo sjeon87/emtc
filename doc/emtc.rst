@@ -60,14 +60,16 @@ Rel-17 eMTC NTN (IoT-NTN) Extensions
   ``ThreeGppNTN*PropagationLossModel`` (DenseUrban, Urban, Suburban, Rural),
   ``ThreeGppNTN*ChannelConditionModel``, and ``ConstantSpeedPropagationDelayModel``.
 * **SIB31 & GNSS Pre-Compensation**: ``EmtcNtnModel`` builds Rel-17 SIB31 parameters
-  (ephemeris state vector, Common TA + drift rate, ``K_cell_offset``, ``K_mac``, ``T430``)
+  (ephemeris state vector, Common TA + drift rate, ``K_cell_offset``, ``K_mac``, ``T317``)
   and models UE GNSS-assisted Timing Advance and Doppler pre-compensation with configurable
   GNSS/oscillator residual errors and OFDM ICI/ISI penalties.
-* **Long-RTT HARQ & UL Segmentation**: Supports up to **32 HARQ processes**, per-process
+* **Long-RTT HARQ & UL Segmentation**: Supports LTE eMTC HARQ process limits (up to **10**
+  for DL CE Mode A HD-FDD, **8** for DL CE Mode A FD-FDD and UL CE Mode A, **2** for CE Mode B), per-process
   **HARQ feedback disabling** to eliminate GEO HARQ stalling, ``K_offset`` causal UL
-  scheduling, ``K_mac``-delayed TA commands, ``T430`` UL synchronization expiry and SIB31
-  re-acquisition, elevation-angle visibility/RLF detection, and Rel-17 **256 ms maximum
-  continuous UL transmission** segmentation with re-sync gaps.
+  scheduling, ``K_mac``-delayed TA commands, ``T317``/``T318`` UL synchronization validity
+  timers with real over-the-air SIB31 re-acquisition, elevation-angle visibility/RLF
+  detection, and Rel-17 **256 ms maximum continuous UL transmission** segmentation with
+  re-sync gaps.
 
 Scope and Limitations
 =====================

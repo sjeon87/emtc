@@ -43,7 +43,7 @@ struct EmtcSchedulerUeInfo
     uint16_t kOffsetMs{0};              ///< Effective NTN K_offset for this UE (ms)
     double oneWayPropDelayMs{0.0};      ///< One-way NTN propagation delay (ms, Common TA / 2)
     bool isReachableForDl{true};        ///< False during PSM / eDRX deep sleep
-    bool isUlSynced{true};              ///< False during T430 re-acq or out-of-coverage
+    bool isUlSynced{true};              ///< False during T317 expiry or out-of-coverage
     bool freqHoppingEnabled{true};      ///< Enable eMTC narrowband hopping
     uint16_t hopIntervalSubframes{2};   ///< N_ch hopping interval (subframes)
     uint8_t hopOffsetNbs{1};            ///< f_NB_hop offset in narrowbands
@@ -63,7 +63,7 @@ struct EmtcSchedulerUeInfo
  * - Decoupled DL/UL UE local timeline conflict avoidance (allowing simultaneous DL+UL in FD-FDD
  *   while enforcing same-direction exclusion and HD-FDD Type B 1-subframe TX/RX switching guards)
  * - Cat-M1 (1 narrowband / 6 PRBs) and Cat-M2 (up to 4 narrowbands / 24 PRBs) allocation
- * - Rel-17 HARQ up to 32 processes and per-process HARQ feedback disabling
+ * - LTE eMTC HARQ (CE Mode A: up to 10 DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2) and Rel-17 feedback disabling
  */
 class EmtcScheduler : public Object
 {

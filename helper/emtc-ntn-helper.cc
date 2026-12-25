@@ -102,35 +102,38 @@ EmtcNtnHelper::ConfigureNtnSystem(Ptr<EmtcHelper> emtcHelper,
     ntnModel->SetPayloadType(payloadType);
 
     // 3GPP TR 36.763 S-band presets for LEO (600/1200 km) and GEO (35,786 km).
+    // Per TS 36.212 / TS 36.213 / TR 36.763, LTE eMTC supports up to 10 DL HARQ processes in CE
+    // Mode A HD-FDD, 8 in CE Mode A FD-FDD DL and all CE Mode A UL, and 2 in CE Mode B
+    // (enforced per UE and direction in EmtcEnbMac).
     if (orbitType == EmtcNtnOrbitType::GEO)
     {
         ntnModel->SetFeederLinkDelay(payloadType == EmtcNtnPayloadType::TRANSPARENT
                                          ? MilliSeconds(125)
                                          : Seconds(0.0));
-        // GEO Set-1: high-gain parabolic dish (~51 dBi), 32 HARQ processes.
+        // GEO Set-1: high-gain parabolic dish (~51 dBi), LTE eMTC HD-FDD max 10 DL HARQ (UL capped at 8).
         emtcHelper->SetEnbAntennaGainDbi(51.0);
         emtcHelper->SetEnbRadioParameters(49.0, 5.0);
-        emtcHelper->SetHarqConfiguration(32, 3, true);
+        emtcHelper->SetHarqConfiguration(EMTC_CE_MODE_A_HD_FDD_MAX_HARQ_PROCESSES, 3, true);
     }
     else if (orbitType == EmtcNtnOrbitType::LEO_1200)
     {
         ntnModel->SetFeederLinkDelay(payloadType == EmtcNtnPayloadType::TRANSPARENT
                                          ? MilliSeconds(6)
                                          : Seconds(0.0));
-        // LEO-1200 Set-1: ~30 dBi satellite beam gain, 16 HARQ processes.
+        // LEO-1200 Set-1: ~30 dBi satellite beam gain, 8 HARQ processes (CE Mode A default).
         emtcHelper->SetEnbAntennaGainDbi(30.0);
         emtcHelper->SetEnbRadioParameters(43.0, 5.0);
-        emtcHelper->SetHarqConfiguration(16, 3, true);
+        emtcHelper->SetHarqConfiguration(EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES, 3, true);
     }
     else
     {
-        // LEO-600 default: ~30 dBi satellite beam gain, 3 ms transparent feeder link, 16 HARQ procs.
+        // LEO-600 default: ~30 dBi satellite beam gain, 3 ms transparent feeder link, 8 HARQ procs.
         ntnModel->SetFeederLinkDelay(payloadType == EmtcNtnPayloadType::TRANSPARENT
                                          ? MilliSeconds(3)
                                          : Seconds(0.0));
         emtcHelper->SetEnbAntennaGainDbi(30.0);
         emtcHelper->SetEnbRadioParameters(40.0, 5.0);
-        emtcHelper->SetHarqConfiguration(16, 3, true);
+        emtcHelper->SetHarqConfiguration(EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES, 3, true);
     }
 
     // Power Class 3 IoT-NTN UE (23 dBm, 0 dBi omnidirectional antenna, 7 dB NF).

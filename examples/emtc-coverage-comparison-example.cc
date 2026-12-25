@@ -11,8 +11,8 @@
  * Comparative benchmark across four eMTC operating regimes:
  * 1. Terrestrial CE Mode A (normal coverage)
  * 2. Terrestrial CE Mode B (deep indoor coverage with +25 dB extra penetration loss)
- * 3. Rel-17 LEO-600 NTN Transparent (16 HARQ processes, GNSS pre-compensation)
- * 4. Rel-17 GEO NTN Transparent (32 HARQ processes with HARQ feedback disabled)
+ * 3. Rel-17 LEO-600 NTN Transparent (8 HARQ processes, GNSS pre-compensation)
+ * 4. Rel-17 GEO NTN Transparent (CE Mode B, 2 HARQ processes with HARQ feedback disabled)
  */
 
 #include "ns3/applications-module.h"
@@ -178,9 +178,9 @@ main(int argc, char* argv[])
 
     std::vector<ScenarioSummary> rows;
     rows.push_back(RunCase("TN CE-Mode-A (Normal)", false, EmtcNtnOrbitType::TERRESTRIAL, EmtcCeMode::CE_MODE_A, 0.0, 8, true));
-    rows.push_back(RunCase("TN CE-Mode-B (+25dB O2I)", false, EmtcNtnOrbitType::TERRESTRIAL, EmtcCeMode::CE_MODE_B, 25.0, 8, true));
-    rows.push_back(RunCase("NTN LEO-600 (16-HARQ FB)", true, EmtcNtnOrbitType::LEO_600, EmtcCeMode::CE_MODE_A, 0.0, 16, true));
-    rows.push_back(RunCase("NTN GEO (32-HARQ NoFB)", true, EmtcNtnOrbitType::GEO, EmtcCeMode::CE_MODE_B, 0.0, 32, false));
+    rows.push_back(RunCase("TN CE-Mode-B (+25dB O2I)", false, EmtcNtnOrbitType::TERRESTRIAL, EmtcCeMode::CE_MODE_B, 25.0, 2, true));
+    rows.push_back(RunCase("NTN LEO-600 (8-HARQ FB)", true, EmtcNtnOrbitType::LEO_600, EmtcCeMode::CE_MODE_A, 0.0, 8, true));
+    rows.push_back(RunCase("NTN GEO (2-HARQ NoFB)", true, EmtcNtnOrbitType::GEO, EmtcCeMode::CE_MODE_B, 0.0, 2, false));
 
     std::cout << "\n=== (e)MTC TN vs NTN Comparison Summary ===\n";
     std::cout << std::left << std::setw(28) << "Scenario" << std::right << std::setw(8) << "RTT(ms)"

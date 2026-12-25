@@ -13,7 +13,9 @@
 #include "emtc-rlc.h"
 
 #include "ns3/callback.h"
+#include "ns3/event-id.h"
 #include "ns3/ipv4-address.h"
+#include "ns3/nstime.h"
 #include "ns3/object.h"
 #include "ns3/packet.h"
 #include "ns3/traced-callback.h"
@@ -209,6 +211,18 @@ class EmtcUeRrc : public Object
     uint64_t GetNtnRlfCount() const;
     Time GetLastRachDelay() const;
 
+    /**
+     * @brief Set TS 36.331 T318 timer duration for OTA SIB31 re-acquisition after T317 expiry.
+     * @param duration T318 timer duration.
+     */
+    void SetT318(Time duration);
+
+    /**
+     * @brief Get TS 36.331 T318 timer duration.
+     * @return T318 timer duration.
+     */
+    Time GetT318() const;
+
   private:
     void TransitionRrcState(EmtcRrcState newState);
     void OnDlRlcSduRx(Ptr<Packet> packet);
@@ -223,6 +237,14 @@ class EmtcUeRrc : public Object
     void OnInactivityTimeout();
     void OnTauWakeup();
     void OnNtnSyncStatusChange(bool isVisible, bool isUlSynced);
+    /**
+     * @brief Handle TS 36.331 T318 expiry when valid OTA SIB31 is not re-acquired in time.
+     */
+    void OnT318Expiry();
+    /**
+     * @brief Release RRC/MAC/PHY connection state and mark UE unreachable at eNB upon NTN RLF.
+     */
+    void ReleaseConnectionOnNtnRlf();
 
     Ptr<EmtcUeMac> m_mac;
     Ptr<EmtcUePhy> m_phy;
@@ -237,6 +259,8 @@ class EmtcUeRrc : public Object
     EmtcRrcState m_state{EmtcRrcState::RRC_IDLE};
     uint64_t m_ntnRlfCount{0};
     Time m_lastRachDelay{Seconds(0.0)};
+    Time m_t318Duration{MilliSeconds(1000)}; ///< TS 36.331 T318 SIB31 re-acquisition timer duration
+    EventId m_t318Event;                     ///< Active TS 36.331 T318 expiry event
 
     DlPacketRxCallback m_dlRxCb;
 

@@ -359,6 +359,23 @@ EmtcCommon::GetTbsBytes(uint8_t mcs,
     return static_cast<uint16_t>(GetTbsBits(mcs, numPrbs, cat, ceMode, dir) / 8);
 }
 
+uint8_t
+EmtcCommon::GetMaxHarqProcesses(EmtcCeMode ceMode, EmtcDuplexMode duplexMode, EmtcDirection dir)
+{
+    if (ceMode == EmtcCeMode::CE_MODE_B)
+    {
+        return EMTC_CE_MODE_B_MAX_HARQ_PROCESSES;
+    }
+    // 3GPP TS 36.212 Sec. 5.3.3.1.10 / TS 36.213 Sec. 7 & 8.0:
+    // ce-PDSCH-TenProcesses-r14 (10 processes) applies to CE Mode A HD-FDD DL PDSCH only;
+    // FDD UL DCI format 6-0A carries a 3-bit HARQ process field (max 8 UL processes).
+    if (dir == EmtcDirection::DOWNLINK && duplexMode == EmtcDuplexMode::HD_FDD)
+    {
+        return EMTC_CE_MODE_A_HD_FDD_MAX_HARQ_PROCESSES;
+    }
+    return EMTC_CE_MODE_A_FD_FDD_MAX_HARQ_PROCESSES;
+}
+
 uint16_t
 EmtcCommon::GetMaxRepetitions(EmtcCeMode ceMode)
 {
