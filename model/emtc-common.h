@@ -11,6 +11,7 @@
 #include "ns3/vector.h"
 
 #include <cstdint>
+#include <optional>
 #include <ostream>
 #include <string>
 #include <vector>
@@ -280,7 +281,8 @@ struct EmtcSchedulingGrant
     uint8_t rv{0};                                 ///< Redundancy version (0..3)
     uint8_t mcs{0};                                ///< MCS index (0..15 for Cat-M1, up to 24 for Cat-M2)
     uint16_t tbsBytes{0};                          ///< Transport block size in bytes
-    uint8_t startNarrowband{0};                    ///< Starting narrowband index
+    uint8_t startNarrowband{0};                    ///< Starting narrowband index for PDSCH/PUSCH
+    std::optional<uint8_t> mpdcchStartNarrowband;  ///< Reserved DL narrowband index for MPDCCH
     uint8_t numNarrowbands{1};                     ///< 1 for Cat-M1, 1..4 for Cat-M2
     uint8_t numPrbs{6};                            ///< Allocated PRBs (1..6 for Cat-M1, 1..24 for Cat-M2)
     uint16_t mpdcchRepetitions{1};                 ///< MPDCCH repetitions (1..256)

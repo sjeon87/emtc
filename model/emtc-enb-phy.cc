@@ -269,13 +269,16 @@ EmtcEnbPhy::SendMpdcchDci(Ptr<EmtcMpdcchDciMessage> dci)
     Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
                            ? m_sib31.feederLinkDelay
                            : Seconds(0.0);
-    uint8_t prevNb = grant.startNarrowband;
+    // 3GPP TS 36.213 Sec. 9.1.5: transmit MPDCCH on its reserved DL narrowband,
+    // independent of the UL PUSCH narrowband carried in UL grants.
+    uint8_t mpdcchBaseNb = grant.mpdcchStartNarrowband.value_or(grant.startNarrowband);
+    uint8_t prevNb = mpdcchBaseNb;
 
     for (uint16_t r = 0; r < reps; ++r)
     {
         uint64_t targetSf = grant.mpdcchStartAbsSf + r;
         uint64_t delaySf = (targetSf > m_currentAbsSf) ? (targetSf - m_currentAbsSf) : 0;
-        uint8_t nb = EmtcCommon::ComputeHoppedNarrowband(grant.startNarrowband,
+        uint8_t nb = EmtcCommon::ComputeHoppedNarrowband(mpdcchBaseNb,
                                                          r,
                                                          numNbs,
                                                          grant.hopIntervalSubframes,

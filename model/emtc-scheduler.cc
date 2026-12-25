@@ -437,6 +437,7 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     grant.mcs = mcs;
     grant.tbsBytes = tbsBytes;
     grant.startNarrowband = *chosenNb;
+    grant.mpdcchStartNarrowband = *chosenNb;
     grant.numNarrowbands = allocNbs;
     grant.numPrbs = allocPrbs;
     grant.mpdcchRepetitions = mpdcchReps;
@@ -639,6 +640,7 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     grant.mcs = mcs;
     grant.tbsBytes = tbsBytes;
     grant.startNarrowband = *chosenUlNb;
+    grant.mpdcchStartNarrowband = *chosenDlNb;
     grant.numNarrowbands = allocNbs;
     grant.numPrbs = allocPrbs;
     grant.mpdcchRepetitions = mpdcchReps;
