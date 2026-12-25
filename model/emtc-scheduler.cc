@@ -10,6 +10,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <limits>
 
 namespace ns3
 {
@@ -20,6 +21,35 @@ NS_OBJECT_ENSURE_REGISTERED(EmtcScheduler);
 NS_OBJECT_ENSURE_REGISTERED(EmtcRrScheduler);
 NS_OBJECT_ENSURE_REGISTERED(EmtcPfScheduler);
 NS_OBJECT_ENSURE_REGISTERED(EmtcCeAwareScheduler);
+
+namespace
+{
+
+/**
+ * @brief Check whether any busy subframe for @p rnti falls within [startSf, endSf].
+ *
+ * @param busyMap Per-RNTI set of busy UE-local subframes.
+ * @param rnti UE C-RNTI.
+ * @param startSf First UE-local subframe (inclusive).
+ * @param endSf Last UE-local subframe (inclusive).
+ * @return True if at least one busy subframe overlaps [startSf, endSf].
+ */
+bool
+HasUeBusyOverlap(const std::map<uint16_t, std::set<uint64_t>>& busyMap,
+                 uint16_t rnti,
+                 uint64_t startSf,
+                 uint64_t endSf)
+{
+    auto it = busyMap.find(rnti);
+    if (it == busyMap.end() || it->second.empty())
+    {
+        return false;
+    }
+    auto lb = it->second.lower_bound(startSf);
+    return (lb != it->second.end() && *lb <= endSf);
+}
+
+} // namespace
 
 TypeId
 EmtcScheduler::GetTypeId()
@@ -58,13 +88,16 @@ EmtcScheduler::PruneOldReservations(uint64_t currentAbsSf)
     {
         m_ulNbBitmap.erase(m_ulNbBitmap.begin());
     }
-    for (auto& kv : m_ueLocalBusySf)
+    uint64_t cutoff = (currentAbsSf > 1000) ? (currentAbsSf - 1000) : 0;
+    for (auto* busyMap : {&m_ueLocalDlBusySf, &m_ueLocalUlBusySf})
     {
-        auto& s = kv.second;
-        auto cutoff = (currentAbsSf > 1000) ? (currentAbsSf - 1000) : 0;
-        while (!s.empty() && *s.begin() < cutoff)
+        for (auto& kv : *busyMap)
         {
-            s.erase(s.begin());
+            auto& s = kv.second;
+            while (!s.empty() && *s.begin() < cutoff)
+            {
+                s.erase(s.begin());
+            }
         }
     }
 }
@@ -149,24 +182,43 @@ EmtcScheduler::ReserveNarrowbands(EmtcDirection dir,
 }
 
 bool
-EmtcScheduler::IsUeFreeForWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf) const
+EmtcScheduler::IsUeFreeForWindow(uint16_t rnti,
+                                 EmtcDirection dir,
+                                 EmtcDuplexMode duplexMode,
+                                 uint64_t startSf,
+                                 uint64_t endSf) const
 {
-    auto it = m_ueLocalBusySf.find(rnti);
-    if (it == m_ueLocalBusySf.end() || it->second.empty())
+    const auto& sameDirMap =
+        (dir == EmtcDirection::DOWNLINK) ? m_ueLocalDlBusySf : m_ueLocalUlBusySf;
+    if (HasUeBusyOverlap(sameDirMap, rnti, startSf, endSf))
     {
-        return true;
+        return false;
     }
-    auto lb = it->second.lower_bound(startSf);
-    return (lb == it->second.end() || *lb > endSf);
+
+    if (duplexMode == EmtcDuplexMode::HD_FDD)
+    {
+        // 3GPP TS 36.211 / TS 36.213 HD-FDD Type B requires a 1-subframe TX/RX switching guard
+        // between opposite-direction (DL <-> UL) windows on the UE local timeline.
+        const auto& oppDirMap =
+            (dir == EmtcDirection::DOWNLINK) ? m_ueLocalUlBusySf : m_ueLocalDlBusySf;
+        uint64_t guardStart = (startSf > 0) ? (startSf - 1) : 0;
+        uint64_t guardEnd =
+            (endSf < std::numeric_limits<uint64_t>::max()) ? (endSf + 1) : endSf;
+        if (HasUeBusyOverlap(oppDirMap, rnti, guardStart, guardEnd))
+        {
+            return false;
+        }
+    }
+
+    return true;
 }
 
 void
-EmtcScheduler::MarkUeBusyWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf, bool addGuard)
+EmtcScheduler::MarkUeBusyWindow(uint16_t rnti, EmtcDirection dir, uint64_t startSf, uint64_t endSf)
 {
-    auto& s = m_ueLocalBusySf[rnti];
-    uint64_t s0 = (addGuard && startSf > 0) ? (startSf - 1) : startSf;
-    uint64_t s1 = addGuard ? (endSf + 1) : endSf;
-    for (uint64_t sf = s0; sf <= s1; ++sf)
+    auto& busyMap = (dir == EmtcDirection::DOWNLINK) ? m_ueLocalDlBusySf : m_ueLocalUlBusySf;
+    auto& s = busyMap[rnti];
+    for (uint64_t sf = startSf; sf <= endSf; ++sf)
     {
         s.insert(sf);
     }
@@ -291,20 +343,28 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     uint16_t pucchReps = (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1;
     uint64_t harqFbSf = pdschEnd + 4 + ue.kOffsetMs;
 
-    // Check UE local timeline busy/HD-FDD constraint (offset DL by +halfRtt on UE timeline).
+    // Check UE local timeline DL busy/HD-FDD constraint (offset DL by +halfRtt on UE timeline).
     uint64_t halfRttSf = ue.kOffsetMs / 2;
     uint64_t ueMpdcchStart = mpdcchStart + halfRttSf;
     uint64_t uePdschEnd = pdschEnd + halfRttSf;
-    if (!IsUeFreeForWindow(ue.rnti, ueMpdcchStart, uePdschEnd))
+    if (!IsUeFreeForWindow(ue.rnti,
+                           EmtcDirection::DOWNLINK,
+                           ue.duplexMode,
+                           ueMpdcchStart,
+                           uePdschEnd))
     {
         return std::nullopt;
     }
 
-    // For HD-FDD with HARQ feedback enabled, also ensure PUCCH ACK window doesn't overlap.
+    // When HARQ feedback is enabled, ensure the UL PUCCH ACK window is free of same-direction UL
+    // collisions (TS 36.213 single-carrier UL) and HD-FDD DL/UL guard conflicts.
     uint64_t uePucchStart = (harqFbSf > halfRttSf) ? (harqFbSf - halfRttSf) : 0;
     uint64_t uePucchEnd = uePucchStart + pucchReps - 1;
-    if (fbEnabled && ue.duplexMode == EmtcDuplexMode::HD_FDD &&
-        !IsUeFreeForWindow(ue.rnti, uePucchStart, uePucchEnd))
+    if (fbEnabled && !IsUeFreeForWindow(ue.rnti,
+                                        EmtcDirection::UPLINK,
+                                        ue.duplexMode,
+                                        uePucchStart,
+                                        uePucchEnd))
     {
         return std::nullopt;
     }
@@ -361,11 +421,10 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
                         ue.hopIntervalSubframes,
                         ue.hopOffsetNbs);
 
-    bool addGuard = (ue.duplexMode == EmtcDuplexMode::HD_FDD);
-    MarkUeBusyWindow(ue.rnti, ueMpdcchStart, uePdschEnd, addGuard);
+    MarkUeBusyWindow(ue.rnti, EmtcDirection::DOWNLINK, ueMpdcchStart, uePdschEnd);
     if (fbEnabled)
     {
-        MarkUeBusyWindow(ue.rnti, uePucchStart, uePucchEnd, addGuard);
+        MarkUeBusyWindow(ue.rnti, EmtcDirection::UPLINK, uePucchStart, uePucchEnd);
     }
 
     EmtcSchedulingGrant grant;
@@ -490,8 +549,16 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     uint64_t uePuschStart = (puschStart > halfRttSf) ? (puschStart - halfRttSf) : 0;
     uint64_t uePuschEnd = (puschEnd > halfRttSf) ? (puschEnd - halfRttSf) : 0;
 
-    if (!IsUeFreeForWindow(ue.rnti, ueMpdcchStart, ueMpdcchEnd) ||
-        !IsUeFreeForWindow(ue.rnti, uePuschStart, uePuschEnd))
+    if (!IsUeFreeForWindow(ue.rnti,
+                           EmtcDirection::DOWNLINK,
+                           ue.duplexMode,
+                           ueMpdcchStart,
+                           ueMpdcchEnd) ||
+        !IsUeFreeForWindow(ue.rnti,
+                           EmtcDirection::UPLINK,
+                           ue.duplexMode,
+                           uePuschStart,
+                           uePuschEnd))
     {
         return std::nullopt;
     }
@@ -557,9 +624,8 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
                         ue.hopIntervalSubframes,
                         ue.hopOffsetNbs);
 
-    bool addGuard = (ue.duplexMode == EmtcDuplexMode::HD_FDD);
-    MarkUeBusyWindow(ue.rnti, ueMpdcchStart, ueMpdcchEnd, addGuard);
-    MarkUeBusyWindow(ue.rnti, uePuschStart, uePuschEnd, addGuard);
+    MarkUeBusyWindow(ue.rnti, EmtcDirection::DOWNLINK, ueMpdcchStart, ueMpdcchEnd);
+    MarkUeBusyWindow(ue.rnti, EmtcDirection::UPLINK, uePuschStart, uePuschEnd);
 
     bool fbEnabled = ue.ulHarq->IsProcessFeedbackEnabled(*harqId);
 

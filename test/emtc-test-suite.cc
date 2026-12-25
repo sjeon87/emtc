@@ -14,8 +14,11 @@
 #include "ns3/propagation-loss-model.h"
 #include "ns3/test.h"
 
+#include <algorithm>
 #include <array>
 #include <cmath>
+#include <map>
+#include <set>
 #include <vector>
 
 using namespace ns3;
@@ -1992,6 +1995,1141 @@ class EmtcHdFddGuardAndUlDelaySlipTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.211 / TS 36.213 decoupled DL and UL UE local busy tracking in
+ *        EmtcScheduler so FD-FDD supports simultaneous DL+UL while preserving same-direction
+ *        exclusion and HD-FDD Type B 1-subframe TX/RX switching guards.
+ */
+class EmtcFdFddSimultaneousDlUlSchedulerTestCase : public TestCase
+{
+  public:
+    EmtcFdFddSimultaneousDlUlSchedulerTestCase()
+        : TestCase("eMTC FD-FDD simultaneous DL+UL scheduling, same-dir exclusion, HD-FDD guard")
+    {
+    }
+
+  private:
+    /**
+     * @brief RAII scheduler test harness ensuring deterministic HARQ state updates and clean
+     *        disposal even on early assertion failure.
+     */
+    struct SchedulerHarness
+    {
+        Ptr<EmtcScheduler> scheduler;                ///< Scheduler instance under test
+        std::map<uint16_t, EmtcSchedulerUeInfo> ues; ///< Connected UE scheduling contexts
+
+        /**
+         * @brief Construct a harness with the given scheduler and cell bandwidth.
+         *
+         * @param sched Scheduler object to test.
+         * @param systemPrbs System bandwidth in PRBs.
+         * @param maxUlContTxMs Rel-17 max continuous UL TX duration (ms).
+         * @param ulResyncGapMs Rel-17 UL re-sync gap duration (ms).
+         */
+        explicit SchedulerHarness(Ptr<EmtcScheduler> sched,
+                                  uint16_t systemPrbs = 25,
+                                  uint16_t maxUlContTxMs = 256,
+                                  uint16_t ulResyncGapMs = 8)
+            : scheduler(sched)
+        {
+            scheduler->ConfigureCell(systemPrbs, maxUlContTxMs, ulResyncGapMs);
+        }
+
+        /**
+         * @brief Dispose all ns-3 objects and destroy Simulator state.
+         */
+        ~SchedulerHarness()
+        {
+            for (auto& kv : ues)
+            {
+                if (kv.second.dlHarq)
+                {
+                    kv.second.dlHarq->Dispose();
+                    kv.second.dlHarq = nullptr;
+                }
+                if (kv.second.ulHarq)
+                {
+                    kv.second.ulHarq->Dispose();
+                    kv.second.ulHarq = nullptr;
+                }
+            }
+            ues.clear();
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        SchedulerHarness(const SchedulerHarness&) = delete;
+        SchedulerHarness& operator=(const SchedulerHarness&) = delete;
+
+        /**
+         * @brief Register a UE scheduling entry with deterministic link overrides.
+         *
+         * @param rnti UE C-RNTI.
+         * @param cat UE category (CAT_M1 or CAT_M2).
+         * @param duplex UE duplex mode (FD_FDD or HD_FDD).
+         * @param ceMode Coverage enhancement mode.
+         * @param fixedReps Fixed repetition count override.
+         * @param kOffsetMs NTN K_offset in ms (0 for TN).
+         * @param numHarq Number of HARQ processes per direction.
+         * @param fbEnabled Whether HARQ feedback is enabled.
+         */
+        void AddUe(uint16_t rnti,
+                   EmtcUeCategory cat,
+                   EmtcDuplexMode duplex,
+                   EmtcCeMode ceMode,
+                   uint16_t fixedReps,
+                   uint16_t kOffsetMs = 0,
+                   uint8_t numHarq = 8,
+                   bool fbEnabled = true)
+        {
+            EmtcSchedulerUeInfo info;
+            info.rnti = rnti;
+            info.ueCategory = cat;
+            info.duplexMode = duplex;
+            info.ceMode = ceMode;
+            info.ceLevel = (ceMode == EmtcCeMode::CE_MODE_B) ? EmtcCeLevel::CE_LEVEL_2
+                                                             : EmtcCeLevel::CE_LEVEL_0;
+            info.dlSinrDb = 12.0;
+            info.ulSinrDb = 12.0;
+            info.kOffsetMs = kOffsetMs;
+            info.isReachableForDl = true;
+            info.isUlSynced = true;
+            info.freqHoppingEnabled = false;
+            info.fixedMcs = 5;
+            info.fixedReps = fixedReps;
+
+            info.dlHarq = CreateObject<EmtcHarqEntity>();
+            info.dlHarq->Configure(numHarq, 3, fbEnabled);
+            info.ulHarq = CreateObject<EmtcHarqEntity>();
+            info.ulHarq->Configure(numHarq, 3, fbEnabled);
+
+            ues[rnti] = std::move(info);
+        }
+
+        /**
+         * @brief Advance HARQ state and deliver clean ACKs for completed transmissions.
+         *
+         * @param harq HARQ entity to update.
+         * @param absSf Current absolute subframe.
+         */
+        static void AdvanceAndAckHarq(Ptr<EmtcHarqEntity> harq, uint64_t absSf)
+        {
+            if (!harq)
+            {
+                return;
+            }
+            harq->UpdateSubframe(absSf);
+            for (uint8_t pid = 0; pid < harq->GetNumProcesses(); ++pid)
+            {
+                const auto& proc = harq->GetTxProcess(pid);
+                if (proc.state == EmtcHarqTxState::AWAITING_FEEDBACK &&
+                    absSf >= proc.feedbackDueAbsSf)
+                {
+                    harq->ReceiveFeedback(pid, true);
+                }
+            }
+        }
+
+        /**
+         * @brief Execute one scheduling subframe and commit emitted grants to HARQ trackers.
+         *
+         * @param absSf Current absolute subframe.
+         * @param outDlGrants Output DL assignments.
+         * @param outUlGrants Output UL grants.
+         */
+        void Step(uint64_t absSf,
+                  std::vector<EmtcSchedulingGrant>& outDlGrants,
+                  std::vector<EmtcSchedulingGrant>& outUlGrants)
+        {
+            outDlGrants.clear();
+            outUlGrants.clear();
+
+            for (auto& kv : ues)
+            {
+                AdvanceAndAckHarq(kv.second.dlHarq, absSf);
+                AdvanceAndAckHarq(kv.second.ulHarq, absSf);
+            }
+
+            scheduler->ScheduleSubframe(absSf, ues, outDlGrants, outUlGrants);
+
+            for (const auto& g : outDlGrants)
+            {
+                auto it = ues.find(g.rnti);
+                if (it != ues.end() && it->second.dlHarq)
+                {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(1));
+                    it->second.dlHarq->StartNewTransmission(g.harqProcessId, g, burst);
+                }
+            }
+            for (const auto& g : outUlGrants)
+            {
+                auto it = ues.find(g.rnti);
+                if (it != ues.end() && it->second.ulHarq)
+                {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(1));
+                    it->second.ulHarq->StartNewTransmission(g.harqProcessId, g, burst);
+                }
+            }
+        }
+    };
+
+    /**
+     * @brief Verify FD-FDD simultaneous DL RX (MPDCCH/PDSCH) and UL TX (PUSCH) in TN.
+     */
+    void VerifyFdFddSimultaneousDlAndUl()
+    {
+        // 1a. Multi-rep UL PUSCH [7, 14] with overlapping DL MPDCCH [4, 7] and PDSCH [9, 16].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 8);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 0u, "No DL data queued at sf=0");
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "FD-FDD UL grant scheduled at sf=0");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchStartAbsSf, 0u, "UL MPDCCH starts at sf=0");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchEndAbsSf, 3u, "UL MPDCCH ends at sf=3");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 7u, "UL PUSCH starts at sf=7");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 14u, "UL PUSCH ends at sf=14");
+            }
+
+            // During UL MPDCCH [0, 3], DL RX is busy on DL -> DL scheduling must stay blocked.
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            for (uint64_t sf = 1; sf <= 3; ++sf)
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlGrants.size(),
+                    0u,
+                    "FD-FDD must still block DL RX overlapping UL grant DL MPDCCH at sf=" << sf);
+            }
+
+            // At sf=4, UL MPDCCH is complete; UL PUSCH [7, 14] is UL TX only.
+            // DL [4, 16] (MPDCCH [4, 7] + PDSCH [9, 16]) + PUCCH [20, 20] must succeed in FD-FDD.
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD must allow DL MPDCCH/PDSCH simultaneous with active UL PUSCH [7, 14]");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 4u, "DL MPDCCH starts at sf=4");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchEndAbsSf, 7u, "DL MPDCCH ends at sf=7");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 9u, "DL PDSCH starts at sf=9");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 16u, "DL PDSCH ends at sf=16");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 20u, "DL PUCCH at sf=20");
+            }
+        }
+
+        // 1b. Single-subframe exact DL PDSCH [4, 4] simultaneous with UL PUSCH [4, 4].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "1-rep UL grant scheduled at sf=0");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 4u, "1-rep UL PUSCH at sf=4");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 4u, "1-rep UL PUSCH ends at sf=4");
+            }
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(2, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD must allow 1-rep DL PDSCH at sf=4 simultaneous with UL PUSCH at sf=4");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 2u, "DL MPDCCH at sf=2");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 4u, "DL PDSCH at sf=4");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 8u, "DL PUCCH at sf=8");
+            }
+        }
+
+        // 1c. Single-subframe exact DL MPDCCH [4, 4] simultaneous with UL PUSCH [4, 4].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "1-rep UL grant scheduled at sf=0");
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD must allow DL MPDCCH at sf=4 simultaneous with UL PUSCH at sf=4");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 4u, "DL MPDCCH at sf=4");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 6u, "DL PDSCH at sf=6");
+            }
+        }
+
+        // 1d. 0 ms DL-to-UL adjacency (DL PDSCH ends at sf=4, UL PUSCH starts at sf=5) in FD-FDD.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    4,
+                    0,
+                    8,
+                    false);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "4-rep UL scheduled (PUSCH [5, 8])");
+
+            h.ues[1].fixedReps = 1;
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(2, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD needs no switching guard for 0 ms DL-to-UL gap (sf=4 -> sf=5)");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 4u, "DL PDSCH ends at sf=4");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify FD-FDD DL RX overlapping UL PUCCH HARQ-ACK and UL MPDCCH pipelining during
+     *        active UL PUSCH / UL PUCCH windows.
+     */
+    void VerifyFdFddPucchAndUlPipelining()
+    {
+        // 2a. FD-FDD DL PDSCH [6, 6] simultaneous with earlier DL's UL PUCCH HARQ-ACK [6, 6].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "DL #1 scheduled at sf=0 (PUCCH at sf=6)");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 6u, "DL #1 PUCCH at sf=6");
+            }
+
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD must allow DL #2 PDSCH [6, 6] simultaneous with DL #1 UL PUCCH [6, 6]");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 6u, "DL #2 PDSCH at sf=6");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 10u, "DL #2 PUCCH at sf=10");
+            }
+        }
+
+        // 2b. FD-FDD DL MPDCCH [6, 6] simultaneous with earlier DL's UL PUCCH HARQ-ACK [6, 6].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "DL #1 scheduled at sf=0");
+
+            h.Step(6, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD must allow DL #2 MPDCCH [6, 6] simultaneous with DL #1 UL PUCCH [6, 6]");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 6u, "DL #2 MPDCCH at sf=6");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 8u, "DL #2 PDSCH at sf=8");
+            }
+        }
+
+        // 2c. FD-FDD pipelined UL: UL #2 DL MPDCCH [16, 23] during active UL #1 PUSCH [11, 26],
+        //     with same-direction UL-vs-UL PUSCH overlap blocked at sf=8 and boundary sf=15.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 16);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "16-rep UL #1 scheduled at sf=0");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchStartAbsSf, 0u, "UL #1 MPDCCH starts sf=0");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchEndAbsSf, 7u, "UL #1 MPDCCH ends sf=7");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 11u, "UL #1 PUSCH starts sf=11");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 26u, "UL #1 PUSCH ends sf=26");
+            }
+
+            // sf=8: UL #2 PUSCH [19, 34] overlaps UL #1 PUSCH [11, 26] -> blocked on UL.
+            h.Step(8, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                0u,
+                "FD-FDD must block overlapping UL PUSCH [19, 34] vs active PUSCH [11, 26]");
+
+            // sf=15: UL #2 PUSCH [26, 41] overlaps UL #1 PUSCH [11, 26] at sf=26 -> blocked.
+            h.Step(15, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                0u,
+                "FD-FDD must block boundary-overlapping UL PUSCH [26, 41] vs [11, 26]");
+
+            // sf=16: UL #2 MPDCCH [16, 23] overlaps UL #1 PUSCH [11, 26] (DL+UL OK in FD-FDD!),
+            //        and UL #2 PUSCH [27, 42] starts back-to-back after sf=26 (0 ms UL gap OK).
+            h.Step(16, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                1u,
+                "FD-FDD must allow UL #2 DL MPDCCH [16, 23] during UL #1 PUSCH [11, 26]");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchStartAbsSf,
+                                      16u,
+                                      "UL #2 MPDCCH starts sf=16");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchEndAbsSf, 23u, "UL #2 MPDCCH ends sf=23");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 27u, "UL #2 PUSCH starts sf=27");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 42u, "UL #2 PUSCH ends sf=42");
+            }
+        }
+
+        // 2d. FD-FDD CE Mode B (4-rep UL PUCCH [10, 13]): UL PUSCH overlapping PUCCH is blocked
+        //     (TS 36.213 single-carrier UL), while UL MPDCCH (DL) overlapping PUCCH succeeds.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_B, 4);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "CE Mode B DL #1 scheduled at sf=0");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 6u, "DL #1 PDSCH ends sf=6");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf,
+                                      10u,
+                                      "DL #1 PUCCH starts sf=10");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].pucchRepetitions,
+                                      4u,
+                                      "CE Mode B uses 4 PUCCH reps");
+            }
+
+            // sf=7: UL MPDCCH [7, 8] (DL free), UL PUSCH [12, 15] collides with UL PUCCH [10, 13].
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(7, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                0u,
+                "FD-FDD single-carrier UL must block PUSCH [12, 15] overlapping PUCCH [10, 13]");
+
+            // sf=9: UL MPDCCH [9, 10] (DL) overlaps UL PUCCH [10, 13] at sf=10 (allowed in FD-FDD),
+            //       and UL PUSCH [14, 17] starts right after UL PUCCH [10, 13].
+            h.Step(9, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                1u,
+                "FD-FDD allows UL MPDCCH [9, 10] overlapping PUCCH [10, 13] when PUSCH is free");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchStartAbsSf, 9u, "UL MPDCCH starts sf=9");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchEndAbsSf, 10u, "UL MPDCCH ends sf=10");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 14u, "UL PUSCH starts sf=14");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 17u, "UL PUSCH ends sf=17");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify FD-FDD same-direction exclusion (DL-vs-DL and UL-then-DL PUCCH-vs-PUSCH
+     *        symmetry for HARQ feedback enabled vs disabled).
+     */
+    void VerifyFdFddSameDirectionExclusion()
+    {
+        // 3a. DL-vs-DL exclusion: UL MPDCCH is DL RX and cannot overlap active DL MPDCCH/PDSCH.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    8,
+                    0,
+                    8,
+                    false);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            // sf=0 with DL+UL queued: DL gets [0, 12]; UL MPDCCH [0, 3] must be blocked on DL.
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "DL scheduled at sf=0 ([0, 12])");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                0u,
+                "FD-FDD must not schedule UL DL-MPDCCH [0, 3] overlapping DL MPDCCH [0, 3]");
+
+            // sf=5 and sf=12 (inside/boundary of DL PDSCH [5, 12]): both DL and UL MPDCCH blocked.
+            for (uint64_t sf : {uint64_t{5}, uint64_t{12}})
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                      0u,
+                                      "FD-FDD must block overlapping DL RX at sf=" << sf);
+                NS_TEST_EXPECT_MSG_EQ(
+                    ulGrants.size(),
+                    0u,
+                    "FD-FDD must block UL DL-MPDCCH overlapping active DL PDSCH at sf=" << sf);
+            }
+
+            // sf=13 (after DL PDSCH [5, 12] ends): UL MPDCCH [13, 16] succeeds with 0 ms DL gap.
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(13, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(),
+                                  1u,
+                                  "FD-FDD allows UL DL-MPDCCH at sf=13 right after DL PDSCH ends");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].mpdcchStartAbsSf, 13u, "UL MPDCCH starts sf=13");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 20u, "UL PUSCH starts sf=20");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 27u, "UL PUSCH ends sf=27");
+            }
+        }
+
+        // 3b. UL-then-DL PUCCH-vs-PUSCH symmetry in FD-FDD:
+        //     UL PUSCH [11, 26]; DL at sf=8 has PUCCH [24, 24] (collides with PUSCH on UL).
+        //     With feedback enabled -> blocked; with feedback disabled -> succeeds.
+        //     DL at sf=11 has PDSCH [16, 23] inside PUSCH [11, 26] and PUCCH [27, 27] -> succeeds.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    16,
+                    0,
+                    8,
+                    true);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "UL #1 PUSCH [11, 26] scheduled at sf=0");
+
+            h.ues[1].fixedReps = 8;
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(8, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                0u,
+                "FD-FDD UL must block DL with PUCCH [24, 24] colliding with PUSCH [11, 26]");
+
+            h.Step(11, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD allows DL [11, 23] inside PUSCH [11, 26] when PUCCH [27, 27] is free");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 11u, "DL MPDCCH starts sf=11");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 16u, "DL PDSCH starts sf=16");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 23u, "DL PDSCH ends sf=23");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 27u, "DL PUCCH at sf=27");
+            }
+        }
+
+        // Same UL [11, 26] with HARQ feedback disabled (Rel-17): DL at sf=8 has no PUCCH.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    16,
+                    0,
+                    8,
+                    false);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "UL #1 PUSCH [11, 26] scheduled at sf=0");
+
+            h.ues[1].fixedReps = 8;
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(8, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "FD-FDD with HARQ feedback disabled allows DL [8, 20] inside PUSCH [11, 26]");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 8u, "DL MPDCCH starts sf=8");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 13u, "DL PDSCH starts sf=13");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 20u, "DL PDSCH ends sf=20");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackEnabled,
+                                      false,
+                                      "HARQ feedback disabled on DL grant");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify HD-FDD Type B still blocks simultaneous DL+UL and preserves 1-subframe
+     *        TX/RX switching guards in both DL->UL and UL->DL directions.
+     */
+    void VerifyHdFddGuardPreserved()
+    {
+        // 4a. HD-FDD UL PUSCH [7, 14]: blocks sf=4, sf=14 (overlap) and sf=15 (0 ms UL->DL gap);
+        //     allows sf=16 (1 ms UL->DL switching guard at sf=15).
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD, EmtcCeMode::CE_MODE_A, 8);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "HD-FDD UL PUSCH [7, 14] scheduled");
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            for (uint64_t sf : {uint64_t{4}, uint64_t{14}, uint64_t{15}})
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlGrants.size(),
+                    0u,
+                    "HD-FDD must block DL overlapping or violating 1 ms UL->DL guard at sf=" << sf);
+            }
+
+            h.Step(16, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  1u,
+                                  "HD-FDD allows DL at sf=16 with 1 ms guard after UL PUSCH sf=14");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf, 16u, "HD-FDD DL starts sf=16");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 21u, "HD-FDD PDSCH starts sf=21");
+            }
+        }
+
+        // 4b. HD-FDD UL PUCCH [6, 6]: blocks sf=3 (0 ms DL->UL gap), sf=4/6 (overlap),
+        //     sf=7 (0 ms UL->DL gap); allows sf=8 (1 ms guard at sf=7).
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD, EmtcCeMode::CE_MODE_A, 1);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "HD-FDD DL #1 scheduled (PUCCH [6, 6])");
+
+            for (uint64_t sf : {uint64_t{3}, uint64_t{4}, uint64_t{6}, uint64_t{7}})
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlGrants.size(),
+                    0u,
+                    "HD-FDD must block DL colliding with UL PUCCH [6, 6] or its 1 ms guard at sf="
+                        << sf);
+            }
+
+            h.Step(8, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  1u,
+                                  "HD-FDD allows DL #2 at sf=8 with 1 ms guard after PUCCH sf=6");
+        }
+
+        // 4c. HD-FDD UL PUSCH [5, 8]: blocks sf=2 (0 ms DL->UL gap), sf=3 (overlap),
+        //     sf=9 (0 ms UL->DL gap); allows sf=10 (1 ms guard at sf=9).
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::HD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    4,
+                    0,
+                    8,
+                    false);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "HD-FDD UL PUSCH [5, 8] scheduled");
+
+            h.ues[1].fixedReps = 1;
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            for (uint64_t sf : {uint64_t{2}, uint64_t{3}, uint64_t{9}})
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                NS_TEST_EXPECT_MSG_EQ(
+                    dlGrants.size(),
+                    0u,
+                    "HD-FDD must block DL violating PUSCH [5, 8] or 1 ms guard at sf=" << sf);
+            }
+
+            h.Step(10, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  1u,
+                                  "HD-FDD allows DL at sf=10 with 1 ms guard after PUSCH sf=8");
+        }
+    }
+
+    /**
+     * @brief Verify NTN (K_offset = 40 ms, halfRtt = 20 ms) UE-local timeline decoupling for
+     *        FD-FDD vs HD-FDD.
+     */
+    void VerifyNtnLocalTimelineDecoupling()
+    {
+        // FD-FDD NTN: UL at sf=0 -> UE DL [20, 23], UE UL [27, 34];
+        //             DL at sf=4 -> UE DL [24, 36] overlaps UE UL [27, 34], UE PUCCH [40, 40].
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    8,
+                    40,
+                    16,
+                    true);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "NTN FD-FDD UL scheduled at sf=0");
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataStartAbsSf, 47u, "NTN UL PUSCH starts sf=47");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].dataEndAbsSf, 54u, "NTN UL PUSCH ends sf=54");
+            }
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "NTN FD-FDD allows UE-local DL [24, 36] simultaneous with UE-local UL [27, 34]");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].mpdcchStartAbsSf,
+                                      4u,
+                                      "NTN DL MPDCCH starts sf=4");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf, 9u, "NTN DL PDSCH starts sf=9");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataEndAbsSf, 16u, "NTN DL PDSCH ends sf=16");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].harqFeedbackAbsSf, 60u, "NTN DL PUCCH at sf=60");
+            }
+        }
+
+        // HD-FDD NTN: same UE-local overlap at sf=4 and 0 ms gap at sf=15 blocked; sf=16 allowed.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::HD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    8,
+                    40,
+                    16,
+                    true);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "NTN HD-FDD UL scheduled at sf=0");
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  0u,
+                                  "NTN HD-FDD must block UE-local DL/UL overlap at sf=4");
+
+            h.Step(15, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  0u,
+                                  "NTN HD-FDD must block 0 ms UE-local UL->DL gap at sf=15");
+
+            h.Step(16, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  1u,
+                                  "NTN HD-FDD allows DL at sf=16 with 1 ms UE-local guard");
+        }
+    }
+
+    /**
+     * @brief Verify Cat-M2 4-NB FD-FDD across RR/PF/CE-Aware subclasses, mixed FD-FDD + HD-FDD
+     *        per-RNTI isolation, and reservation pruning past sf=1000.
+     */
+    void VerifyCatM2SubclassesMultiUeAndPruning()
+    {
+        // 6a. Cat-M2 FD-FDD (all 4 narrowbands on 5 MHz carrier) across all scheduler subclasses.
+        const std::array<const char*, 3> typeIds = {"ns3::EmtcRrScheduler",
+                                                    "ns3::EmtcPfScheduler",
+                                                    "ns3::EmtcCeAwareScheduler"};
+
+        for (const char* schedType : typeIds)
+        {
+            ObjectFactory factory;
+            factory.SetTypeId(schedType);
+            SchedulerHarness h(factory.Create<EmtcScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M2, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 8);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(),
+                                  1u,
+                                  "Cat-M2 FD-FDD UL scheduled with " << schedType);
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].numNarrowbands,
+                                      4u,
+                                      "Cat-M2 UL uses 4 narrowbands with " << schedType);
+            }
+
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[1].ulBufferBytes = 0;
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "Cat-M2 FD-FDD simultaneous 4-NB DL+UL must succeed with " << schedType);
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].numNarrowbands,
+                                      4u,
+                                      "Cat-M2 DL uses 4 narrowbands with " << schedType);
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].dataStartAbsSf,
+                                      9u,
+                                      "Cat-M2 DL PDSCH starts at sf=9 with " << schedType);
+            }
+        }
+
+        // 6b & 6c. Mixed FD-FDD (RNTI 1) + HD-FDD (RNTI 2) in one 50-PRB cell + pruning at sf=1200.
+        {
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 50);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 8);
+            h.AddUe(2, EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD, EmtcCeMode::CE_MODE_A, 8);
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            h.ues[1].ulBufferBytes = 5000;
+            h.ues[2].ulBufferBytes = 5000;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 2u, "Both FD-FDD and HD-FDD UEs get UL at sf=0");
+            std::set<uint16_t> ulRntis;
+            for (const auto& g : ulGrants)
+            {
+                ulRntis.insert(g.rnti);
+            }
+            NS_TEST_EXPECT_MSG_EQ(ulRntis.count(1), 1u, "RNTI 1 (FD-FDD) got UL grant");
+            NS_TEST_EXPECT_MSG_EQ(ulRntis.count(2), 1u, "RNTI 2 (HD-FDD) got UL grant");
+
+            // At sf=4, only RNTI 1 (FD-FDD) can receive DL while both have UL PUSCH [7, 14].
+            h.ues[1].ulBufferBytes = 0;
+            h.ues[2].ulBufferBytes = 0;
+            h.ues[1].dlBufferBytes = 5000;
+            h.ues[2].dlBufferBytes = 5000;
+            h.Step(4, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                  1u,
+                                  "Only FD-FDD UE gets simultaneous DL at sf=4 in mixed cell");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].rnti, 1u, "DL grant belongs to FD-FDD RNTI 1");
+            }
+
+            // At sf=16, HD-FDD RNTI 2 has 1 ms guard after UL PUSCH [7, 14] and gets DL.
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[2].dlBufferBytes = 5000;
+            h.Step(16, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "HD-FDD RNTI 2 gets DL at sf=16");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].rnti, 2u, "DL grant belongs to HD-FDD RNTI 2");
+            }
+
+            // Jump past pruning cutoff (> 1000 subframes) and verify both DL and UL tracking remain
+            // accurate after PruneOldReservations(1200).
+            h.ues[1].fixedReps = 16;
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 5000;
+            h.ues[2].dlBufferBytes = 0;
+            h.ues[2].ulBufferBytes = 0;
+            h.Step(1200, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "Post-prune FD-FDD UL scheduled at sf=1200");
+
+            // sf=1208: UL PUSCH [1219, 1234] overlaps active UL [1211, 1226] -> still blocked.
+            h.Step(1208, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                ulGrants.size(),
+                0u,
+                "Post-prune active UL reservation [1211, 1226] still blocks UL at sf=1208");
+
+            // sf=1211: DL [1211, 1223] + PUCCH [1227, 1227] overlaps UL [1211, 1226] -> succeeds.
+            h.ues[1].fixedReps = 8;
+            h.ues[1].ulBufferBytes = 0;
+            h.ues[1].dlBufferBytes = 5000;
+            h.Step(1211, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                1u,
+                "Post-prune FD-FDD DL [1211, 1223] succeeds during UL [1211, 1226]");
+
+            h.Step(1212, dlGrants, ulGrants);
+            NS_TEST_EXPECT_MSG_EQ(
+                dlGrants.size(),
+                0u,
+                "Post-prune active DL reservation [1211, 1223] still blocks DL at sf=1212");
+        }
+    }
+
+    /**
+     * @brief Verify end-to-end schedule invariants over an 80 ms deterministic bidirectional loop
+     *        comparing FD-FDD vs HD-FDD.
+     */
+    void VerifyBidirectionalLoopInvariants()
+    {
+        struct LoopResult
+        {
+            uint32_t dlCount{0};                 ///< Total DL grants scheduled
+            uint32_t ulCount{0};                 ///< Total UL grants scheduled
+            uint32_t dlSameDirCollisions{0};     ///< Overlapping DL RX subframes
+            uint32_t ulSameDirCollisions{0};     ///< Overlapping UL TX subframes
+            uint32_t simultaneousDlUlSfs{0};     ///< Subframes with both DL RX and UL TX
+            uint32_t simultaneousPdschPuschSfs{0}; ///< Subframes with both PDSCH and PUSCH
+            uint32_t guardViolations{0};         ///< Pairs with |dlSf - ulSf| < 2
+        };
+
+        auto runLoop = [](EmtcDuplexMode duplex) {
+            LoopResult res;
+            SchedulerHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, duplex, EmtcCeMode::CE_MODE_A, 8, 0, 16, true);
+
+            std::set<uint64_t> dlRxSfs;
+            std::set<uint64_t> ulTxSfs;
+            std::set<uint64_t> pdschSfs;
+            std::set<uint64_t> puschSfs;
+
+            h.ues[1].ulBufferBytes = 5000;
+            h.ues[1].dlBufferBytes = 0;
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            for (uint64_t sf = 0; sf < 80; ++sf)
+            {
+                h.Step(sf, dlGrants, ulGrants);
+
+                for (const auto& g : dlGrants)
+                {
+                    ++res.dlCount;
+                    for (uint64_t s = g.mpdcchStartAbsSf; s <= g.dataEndAbsSf; ++s)
+                    {
+                        if (!dlRxSfs.insert(s).second)
+                        {
+                            ++res.dlSameDirCollisions;
+                        }
+                    }
+                    for (uint64_t s = g.dataStartAbsSf; s <= g.dataEndAbsSf; ++s)
+                    {
+                        pdschSfs.insert(s);
+                    }
+                    if (g.harqFeedbackEnabled)
+                    {
+                        for (uint64_t s = g.harqFeedbackAbsSf;
+                             s < g.harqFeedbackAbsSf + g.pucchRepetitions;
+                             ++s)
+                        {
+                            if (!ulTxSfs.insert(s).second)
+                            {
+                                ++res.ulSameDirCollisions;
+                            }
+                        }
+                    }
+                    h.ues[1].dlBufferBytes = 0;
+                    h.ues[1].ulBufferBytes = 5000;
+                }
+
+                for (const auto& g : ulGrants)
+                {
+                    ++res.ulCount;
+                    for (uint64_t s = g.mpdcchStartAbsSf; s <= g.mpdcchEndAbsSf; ++s)
+                    {
+                        if (!dlRxSfs.insert(s).second)
+                        {
+                            ++res.dlSameDirCollisions;
+                        }
+                    }
+                    for (uint64_t s = g.dataStartAbsSf; s <= g.dataEndAbsSf; ++s)
+                    {
+                        if (!ulTxSfs.insert(s).second)
+                        {
+                            ++res.ulSameDirCollisions;
+                        }
+                        puschSfs.insert(s);
+                    }
+                    h.ues[1].ulBufferBytes = 0;
+                    h.ues[1].dlBufferBytes = 5000;
+                }
+            }
+
+            for (uint64_t d : dlRxSfs)
+            {
+                if (ulTxSfs.count(d) > 0)
+                {
+                    ++res.simultaneousDlUlSfs;
+                }
+                for (uint64_t u : ulTxSfs)
+                {
+                    uint64_t diff = (d > u) ? (d - u) : (u - d);
+                    if (diff < 2)
+                    {
+                        ++res.guardViolations;
+                    }
+                }
+            }
+            for (uint64_t d : pdschSfs)
+            {
+                if (puschSfs.count(d) > 0)
+                {
+                    ++res.simultaneousPdschPuschSfs;
+                }
+            }
+            return res;
+        };
+
+        LoopResult fd = runLoop(EmtcDuplexMode::FD_FDD);
+        LoopResult hd = runLoop(EmtcDuplexMode::HD_FDD);
+
+        // FD-FDD invariants: zero same-direction collisions, 2x cadence, genuine DL+UL overlap.
+        NS_TEST_EXPECT_MSG_EQ(fd.dlSameDirCollisions, 0u, "FD-FDD has zero DL-vs-DL collisions");
+        NS_TEST_EXPECT_MSG_EQ(fd.ulSameDirCollisions, 0u, "FD-FDD has zero UL-vs-UL collisions");
+        NS_TEST_EXPECT_MSG_EQ(fd.dlCount, 5u, "FD-FDD schedules 5 DL grants over 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(fd.ulCount, 5u, "FD-FDD schedules 5 UL grants over 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(fd.simultaneousPdschPuschSfs,
+                              30u,
+                              "FD-FDD achieves 30 simultaneous PDSCH+PUSCH subframes over 80 ms");
+        NS_TEST_EXPECT_MSG_GT(fd.simultaneousDlUlSfs,
+                              fd.simultaneousPdschPuschSfs,
+                              "FD-FDD also overlaps MPDCCH with UL PUSCH/PUCCH");
+
+        // HD-FDD invariants: zero collisions, zero simultaneous DL+UL, strict 1-sf switching guard.
+        NS_TEST_EXPECT_MSG_EQ(hd.dlSameDirCollisions, 0u, "HD-FDD has zero DL-vs-DL collisions");
+        NS_TEST_EXPECT_MSG_EQ(hd.ulSameDirCollisions, 0u, "HD-FDD has zero UL-vs-UL collisions");
+        NS_TEST_EXPECT_MSG_EQ(hd.dlCount, 2u, "HD-FDD schedules 2 DL grants over 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(hd.ulCount, 3u, "HD-FDD schedules 3 UL grants over 80 ms");
+        NS_TEST_EXPECT_MSG_EQ(hd.simultaneousDlUlSfs, 0u, "HD-FDD has zero simultaneous DL+UL");
+        NS_TEST_EXPECT_MSG_EQ(hd.simultaneousPdschPuschSfs,
+                              0u,
+                              "HD-FDD has zero simultaneous PDSCH+PUSCH");
+        NS_TEST_EXPECT_MSG_EQ(hd.guardViolations,
+                              0u,
+                              "HD-FDD enforces >= 1 sf TX/RX switching guard on all transitions");
+        NS_TEST_EXPECT_MSG_GT(fd.dlCount + fd.ulCount,
+                              hd.dlCount + hd.ulCount,
+                              "FD-FDD schedules strictly more bidirectional grants than HD-FDD");
+    }
+
+    void DoRun() override
+    {
+        VerifyFdFddSimultaneousDlAndUl();
+        VerifyFdFddPucchAndUlPipelining();
+        VerifyFdFddSameDirectionExclusion();
+        VerifyHdFddGuardPreserved();
+        VerifyNtnLocalTimelineDecoupling();
+        VerifyCatM2SubclassesMultiUeAndPruning();
+        VerifyBidirectionalLoopInvariants();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -2009,6 +3147,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcRachCeLevelsAndCollisionTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcTnEndToEndUdpAndSchedulerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcHdFddGuardAndUlDelaySlipTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcFdFddSimultaneousDlUlSchedulerTestCase(), TestCase::Duration::QUICK);
     }
 };
 
