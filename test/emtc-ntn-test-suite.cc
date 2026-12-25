@@ -3397,6 +3397,1046 @@ class EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify Rel-17 NTN UL HARQ feedback disabling (UL HARQ Mode B, 3GPP TR 36.763
+ *        Sec. 7.3.1.2, TS 36.321 Sec. 5.4.2.1, TS 36.331 ul-HARQ-Mode-r17) eliminates full
+ *        K_offset RTT stalling while preserving Mode A RTT semantics, per-process mixed
+ *        Mode A/B operation, UE MAC wrapped-NDI hygiene, and eNB RX soft-buffer isolation.
+ */
+class EmtcNtnUlHarqFeedbackDisablingTestCase : public TestCase
+{
+  public:
+    EmtcNtnUlHarqFeedbackDisablingTestCase()
+        : TestCase("eMTC Rel-17 NTN UL HARQ feedback disabling (Mode B) without K_offset RTT stall")
+    {
+    }
+
+  private:
+    /**
+     * @brief Build a realistic UL scheduling grant with eNB MPDCCH and K_offset-shifted PUSCH.
+     *
+     * @param rnti UE C-RNTI.
+     * @param harqId UL HARQ process ID.
+     * @param sf Current eNB scheduling subframe (MPDCCH start).
+     * @param mpdcchReps MPDCCH repetition factor.
+     * @param dataReps PUSCH repetition factor.
+     * @param kOffsetMs Effective Rel-17 NTN K_offset in ms.
+     * @param feedbackEnabled True for HARQ Mode A, false for HARQ Mode B.
+     * @return Populated UL EmtcSchedulingGrant.
+     */
+    static EmtcSchedulingGrant MakeUlGrant(uint16_t rnti,
+                                           uint8_t harqId,
+                                           uint64_t sf,
+                                           uint16_t mpdcchReps,
+                                           uint16_t dataReps,
+                                           uint16_t kOffsetMs,
+                                           bool feedbackEnabled)
+    {
+        EmtcSchedulingGrant g;
+        g.rnti = rnti;
+        g.direction = EmtcDirection::UPLINK;
+        g.ceMode = EmtcCeMode::CE_MODE_B;
+        g.harqProcessId = harqId;
+        g.mcs = 0;
+        g.tbsBytes = 19;
+        g.numNarrowbands = 1;
+        g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+        g.mpdcchRepetitions = mpdcchReps;
+        g.dataRepetitions = dataReps;
+        g.mpdcchStartAbsSf = sf;
+        g.mpdcchEndAbsSf = sf + mpdcchReps - 1;
+        g.dataStartAbsSf = g.mpdcchEndAbsSf + 4 + kOffsetMs;
+        g.dataEndAbsSf = g.dataStartAbsSf + dataReps - 1;
+        g.harqFeedbackAbsSf = g.dataEndAbsSf + 2;
+        g.kOffsetMs = kOffsetMs;
+        g.harqFeedbackEnabled = feedbackEnabled;
+        return g;
+    }
+
+    /**
+     * @brief Part 1: Verify EmtcHarqEntity UL Mode B releases processes without waiting for
+     *        K_offset RTT, while Mode A continues to stall across GEO RTT and per-process
+     *        mixed Mode A/B (ul-HARQ-Mode-r17) isolates each process cleanly.
+     */
+    void VerifyUlHarqEntityModeBVsModeA()
+    {
+        auto runUlGeoWindow = [](uint8_t numProcs, bool feedbackEnabled) {
+            Ptr<EmtcHarqEntity> h = CreateObject<EmtcHarqEntity>();
+            h->Configure(numProcs, 3, feedbackEnabled);
+
+            for (uint64_t sf = 0; sf < 400; sf += 10)
+            {
+                h->UpdateSubframe(sf);
+                auto pid = h->AllocateIdleProcess();
+                if (!pid.has_value())
+                {
+                    h->RecordStallSubframe();
+                    continue;
+                }
+                EmtcSchedulingGrant g =
+                    MakeUlGrant(1, *pid, sf, 2, 4, 500, h->IsProcessFeedbackEnabled(*pid));
+                Ptr<PacketBurst> b = CreateObject<PacketBurst>();
+                b->AddPacket(Create<Packet>(1));
+                h->StartNewTransmission(*pid, g, b);
+            }
+            return h->GetStats();
+        };
+
+        EmtcHarqStats ul8ModeA = runUlGeoWindow(8, true);
+        EmtcHarqStats ul2ModeA = runUlGeoWindow(2, true);
+        EmtcHarqStats ul8ModeB = runUlGeoWindow(8, false);
+        EmtcHarqStats ul2ModeB = runUlGeoWindow(2, false);
+
+        // Mode A (feedback enabled) must remain RTT-bound over 500 ms GEO K_offset.
+        NS_TEST_EXPECT_MSG_EQ(ul8ModeA.newTxCount,
+                              8u,
+                              "UL CE Mode A (8 HARQ, Mode A) must cap at 8 in-flight TBs over GEO");
+        NS_TEST_EXPECT_MSG_EQ(ul8ModeA.stallSubframes,
+                              32u,
+                              "UL CE Mode A (8 HARQ, Mode A) must stall 32 times over GEO window");
+        NS_TEST_EXPECT_MSG_EQ(ul8ModeA.feedbackDisabledTxCount,
+                              0u,
+                              "UL Mode A must record 0 feedback-disabled transmissions");
+        NS_TEST_EXPECT_MSG_EQ(ul2ModeA.newTxCount,
+                              2u,
+                              "UL CE Mode B (2 HARQ, Mode A) must cap at 2 in-flight TBs over GEO");
+        NS_TEST_EXPECT_MSG_EQ(ul2ModeA.stallSubframes,
+                              38u,
+                              "UL CE Mode B (2 HARQ, Mode A) must stall 38 times over GEO window");
+
+        // Mode B (Rel-17 feedback disabled) must NOT stall for GEO K_offset = 500 ms.
+        NS_TEST_EXPECT_MSG_EQ(
+            ul8ModeB.newTxCount,
+            40u,
+            "UL CE Mode A (8 HARQ, Mode B) must transmit all 40 TBs without K_offset stall");
+        NS_TEST_EXPECT_MSG_EQ(ul8ModeB.stallSubframes,
+                              0u,
+                              "UL CE Mode A (8 HARQ, Mode B) must have zero HARQ stalls over GEO");
+        NS_TEST_EXPECT_MSG_EQ(ul8ModeB.feedbackDisabledTxCount,
+                              40u,
+                              "UL CE Mode A (Mode B) must track all 40 feedback-disabled UL TBs");
+        NS_TEST_EXPECT_MSG_EQ(
+            ul2ModeB.newTxCount,
+            40u,
+            "UL CE Mode B (2 HARQ, Mode B) must transmit all 40 TBs without K_offset stall");
+        NS_TEST_EXPECT_MSG_EQ(ul2ModeB.stallSubframes,
+                              0u,
+                              "UL CE Mode B (2 HARQ, Mode B) must have zero HARQ stalls over GEO");
+        NS_TEST_EXPECT_MSG_EQ(ul2ModeB.feedbackDisabledTxCount,
+                              40u,
+                              "UL CE Mode B (Mode B) must track all 40 feedback-disabled UL TBs");
+
+        // Tight release-timing and NDI-toggle verification on a 1-process UL Mode B entity
+        // (must not impose K_offset or terrestrial +4 PUSCH offset on Mode B reuse).
+        {
+            Ptr<EmtcHarqEntity> h1 = CreateObject<EmtcHarqEntity>();
+            h1->Configure(1, 3, false);
+
+            Ptr<PacketBurst> b = CreateObject<PacketBurst>();
+            b->AddPacket(Create<Packet>(1));
+
+            // 1-rep MPDCCH / 1-rep PUSCH at sf=0 with GEO K_offset=500 -> PUSCH at sf=504.
+            EmtcSchedulingGrant g0 = MakeUlGrant(1, 0, 0, 1, 1, 500, false);
+            h1->StartNewTransmission(0, g0, b);
+            const bool ndi0 = h1->GetTxProcess(0).ndi;
+
+            h1->UpdateSubframe(1);
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(h1->GetTxProcess(0).state),
+                static_cast<uint32_t>(EmtcHarqTxState::IDLE),
+                "1-rep UL Mode B process must release to IDLE by sf=1 (no K_offset or +4 stall)");
+            NS_TEST_EXPECT_MSG_EQ(h1->AllocateIdleProcess().has_value(),
+                                  true,
+                                  "1-rep UL Mode B process must be reallocatable at sf=1");
+
+            EmtcSchedulingGrant g1 = MakeUlGrant(1, 0, 1, 1, 1, 500, false);
+            h1->StartNewTransmission(0, g1, b);
+            const bool ndi1 = h1->GetTxProcess(0).ndi;
+            NS_TEST_EXPECT_MSG_NE(ndi1,
+                                  ndi0,
+                                  "Consecutive UL Mode B reuse of process 0 must toggle NDI");
+
+            // 2-rep MPDCCH / 4-rep PUSCH at sf=10 with GEO K_offset=500 -> PUSCH [515, 518].
+            h1->UpdateSubframe(10);
+            EmtcSchedulingGrant g2 = MakeUlGrant(1, 0, 10, 2, 4, 500, false);
+            h1->StartNewTransmission(0, g2, b);
+            const bool ndi2 = h1->GetTxProcess(0).ndi;
+            NS_TEST_EXPECT_MSG_NE(ndi2, ndi1, "Second UL Mode B reuse must toggle NDI again");
+
+            h1->UpdateSubframe(14);
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(h1->GetTxProcess(0).state),
+                static_cast<uint32_t>(EmtcHarqTxState::IDLE),
+                "4-rep UL Mode B process must release by sf=14 without waiting for K_offset");
+        }
+
+        // Per-process mixed ul-HARQ-Mode-r17: Process 0 = Mode A, Process 1 = Mode B.
+        {
+            Ptr<EmtcHarqEntity> mixed = CreateObject<EmtcHarqEntity>();
+            mixed->Configure(2, 3, true);
+            mixed->SetProcessFeedbackEnabled(1, false);
+
+            uint32_t proc0Tx = 0;
+            uint32_t proc1Tx = 0;
+            for (uint64_t sf = 0; sf < 200; sf += 10)
+            {
+                mixed->UpdateSubframe(sf);
+                auto pid = mixed->AllocateIdleProcess();
+                if (!pid.has_value())
+                {
+                    mixed->RecordStallSubframe();
+                    continue;
+                }
+                if (*pid == 0)
+                {
+                    ++proc0Tx;
+                }
+                else
+                {
+                    ++proc1Tx;
+                }
+                EmtcSchedulingGrant g =
+                    MakeUlGrant(1, *pid, sf, 2, 4, 500, mixed->IsProcessFeedbackEnabled(*pid));
+                Ptr<PacketBurst> b = CreateObject<PacketBurst>();
+                b->AddPacket(Create<Packet>(1));
+                mixed->StartNewTransmission(*pid, g, b);
+            }
+
+            EmtcHarqStats mixStats = mixed->GetStats();
+            NS_TEST_EXPECT_MSG_EQ(proc0Tx,
+                                  1u,
+                                  "Mixed ul-HARQ-Mode-r17: Mode A proc 0 stays bound to GEO RTT");
+            NS_TEST_EXPECT_MSG_EQ(proc1Tx,
+                                  19u,
+                                  "Mixed ul-HARQ-Mode-r17: Mode B proc 1 pipelines remaining TBs");
+            NS_TEST_EXPECT_MSG_EQ(mixStats.newTxCount,
+                                  20u,
+                                  "Mixed Mode A/B must complete all 20 UL TX opportunities");
+            NS_TEST_EXPECT_MSG_EQ(mixStats.feedbackDisabledTxCount,
+                                  19u,
+                                  "Mixed Mode A/B must count 19 feedback-disabled UL TBs");
+            NS_TEST_EXPECT_MSG_EQ(mixStats.stallSubframes,
+                                  0u,
+                                  "Mixed Mode A/B must incur zero stalls while Mode B proc 1 runs");
+
+            mixed->UpdateSubframe(200);
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mixed->GetTxProcess(0).state),
+                                  static_cast<uint32_t>(EmtcHarqTxState::TRANSMITTING),
+                                  "Mode A proc 0 must still await GEO PUSCH arrival at sf=200");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mixed->GetTxProcess(1).state),
+                                  static_cast<uint32_t>(EmtcHarqTxState::IDLE),
+                                  "Mode B proc 1 must already be IDLE at sf=200");
+
+            // Spurious/late NACK delivered to Mode B proc 1 while active must be ignored.
+            EmtcSchedulingGrant gModeB = MakeUlGrant(1, 1, 200, 2, 4, 500, false);
+            Ptr<PacketBurst> bModeB = CreateObject<PacketBurst>();
+            bModeB->AddPacket(Create<Packet>(1));
+            mixed->StartNewTransmission(1, gModeB, bModeB);
+            mixed->ReceiveFeedback(1, false);
+            NS_TEST_EXPECT_MSG_EQ(mixed->GetStats().nackCount,
+                                  0u,
+                                  "Mode B process must ignore late/spurious HARQ NACK feedback");
+            NS_TEST_EXPECT_MSG_EQ(mixed->GetPendingRetxProcess().has_value(),
+                                  false,
+                                  "Mode B process must never enter RETX_REQUIRED on late NACK");
+
+            // Mode A proc 0 finishes PUSCH at sf=508 -> enters AWAITING_FEEDBACK at sf=509 -> NACK.
+            mixed->UpdateSubframe(509);
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mixed->GetTxProcess(0).state),
+                                  static_cast<uint32_t>(EmtcHarqTxState::AWAITING_FEEDBACK),
+                                  "Mode A proc 0 must transition to AWAITING_FEEDBACK at sf=509");
+            mixed->ReceiveFeedback(0, false);
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(mixed->GetTxProcess(0).state),
+                                  static_cast<uint32_t>(EmtcHarqTxState::RETX_REQUIRED),
+                                  "Mode A proc 0 must enter RETX_REQUIRED upon NACK");
+            NS_TEST_EXPECT_MSG_EQ(mixed->GetStats().nackCount,
+                                  1u,
+                                  "Mode A proc 0 NACK must be counted");
+        }
+    }
+
+    /**
+     * @brief Part 2: Verify EmtcScheduler pipelines UL Mode B grants over a 400 ms GEO window
+     *        (K_offset = 500 ms) with zero HARQ stalls across CE Mode B (2 HARQ) FD-FDD/HD-FDD
+     *        and CE Mode A (8 HARQ) FD-FDD, while preserving Mode A stalling caps.
+     */
+    void VerifySchedulerGeoUlModeBPipelining()
+    {
+        auto runGeoSchedWindow = [&](EmtcCeMode ceMode,
+                                     EmtcDuplexMode duplex,
+                                     uint8_t numHarq,
+                                     uint16_t fixedReps,
+                                     bool feedbackEnabled,
+                                     std::vector<EmtcSchedulingGrant>& outGrants) {
+            outGrants.clear();
+            Ptr<EmtcRrScheduler> sched = CreateObject<EmtcRrScheduler>();
+            sched->ConfigureCell(25, 256, 8);
+
+            EmtcSchedulerUeInfo ue;
+            ue.rnti = 1;
+            ue.ueCategory = EmtcUeCategory::CAT_M1;
+            ue.duplexMode = duplex;
+            ue.ceMode = ceMode;
+            ue.ceLevel =
+                (ceMode == EmtcCeMode::CE_MODE_B) ? EmtcCeLevel::CE_LEVEL_2 : EmtcCeLevel::CE_LEVEL_0;
+            ue.dlBufferBytes = 0;
+            ue.ulBufferBytes = 100000;
+            ue.isUlSynced = true;
+            ue.kOffsetMs = 500;
+            ue.oneWayPropDelayMs = 244.0;
+            ue.fixedMcs = 0;
+            ue.fixedReps = fixedReps;
+            ue.dlHarq = CreateObject<EmtcHarqEntity>();
+            ue.dlHarq->Configure(numHarq, 3, feedbackEnabled);
+            ue.ulHarq = CreateObject<EmtcHarqEntity>();
+            ue.ulHarq->Configure(numHarq, 3, feedbackEnabled);
+
+            std::map<uint16_t, EmtcSchedulerUeInfo> ues;
+            ues.emplace(1, ue);
+
+            for (uint64_t sf = 0; sf < 400; ++sf)
+            {
+                ues[1].dlHarq->UpdateSubframe(sf);
+                ues[1].ulHarq->UpdateSubframe(sf);
+
+                std::vector<EmtcSchedulingGrant> dlGrants;
+                std::vector<EmtcSchedulingGrant> ulGrants;
+                sched->ScheduleSubframe(sf, ues, dlGrants, ulGrants);
+
+                for (const auto& g : ulGrants)
+                {
+                    Ptr<PacketBurst> placeholder = CreateObject<PacketBurst>();
+                    placeholder->AddPacket(Create<Packet>(1));
+                    ues[1].ulHarq->StartNewTransmission(g.harqProcessId, g, placeholder);
+
+                    EmtcSchedulingGrant finalGrant = g;
+                    finalGrant.ndi = ues[1].ulHarq->GetTxProcess(g.harqProcessId).ndi;
+                    outGrants.push_back(finalGrant);
+                }
+            }
+            return ues[1].ulHarq->GetStats();
+        };
+
+        // 2A. GEO CE Mode B (2 HARQ), FD-FDD, R=4 (mpdcch=2), Mode B -> 100 pipelined UL grants.
+        {
+            std::vector<EmtcSchedulingGrant> grants;
+            EmtcHarqStats stats = runGeoSchedWindow(EmtcCeMode::CE_MODE_B,
+                                                    EmtcDuplexMode::FD_FDD,
+                                                    2,
+                                                    4,
+                                                    false,
+                                                    grants);
+            NS_TEST_EXPECT_MSG_EQ(
+                grants.size(),
+                100u,
+                "GEO CE Mode B (2 HARQ) FD-FDD R=4 Mode B must schedule 100 UL grants in 400 ms");
+            NS_TEST_EXPECT_MSG_EQ(stats.stallSubframes,
+                                  0u,
+                                  "GEO CE Mode B FD-FDD Mode B must have zero HARQ stalls");
+            NS_TEST_EXPECT_MSG_EQ(stats.feedbackDisabledTxCount,
+                                  100u,
+                                  "All 100 GEO CE Mode B UL grants must be feedback-disabled");
+
+            std::map<uint8_t, bool> lastNdiByPid;
+            uint64_t prevPuschEnd = 0;
+            bool hasPrev = false;
+            for (const auto& g : grants)
+            {
+                NS_TEST_EXPECT_MSG_EQ(g.harqFeedbackEnabled,
+                                      false,
+                                      "UL Mode B grant must carry harqFeedbackEnabled=false");
+                NS_TEST_EXPECT_MSG_EQ(g.dataStartAbsSf,
+                                      g.mpdcchEndAbsSf + 4 + 500,
+                                      "UL Mode B grant must still honor K_offset PUSCH timing");
+                if (hasPrev)
+                {
+                    NS_TEST_EXPECT_MSG_GT(g.dataStartAbsSf,
+                                          prevPuschEnd,
+                                          "Pipelined UL Mode B PUSCH bundles must not overlap");
+                }
+                prevPuschEnd = g.dataEndAbsSf;
+                hasPrev = true;
+
+                auto it = lastNdiByPid.find(g.harqProcessId);
+                if (it != lastNdiByPid.end())
+                {
+                    NS_TEST_EXPECT_MSG_NE(g.ndi,
+                                          it->second,
+                                          "Reusing a UL Mode B HARQ process must toggle NDI");
+                }
+                lastNdiByPid[g.harqProcessId] = g.ndi;
+            }
+        }
+
+        // 2B. GEO CE Mode B (2 HARQ), HD-FDD, R=4, Mode B -> pipelines well past 2 HARQ procs
+        //     with zero HARQ stalls while preserving HD-FDD Type B 1-sf DL/UL guard.
+        {
+            std::vector<EmtcSchedulingGrant> grants;
+            EmtcHarqStats stats = runGeoSchedWindow(EmtcCeMode::CE_MODE_B,
+                                                    EmtcDuplexMode::HD_FDD,
+                                                    2,
+                                                    4,
+                                                    false,
+                                                    grants);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                grants.size(),
+                30u,
+                "GEO CE Mode B (2 HARQ) HD-FDD R=4 Mode B must pipeline >= 30 grants in 400 ms");
+            NS_TEST_EXPECT_MSG_EQ(stats.stallSubframes,
+                                  0u,
+                                  "GEO CE Mode B HD-FDD Mode B must incur zero HARQ stalls");
+
+            std::vector<std::pair<uint64_t, uint64_t>> ueDlWindows;
+            std::vector<std::pair<uint64_t, uint64_t>> ueUlWindows;
+            for (const auto& g : grants)
+            {
+                ueDlWindows.emplace_back(g.mpdcchStartAbsSf + 244, g.mpdcchEndAbsSf + 244);
+                ueUlWindows.emplace_back(g.dataStartAbsSf - 244, g.dataEndAbsSf - 244);
+            }
+            for (const auto& dl : ueDlWindows)
+            {
+                for (const auto& ul : ueUlWindows)
+                {
+                    bool violatesGuard = !(dl.second + 1 < ul.first || ul.second + 1 < dl.first);
+                    NS_TEST_EXPECT_MSG_EQ(
+                        violatesGuard,
+                        false,
+                        "HD-FDD Mode B pipelining must preserve 1-sf UE-local DL/UL guard");
+                }
+            }
+        }
+
+        // 2C. GEO CE Mode A (8 HARQ), FD-FDD, R=1, Mode B -> 400 back-to-back grants, 0 stalls.
+        {
+            std::vector<EmtcSchedulingGrant> grants;
+            EmtcHarqStats stats = runGeoSchedWindow(EmtcCeMode::CE_MODE_A,
+                                                    EmtcDuplexMode::FD_FDD,
+                                                    8,
+                                                    1,
+                                                    false,
+                                                    grants);
+            NS_TEST_EXPECT_MSG_EQ(
+                grants.size(),
+                400u,
+                "GEO CE Mode A (8 HARQ) FD-FDD R=1 Mode B must schedule 400 UL grants in 400 ms");
+            NS_TEST_EXPECT_MSG_EQ(stats.stallSubframes,
+                                  0u,
+                                  "GEO CE Mode A FD-FDD Mode B must have zero HARQ stalls");
+        }
+
+        // 2D. Regression controls: Mode A (feedbackEnabled=true) must still cap at 2 and 8.
+        {
+            std::vector<EmtcSchedulingGrant> grantsModeB;
+            EmtcHarqStats statsModeB = runGeoSchedWindow(EmtcCeMode::CE_MODE_B,
+                                                         EmtcDuplexMode::FD_FDD,
+                                                         2,
+                                                         4,
+                                                         true,
+                                                         grantsModeB);
+            NS_TEST_EXPECT_MSG_EQ(grantsModeB.size(),
+                                  2u,
+                                  "GEO CE Mode B with Mode A enabled must still cap at 2 grants");
+            NS_TEST_EXPECT_MSG_GT(statsModeB.stallSubframes,
+                                  300u,
+                                  "GEO CE Mode B with Mode A enabled must still stall over RTT");
+
+            std::vector<EmtcSchedulingGrant> grantsModeA;
+            EmtcHarqStats statsModeA = runGeoSchedWindow(EmtcCeMode::CE_MODE_A,
+                                                         EmtcDuplexMode::FD_FDD,
+                                                         8,
+                                                         1,
+                                                         true,
+                                                         grantsModeA);
+            NS_TEST_EXPECT_MSG_EQ(grantsModeA.size(),
+                                  8u,
+                                  "GEO CE Mode A with Mode A enabled must still cap at 8 grants");
+            NS_TEST_EXPECT_MSG_GT(statsModeA.stallSubframes,
+                                  300u,
+                                  "GEO CE Mode A with Mode A enabled must still stall over RTT");
+        }
+    }
+
+    /**
+     * @brief Part 3: Verify TS 36.321 Sec. 5.4.2.1 UE MAC wrapped-NDI non-retransmission under
+     *        UL HARQ Mode B and eNB UL RX soft-buffer isolation (no cross-TB combining in Mode B,
+     *        while preserving Mode A retransmission and Chase combining).
+     */
+    void VerifyUeMacAndEnbRxModeBHygiene()
+    {
+        // 3A. UE MAC must treat every Mode B UL grant as a new TB (never retransmit a stale
+        //     buffered TB on wrapped 1-bit NDI after a missed UL DCI), while Mode A still retxs.
+        std::vector<uint32_t> rxSduSizes;
+        uint32_t puschBeforeEmptyModeB = 0;
+        uint32_t puschAfterEmptyModeB = 0;
+        uint32_t puschAfterModeANew = 0;
+        uint32_t puschAfterModeARetx = 0;
+        uint32_t ueUlBufAfterDci3 = 999;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            MobilityHelper mob;
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNodes);
+            mob.Install(ueNodes);
+            enbNodes.Get(0)->GetObject<MobilityModel>()->SetPosition(Vector(0.0, 0.0, 15.0));
+            ueNodes.Get(0)->GetObject<MobilityModel>()->SetPosition(Vector(100.0, 0.0, 1.5));
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(8, 3, false);
+
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(enbDevs, 910);
+            helper->AssignStreams(ueDevs, 920);
+
+            Ptr<EmtcEnbNetDevice> enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            enbDev->GetPhy()->Stop();
+
+            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                +[](std::vector<uint32_t>* out, Ptr<Packet> p, uint16_t /*rxRnti*/) {
+                    if (p)
+                    {
+                        out->push_back(p->GetSize());
+                    }
+                },
+                &rxSduSizes));
+
+            uint32_t totalUlPusch = 0;
+            enbDev->GetPhy()->TraceConnectWithoutContext(
+                "UlPhyRx",
+                MakeBoundCallback(
+                    +[](uint32_t* count,
+                        uint16_t /*cellId*/,
+                        uint16_t /*rxRnti*/,
+                        uint8_t /*mcs*/,
+                        uint16_t /*reps*/,
+                        double /*sinrDb*/,
+                        double /*bler*/,
+                        bool /*ok*/) { ++(*count); },
+                    &totalUlPusch));
+
+            // Enqueue SDU #1 (9 B) and SDU #2 (8 B); each fits in 19 B TBS (10 B RLC hdr + payload).
+            ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(Create<Packet>(9));
+            ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(Create<Packet>(8));
+
+            auto scheduleDci = [enbDev, rnti](uint8_t harqId,
+                                              bool ndi,
+                                              uint64_t mpdcchSf,
+                                              uint64_t puschSf,
+                                              bool fbEnabled) {
+                EmtcSchedulingGrant g;
+                g.rnti = rnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_A;
+                g.harqProcessId = harqId;
+                g.ndi = ndi;
+                g.mcs = 0;
+                g.tbsBytes = 19;
+                g.startNarrowband = 0;
+                g.mpdcchStartNarrowband = 0;
+                g.numNarrowbands = 1;
+                g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                g.mpdcchRepetitions = 1;
+                g.dataRepetitions = 1;
+                g.mpdcchStartAbsSf = mpdcchSf;
+                g.mpdcchEndAbsSf = mpdcchSf;
+                g.dataStartAbsSf = puschSf;
+                g.dataEndAbsSf = puschSf;
+                g.harqFeedbackAbsSf = puschSf + 2;
+                g.harqFeedbackEnabled = fbEnabled;
+
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::UPLINK);
+                dci->grant = g;
+                enbDev->GetPhy()->SendMpdcchDci(dci);
+            };
+
+            // DCI #1 (Mode B, harq=0, ndi=false): delivers SDU #1 (9 B).
+            scheduleDci(0, false, 10, 15, false);
+            // DCI #2 (Mode B, harq=0, ndi=true) is lost on MPDCCH (not sent).
+            // DCI #3 (Mode B, harq=0, ndi=false -- wrapped 1-bit NDI): must transmit SDU #2 (8 B).
+            scheduleDci(0, false, 30, 35, false);
+            Simulator::Schedule(MilliSeconds(45), [&]() {
+                ueUlBufAfterDci3 = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                puschBeforeEmptyModeB = totalUlPusch;
+            });
+
+            // DCI #4 (Mode B, harq=0, ndi=false) with empty RLC: must NOT retransmit stale TB.
+            scheduleDci(0, false, 50, 55, false);
+            Simulator::Schedule(MilliSeconds(62), [&]() {
+                puschAfterEmptyModeB = totalUlPusch;
+                ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(Create<Packet>(7));
+            });
+
+            // Control check: Mode A (harq=1, feedbackEnabled=true) must still retransmit on same NDI.
+            scheduleDci(1, false, 70, 75, true);
+            Simulator::Schedule(MilliSeconds(82), [&]() { puschAfterModeANew = totalUlPusch; });
+            scheduleDci(1, false, 90, 95, true);
+            Simulator::Schedule(MilliSeconds(102), [&]() { puschAfterModeARetx = totalUlPusch; });
+
+            Simulator::Stop(MilliSeconds(110));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(ueUlBufAfterDci3,
+                              0u,
+                              "Wrapped-NDI Mode B UL DCI must drain SDU #2 instead of retxing SDU #1");
+        NS_TEST_EXPECT_MSG_EQ(rxSduSizes.size(),
+                              3u,
+                              "Expected SDU #1 (9 B), SDU #2 (8 B), and Mode A SDU #3 (7 B)");
+        if (rxSduSizes.size() == 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxSduSizes[0],
+                                  9u,
+                                  "First Mode B UL DCI must deliver SDU #1 (9 B)");
+            NS_TEST_EXPECT_MSG_EQ(
+                rxSduSizes[1],
+                8u,
+                "Wrapped-NDI Mode B UL DCI after lost DCI must deliver fresh SDU #2 (8 B)");
+            NS_TEST_EXPECT_MSG_EQ(rxSduSizes[2], 7u, "Mode A UL DCI must deliver SDU #3 (7 B)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(puschBeforeEmptyModeB, 2u, "Two Mode B UL PUSCH TBs before empty DCI");
+        NS_TEST_EXPECT_MSG_EQ(
+            puschAfterEmptyModeB,
+            puschBeforeEmptyModeB,
+            "Mode B UL DCI with empty RLC and matching NDI must not retransmit stale TB");
+        NS_TEST_EXPECT_MSG_EQ(puschAfterModeANew,
+                              puschAfterEmptyModeB + 1u,
+                              "Mode A initial UL grant must send one PUSCH");
+        NS_TEST_EXPECT_MSG_EQ(puschAfterModeARetx,
+                              puschAfterModeANew + 1u,
+                              "Mode A untoggled-NDI UL grant must still retransmit buffered TB");
+
+        // 3B. eNB UL RX soft-buffer isolation: failed Mode B TB must NOT soft-combine with a later
+        //     unrelated Mode B TB sharing the same wrapped 1-bit NDI, whereas Mode A combines.
+        struct CapturedUlRx
+        {
+            double sinrDb{0.0};
+            double bler{0.0};
+            bool ok{false};
+        };
+
+        auto runSoftBufferProbe = [](bool feedbackEnabled,
+                                     std::vector<CapturedUlRx>& outRxs,
+                                     EmtcHarqStats& outStats) {
+            outRxs.clear();
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer enbNodes;
+            enbNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            MobilityHelper mob;
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNodes);
+            mob.Install(ueNodes);
+            enbNodes.Get(0)->GetObject<MobilityModel>()->SetPosition(Vector(0.0, 0.0, 15.0));
+            ueNodes.Get(0)->GetObject<MobilityModel>()->SetPosition(Vector(100.0, 0.0, 1.5));
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            helper->SetEnbAntennaGainDbi(0.0);
+            helper->SetUeAntennaGainDbi(0.0);
+            helper->SetExtraChannelLossDb(28.0); // ~ -3 dB UL SINR -> deterministic MCS 9 failure
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(8, 3, feedbackEnabled);
+
+            NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(enbDevs, 930);
+            helper->AssignStreams(ueDevs, 940);
+
+            Ptr<EmtcEnbNetDevice> enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            enbDev->GetPhy()->Stop();
+
+            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+            enbDev->GetPhy()->TraceConnectWithoutContext(
+                "UlPhyRx",
+                MakeBoundCallback(
+                    +[](std::vector<CapturedUlRx>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t /*rxRnti*/,
+                        uint8_t /*mcs*/,
+                        uint16_t /*reps*/,
+                        double sinrDb,
+                        double bler,
+                        bool ok) { out->push_back(CapturedUlRx{sinrDb, bler, ok}); },
+                    &outRxs));
+
+            auto sendProbePusch = [ueDev, rnti, feedbackEnabled](uint64_t targetSf) {
+                EmtcSchedulingGrant g;
+                g.rnti = rnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_A;
+                g.harqProcessId = 0;
+                g.ndi = false;
+                g.mcs = 9;
+                g.tbsBytes = 117;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 1;
+                g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                g.dataRepetitions = 1;
+                g.dataStartAbsSf = targetSf;
+                g.dataEndAbsSf = targetSf;
+                g.harqFeedbackEnabled = feedbackEnabled;
+
+                Ptr<PacketBurst> b = CreateObject<PacketBurst>();
+                b->AddPacket(Create<Packet>(g.tbsBytes));
+                ueDev->GetPhy()->SendUlData(g, b);
+            };
+
+            Simulator::Schedule(MilliSeconds(10), [sendProbePusch]() { sendProbePusch(20); });
+            Simulator::Schedule(MilliSeconds(30), [sendProbePusch]() { sendProbePusch(40); });
+
+            Simulator::Stop(MilliSeconds(60));
+            Simulator::Run();
+
+            outStats = enbDev->GetMac()->GetUeUlHarqStats(rnti);
+        };
+
+        std::vector<CapturedUlRx> modeBRxs;
+        EmtcHarqStats modeBStats;
+        runSoftBufferProbe(false, modeBRxs, modeBStats);
+
+        NS_TEST_EXPECT_MSG_EQ(modeBRxs.size(), 2u, "Expected 2 Mode B UL PUSCH probes at eNB PHY");
+        if (modeBRxs.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(modeBRxs[0].ok,
+                                  false,
+                                  "First low-SINR Mode B PUSCH must fail decode");
+            NS_TEST_EXPECT_MSG_EQ(modeBRxs[1].ok,
+                                  false,
+                                  "Second low-SINR Mode B PUSCH must also fail decode");
+            NS_TEST_EXPECT_MSG_LT(
+                std::abs(modeBRxs[1].sinrDb - modeBRxs[0].sinrDb),
+                0.1,
+                "Failed Mode B UL TB must not soft-combine into a subsequent wrapped-NDI Mode B TB");
+        }
+        NS_TEST_EXPECT_MSG_EQ(modeBStats.nackCount,
+                              0u,
+                              "Failed Mode B UL TB must not trigger HARQ NACK");
+        NS_TEST_EXPECT_MSG_EQ(modeBStats.retxCount,
+                              0u,
+                              "Failed Mode B UL TB must not trigger HARQ retransmission");
+
+        std::vector<CapturedUlRx> modeARxs;
+        EmtcHarqStats modeAStats;
+        runSoftBufferProbe(true, modeARxs, modeAStats);
+
+        NS_TEST_EXPECT_MSG_EQ(modeARxs.size(), 2u, "Expected 2 Mode A UL PUSCH probes at eNB PHY");
+        if (modeARxs.size() == 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(modeARxs[0].ok,
+                                  false,
+                                  "First low-SINR Mode A PUSCH must fail decode");
+            NS_TEST_EXPECT_MSG_GT(
+                modeARxs[1].sinrDb,
+                modeARxs[0].sinrDb + 2.5,
+                "Mode A untoggled-NDI retransmission must preserve Chase soft combining");
+        }
+    }
+
+    /**
+     * @brief Part 4: Full-stack GEO Transparent and LEO-600 Transparent NTN end-to-end tests
+     *        verifying pipelined UL Mode B scheduling and data delivery without K_offset RTT
+     *        stalling (both via SetHarqConfiguration and dynamic SetUeHarqFeedbackEnabled, in
+     *        FD-FDD and HD-FDD, including multi-packet IPv4 UDP delivery within 4.0 s over GEO).
+     */
+    void VerifyGeoAndLeoFullStackUlModeBDelivery()
+    {
+        // Helper for GEO/LEO full-stack UL burst delivery with mid-RTT snapshot check.
+        auto runNtnUlBurstCase = [&](EmtcNtnOrbitType orbit,
+                                     EmtcCeMode ceMode,
+                                     bool configureDisabledAtAttach,
+                                     uint32_t numSdus,
+                                     uint32_t snapshotMs,
+                                     uint32_t stopMs,
+                                     uint32_t maxHarqIds,
+                                     const std::string& label) {
+            EmtcHarqStats snapshotStats;
+            EmtcHarqStats finalStats;
+            std::set<uint8_t> ulHarqIds;
+            uint32_t ulRxPackets = 0;
+            uint64_t ulRxBytes = 0;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+
+                if (orbit == EmtcNtnOrbitType::GEO)
+                {
+                    EmtcNtnHelper::InstallGeoSatelliteMobility(satNodes.Get(0), 0.0, 0.0, 35786.0);
+                }
+                else
+                {
+                    EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                               600.0,
+                                                               53.0,
+                                                               0.0,
+                                                               0.0,
+                                                               false);
+                }
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                ntnHelper->ConfigureNtnSystem(helper,
+                                              EmtcNtnScenario::NTN_RURAL,
+                                              orbit,
+                                              EmtcNtnPayloadType::TRANSPARENT,
+                                              2.0e9,
+                                              1.98e9,
+                                              25,
+                                              false);
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+                if (configureDisabledAtAttach)
+                {
+                    helper->SetHarqConfiguration((ceMode == EmtcCeMode::CE_MODE_B) ? 2 : 8,
+                                                 3,
+                                                 false);
+                }
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 950);
+                helper->AssignStreams(ueDevs, 960);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                EmtcCeLevel ceLevel = (ceMode == EmtcCeMode::CE_MODE_B) ? EmtcCeLevel::CE_LEVEL_2
+                                                                        : EmtcCeLevel::CE_LEVEL_0;
+                helper->Attach(ueDevs, satDev, ceMode, ceLevel);
+
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, 0, 4);
+                if (!configureDisabledAtAttach)
+                {
+                    satDev->GetMac()->SetUeHarqFeedbackEnabled(rnti, false);
+                }
+
+                satDev->GetMac()->TraceConnectWithoutContext(
+                    "Scheduling",
+                    MakeBoundCallback(
+                        +[](std::set<uint8_t>* outIds,
+                            uint64_t /*absSf*/,
+                            uint16_t /*rxRnti*/,
+                            bool isUl,
+                            uint8_t /*mcs*/,
+                            uint16_t /*tbsBytes*/,
+                            uint16_t /*reps*/,
+                            uint8_t harqId) {
+                            if (isUl)
+                            {
+                                outIds->insert(harqId);
+                            }
+                        },
+                        &ulHarqIds));
+
+                satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* rxPkts, uint64_t* rxBytes, Ptr<Packet> p, uint16_t /*rxRnti*/) {
+                        if (p)
+                        {
+                            ++(*rxPkts);
+                            *rxBytes += p->GetSize();
+                        }
+                    },
+                    &ulRxPackets,
+                    &ulRxBytes));
+
+                // Enqueue numSdus x 9 B SDUs at t=30 ms (each SDU + 10 B RLC hdr = 19 B exact TBS)
+                // and emit a single BSR so all numSdus UL grants pipeline in one RTT wave.
+                Simulator::Schedule(MilliSeconds(30), [ueDev, numSdus]() {
+                    for (uint32_t i = 0; i < numSdus; ++i)
+                    {
+                        ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(Create<Packet>(9));
+                    }
+                    ueDev->GetMac()->NotifyUlDataQueued();
+                });
+
+                if (snapshotMs > 0)
+                {
+                    Simulator::Schedule(MilliSeconds(snapshotMs), [&]() {
+                        snapshotStats = satDev->GetMac()->GetUeUlHarqStats(rnti);
+                    });
+                }
+
+                Simulator::Stop(MilliSeconds(stopMs));
+                Simulator::Run();
+
+                finalStats = satDev->GetMac()->GetUeUlHarqStats(rnti);
+            }
+
+            if (snapshotMs > 0)
+            {
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    snapshotStats.newTxCount,
+                    numSdus,
+                    label << ": all UL grants must pipeline before first RTT expires");
+                NS_TEST_EXPECT_MSG_EQ(snapshotStats.stallSubframes,
+                                      0u,
+                                      label << ": zero UL HARQ stalls before first RTT");
+                NS_TEST_EXPECT_MSG_EQ(
+                    snapshotStats.feedbackDisabledTxCount,
+                    snapshotStats.newTxCount,
+                    label << ": every UL TB must be tracked as feedback-disabled");
+            }
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(ulHarqIds.size(),
+                                        maxHarqIds,
+                                        label << ": UL HARQ process IDs must stay within CE cap");
+            NS_TEST_EXPECT_MSG_EQ(ulRxPackets,
+                                  numSdus,
+                                  label << ": all UL SDUs must be delivered in one RTT wave");
+            NS_TEST_EXPECT_MSG_EQ(ulRxBytes,
+                                  static_cast<uint64_t>(numSdus) * 9u,
+                                  label << ": total UL received bytes mismatch");
+            NS_TEST_EXPECT_MSG_EQ(finalStats.stallSubframes,
+                                  0u,
+                                  label << ": zero UL HARQ stalls over entire transfer");
+            NS_TEST_EXPECT_MSG_EQ(finalStats.nackCount, 0u, label << ": zero UL HARQ NACKs");
+            NS_TEST_EXPECT_MSG_EQ(finalStats.retxCount, 0u, label << ": zero UL HARQ retxs");
+        };
+
+        // 4A. GEO Transparent, CE Mode B (2 UL HARQ), SetHarqConfiguration(..., false):
+        //     Snapshot at t=600 ms (before earliest PUSCH arrival at ~780 ms) must already have
+        //     all 20 UL grants pipelined with 0 stalls; all 20 SDUs delivered by t=1200 ms.
+        runNtnUlBurstCase(EmtcNtnOrbitType::GEO,
+                          EmtcCeMode::CE_MODE_B,
+                          true,
+                          20u,
+                          600u,
+                          1200u,
+                          2u,
+                          "GEO CE Mode B (2 HARQ) UL Mode B");
+
+        // 4B. GEO Transparent, CE Mode A (8 UL HARQ), dynamic SetUeHarqFeedbackEnabled(rnti, false):
+        //     Snapshot at t=600 ms must exceed 8-HARQ cap (all 20 grants pipelined, 0 stalls).
+        runNtnUlBurstCase(EmtcNtnOrbitType::GEO,
+                          EmtcCeMode::CE_MODE_A,
+                          false,
+                          20u,
+                          600u,
+                          1200u,
+                          8u,
+                          "GEO CE Mode A (8 HARQ) dynamic SetUeHarqFeedbackEnabled(false)");
+
+        // 4C. LEO-600 Transparent, CE Mode B (2 UL HARQ), UL Mode B:
+        //     All 15 SDUs delivered cleanly within 250 ms with zero HARQ stalls.
+        runNtnUlBurstCase(EmtcNtnOrbitType::LEO_600,
+                          EmtcCeMode::CE_MODE_B,
+                          true,
+                          15u,
+                          0u,
+                          250u,
+                          2u,
+                          "LEO-600 CE Mode B (2 HARQ) UL Mode B");
+
+        // 4D. End-to-end IPv4 UDP UL delivery over GEO Transparent, CE Mode B (2 HARQ), HD-FDD,
+        //     UL Mode B within 4.0 s (buggy K_offset stalling previously required > 10 s).
+        {
+            uint32_t ulUdpRx = 0;
+            EmtcHarqStats ulStats;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                Ptr<Node> remoteHost = CreateObject<Node>();
+
+                EmtcNtnHelper::InstallGeoSatelliteMobility(satNodes.Get(0), 0.0, 0.0, 35786.0);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                ntnHelper->ConfigureNtnSystem(helper,
+                                              EmtcNtnScenario::NTN_RURAL,
+                                              EmtcNtnOrbitType::GEO,
+                                              EmtcNtnPayloadType::TRANSPARENT,
+                                              2.0e9,
+                                              1.98e9,
+                                              25,
+                                              false);
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+                helper->SetHarqConfiguration(2, 3, false);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 970);
+                helper->AssignStreams(ueDevs, 980);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_B, EmtcCeLevel::CE_LEVEL_2);
+
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, 0, 4);
+
+                Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+                core->SetupIpConnectivity(satDev, ueDevs, remoteHost);
+
+                UdpServerHelper ulSrvH(9400);
+                ApplicationContainer ulSrv = ulSrvH.Install(remoteHost);
+                ulSrv.Start(Seconds(0.0));
+                ulSrv.Stop(Seconds(4.0));
+
+                UdpClientHelper ulCliH(core->GetRemoteHostAddress(), 9400);
+                ulCliH.SetAttribute("MaxPackets", UintegerValue(5));
+                ulCliH.SetAttribute("Interval", TimeValue(MilliSeconds(150)));
+                ulCliH.SetAttribute("PacketSize", UintegerValue(48));
+                ApplicationContainer ulCli = ulCliH.Install(ueNodes.Get(0));
+                ulCli.Start(MilliSeconds(200));
+                ulCli.Stop(Seconds(3.0));
+
+                Simulator::Stop(Seconds(4.0));
+                Simulator::Run();
+
+                ulUdpRx = DynamicCast<UdpServer>(ulSrv.Get(0))->GetReceived();
+                ulStats = satDev->GetMac()->GetUeUlHarqStats(rnti);
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ulUdpRx,
+                5u,
+                "GEO CE Mode B HD-FDD UL Mode B must deliver all 5 multi-TB UDP packets within 4 s");
+            NS_TEST_EXPECT_MSG_EQ(ulStats.stallSubframes,
+                                  0u,
+                                  "GEO CE Mode B HD-FDD UL Mode B UDP flow must have zero stalls");
+            NS_TEST_EXPECT_MSG_EQ(
+                ulStats.feedbackDisabledTxCount,
+                ulStats.newTxCount,
+                "All GEO CE Mode B HD-FDD UL TBs must be feedback-disabled");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyUlHarqEntityModeBVsModeA();
+        VerifySchedulerGeoUlModeBPipelining();
+        VerifyUeMacAndEnbRxModeBHygiene();
+        VerifyGeoAndLeoFullStackUlModeBDelivery();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Dedicated test suite for 3GPP Rel-17 eMTC NTN (IoT-NTN).
  */
 class EmtcNtnTestSuite : public TestSuite
@@ -3415,6 +4455,7 @@ class EmtcNtnTestSuite : public TestSuite
         AddTestCase(new EmtcNtnT317T318AndOtaSib31ReacqTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase(),
                     TestCase::Duration::QUICK);
+        AddTestCase(new EmtcNtnUlHarqFeedbackDisablingTestCase(), TestCase::Duration::QUICK);
     }
 };
 

@@ -287,18 +287,11 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         return std::nullopt;
     }
 
-    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.dlHarq->AllocateIdleProcess();
-    if (!harqId.has_value())
-    {
-        ue.dlHarq->RecordStallSubframe();
-        return std::nullopt;
-    }
-
     uint8_t mcs = 0;
     uint16_t dataReps = 1;
     if (isRetx)
     {
-        const auto& prev = ue.dlHarq->GetTxProcess(*harqId).lastGrant;
+        const auto& prev = ue.dlHarq->GetTxProcess(*retxProc).lastGrant;
         mcs = prev.mcs;
         dataReps = prev.dataRepetitions;
     }
@@ -346,7 +339,6 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     uint64_t pdschStart = mpdcchEnd + 2;
     uint64_t pdschEnd = pdschStart + dataReps - 1;
 
-    bool fbEnabled = ue.dlHarq->IsProcessFeedbackEnabled(*harqId);
     uint16_t pucchReps = (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1;
     uint64_t harqFbSf = pdschEnd + 4 + ue.kOffsetMs;
 
@@ -369,21 +361,7 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         return std::nullopt;
     }
 
-    // When HARQ feedback is enabled, ensure the UL PUCCH ACK window is free of same-direction UL
-    // collisions (TS 36.213 single-carrier UL) and HD-FDD DL/UL guard conflicts.
-    uint64_t uePucchStart = (harqFbSf > halfRttCeil) ? (harqFbSf - halfRttCeil) : 0;
-    uint64_t uePucchEnd =
-        (harqFbSf + pucchReps - 1 > halfRttFloor) ? (harqFbSf + pucchReps - 1 - halfRttFloor) : 0;
-    if (fbEnabled && !IsUeFreeForWindow(ue.rnti,
-                                        EmtcDirection::UPLINK,
-                                        ue.duplexMode,
-                                        uePucchStart,
-                                        uePucchEnd))
-    {
-        return std::nullopt;
-    }
-
-    // Find a free narrowband for MPDCCH and PDSCH.
+    // Find a free narrowband for MPDCCH and PDSCH before claiming an idle HARQ process.
     bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
     std::optional<uint8_t> chosenNb;
     uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
@@ -413,6 +391,46 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
 
     if (!chosenNb.has_value())
+    {
+        return std::nullopt;
+    }
+
+    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.dlHarq->PeekIdleProcess();
+    if (!harqId.has_value())
+    {
+        ue.dlHarq->RecordStallSubframe();
+        return std::nullopt;
+    }
+
+    bool fbEnabled = ue.dlHarq->IsProcessFeedbackEnabled(*harqId);
+
+    // When HARQ feedback is enabled, ensure the UL PUCCH ACK window is free of same-direction UL
+    // collisions (TS 36.213 single-carrier UL) and HD-FDD DL/UL guard conflicts.
+    uint64_t uePucchStart = (harqFbSf > halfRttCeil) ? (harqFbSf - halfRttCeil) : 0;
+    uint64_t uePucchEnd =
+        (harqFbSf + pucchReps - 1 > halfRttFloor) ? (harqFbSf + pucchReps - 1 - halfRttFloor) : 0;
+    if (fbEnabled && !IsUeFreeForWindow(ue.rnti,
+                                        EmtcDirection::UPLINK,
+                                        ue.duplexMode,
+                                        uePucchStart,
+                                        uePucchEnd))
+    {
+        if (isRetx)
+        {
+            return std::nullopt;
+        }
+        // Mixed DL Mode A/B fallback: when the UL PUCCH window is blocked (e.g., by pipelined
+        // UL Mode B PUSCHs), fall back to an idle feedback-disabled DL process requiring no PUCCH.
+        auto fallbackId = ue.dlHarq->PeekIdleProcessWithFeedbackDisabled();
+        if (!fallbackId.has_value())
+        {
+            return std::nullopt;
+        }
+        harqId = fallbackId;
+        fbEnabled = false;
+    }
+
+    if (!isRetx && !ue.dlHarq->AllocateSpecificIdleProcess(*harqId))
     {
         return std::nullopt;
     }
@@ -490,18 +508,11 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         return std::nullopt;
     }
 
-    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.ulHarq->AllocateIdleProcess();
-    if (!harqId.has_value())
-    {
-        ue.ulHarq->RecordStallSubframe();
-        return std::nullopt;
-    }
-
     uint8_t mcs = 0;
     uint16_t dataReps = 1;
     if (isRetx)
     {
-        const auto& prev = ue.ulHarq->GetTxProcess(*harqId).lastGrant;
+        const auto& prev = ue.ulHarq->GetTxProcess(*retxProc).lastGrant;
         mcs = prev.mcs;
         dataReps = prev.dataRepetitions;
     }
@@ -624,6 +635,13 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     if (!chosenUlNb.has_value())
     {
+        return std::nullopt;
+    }
+
+    std::optional<uint8_t> harqId = isRetx ? retxProc : ue.ulHarq->AllocateIdleProcess();
+    if (!harqId.has_value())
+    {
+        ue.ulHarq->RecordStallSubframe();
         return std::nullopt;
     }
 

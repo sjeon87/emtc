@@ -231,7 +231,8 @@ class EmtcEnbMac : public Object
                     Ptr<PacketBurst> burst,
                     double combinedSinrDb,
                     double bler,
-                    uint16_t repetitions);
+                    uint16_t repetitions,
+                    uint64_t logicalSubframe);
     void OnUlCtrlRx(Ptr<EmtcControlMessage> msg, double combinedSinrDb);
     void HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combinedSinrDb);
     void HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double combinedSinrDb);

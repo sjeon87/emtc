@@ -83,6 +83,7 @@ EmtcEnbPhy::DoDispose()
     m_ueUlHarqMap.clear();
     m_subframeCb.Nullify();
     m_ulDataRxCb.Nullify();
+    m_ulDataRxWithSfCb.Nullify();
     m_ulCtrlRxCb.Nullify();
     EmtcPhy::DoDispose();
 }
@@ -485,6 +486,14 @@ void
 EmtcEnbPhy::SetUlDataRxCallback(UlDataRxCallback cb)
 {
     m_ulDataRxCb = cb;
+    m_ulDataRxWithSfCb.Nullify();
+}
+
+void
+EmtcEnbPhy::SetUlDataRxWithSubframeCallback(UlDataRxWithSubframeCallback cb)
+{
+    m_ulDataRxWithSfCb = cb;
+    m_ulDataRxCb.Nullify();
 }
 
 void
@@ -616,6 +625,7 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
     acc.tbsBytes = params->tbsBytes;
     acc.numPrbs = static_cast<uint8_t>(params->activePrbs.size());
     acc.totalRepetitions = params->totalRepetitions;
+    acc.logicalSubframe = params->logicalSubframe;
     acc.ceMode = params->ceMode;
     acc.ueCategory = params->ueCategory;
     acc.subframeSinrs.push_back(effSinrLinear);
@@ -654,16 +664,19 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
         return;
     }
 
-    // UL PUSCH decoding (with HARQ soft-buffer combining if registered).
+    // UL PUSCH decoding (with HARQ soft-buffer combining only for eligible Mode A occasions).
     double bundleSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
     double totalCombinedSinr = bundleSinr;
     uint8_t retxCount = 0;
 
     auto harqIt = m_ueUlHarqMap.find(completed.rnti);
-    if (harqIt != m_ueUlHarqMap.end() && harqIt->second &&
-        completed.harqProcessId < harqIt->second->GetNumProcesses())
+    const bool useHarqSoftBuffer =
+        (harqIt != m_ueUlHarqMap.end() && harqIt->second &&
+         completed.harqProcessId < harqIt->second->GetNumProcesses() &&
+         harqIt->second->ShouldUseUlRxSoftBuffer(completed.harqProcessId,
+                                                 completed.logicalSubframe));
+    if (useHarqSoftBuffer)
     {
-        // Note: NDI tracking is coordinated via MAC; here soft-combine when retx reuses process.
         auto [comb, rc] = harqIt->second->UpdateRxSoftBuffer(completed.harqProcessId,
                                                              completed.ndi,
                                                              bundleSinr);
@@ -683,7 +696,7 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
     bool decodedOk = m_errorModel->IsDecodedSuccessfully(bler);
     double combinedSinrDb = EmtcCommon::LinearToDb(totalCombinedSinr);
 
-    if (decodedOk && harqIt != m_ueUlHarqMap.end() && harqIt->second)
+    if (decodedOk && useHarqSoftBuffer)
     {
         harqIt->second->ClearRxSoftBuffer(completed.harqProcessId);
     }
@@ -704,9 +717,20 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
         }
     }
 
-    if (!m_ulDataRxCb.IsNull())
+    const double singleBundleSinrDb = EmtcCommon::LinearToDb(bundleSinr);
+    if (!m_ulDataRxWithSfCb.IsNull())
     {
-        double singleBundleSinrDb = EmtcCommon::LinearToDb(bundleSinr);
+        m_ulDataRxWithSfCb(completed.rnti,
+                           completed.harqProcessId,
+                           decodedOk,
+                           decodedOk ? completed.packetBurst : nullptr,
+                           singleBundleSinrDb,
+                           bler,
+                           completed.totalRepetitions,
+                           completed.logicalSubframe);
+    }
+    else if (!m_ulDataRxCb.IsNull())
+    {
         m_ulDataRxCb(completed.rnti,
                      completed.harqProcessId,
                      decodedOk,
