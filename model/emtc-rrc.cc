@@ -445,15 +445,8 @@ EmtcUeRrc::ConnectDirectly(uint16_t rnti,
                            EmtcCeLevel ceLevel,
                            Ptr<EmtcEnbMac> enbMac)
 {
+    ReleaseRrcConnection();
     m_rnti = rnti;
-    if (m_dlRlc)
-    {
-        m_dlRlc->ResetForRrcRelease(false);
-    }
-    if (m_ulRlc)
-    {
-        m_ulRlc->ResetForRrcRelease(true);
-    }
     if (m_dlHarq && enbMac)
     {
         EmtcDuplexMode duplex = m_phy ? m_phy->GetDuplexMode() : EmtcDuplexMode::HD_FDD;
@@ -467,6 +460,10 @@ EmtcUeRrc::ConnectDirectly(uint16_t rnti,
     if (m_mac)
     {
         m_mac->SetConnected(rnti, ceMode, ceLevel);
+    }
+    else if (m_phy)
+    {
+        m_phy->SetRnti(rnti);
     }
     if (m_powerModel)
     {
@@ -484,17 +481,10 @@ EmtcUeRrc::StartRandomAccessConnection(Ptr<EmtcEnbMac> enbMac,
     {
         return;
     }
+    ReleaseRrcConnection();
     if (m_powerModel)
     {
         m_powerModel->WakeUpForMoData();
-    }
-    if (m_dlRlc)
-    {
-        m_dlRlc->ResetForRrcRelease(false);
-    }
-    if (m_ulRlc)
-    {
-        m_ulRlc->ResetForRrcRelease(true);
     }
     TransitionRrcState(EmtcRrcState::RRC_CONNECTING);
     if (m_mac)
@@ -730,6 +720,10 @@ EmtcUeRrc::ReleaseRrcConnection()
     if (m_ulRlc)
     {
         m_ulRlc->ResetForRrcRelease(true);
+    }
+    if (m_dlHarq)
+    {
+        m_dlHarq->ClearAllRxSoftBuffers();
     }
     if (m_mac)
     {

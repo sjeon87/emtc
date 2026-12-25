@@ -243,7 +243,8 @@ class EmtcUeRrc : public Object
      */
     void OnT318Expiry();
     /**
-     * @brief Release local RRC/MAC/PHY connection resources and C-RNTI (TS 36.331 Sec. 5.3.8).
+     * @brief Release local RRC/MAC/PHY/RLC/HARQ connection resources and C-RNTI
+     *        (3GPP TS 36.331 Sec. 5.3.8.3 / TS 36.321 Sec. 5.9).
      */
     void ReleaseRrcConnection();
     /**

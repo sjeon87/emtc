@@ -910,6 +910,7 @@ EmtcUeMac::DoDispose()
     m_contentionTimeoutEvent.Cancel();
     m_rachRetryEvent.Cancel();
     m_bsrEvent.Cancel();
+    CancelPendingTaCommands();
     m_phy = nullptr;
     m_dlRlc = nullptr;
     m_ulRlc = nullptr;
@@ -964,6 +965,9 @@ EmtcUeMac::SetImsi(uint64_t imsi)
 void
 EmtcUeMac::SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel)
 {
+    m_rarTimeoutEvent.Cancel();
+    m_contentionTimeoutEvent.Cancel();
+    m_rachRetryEvent.Cancel();
     m_rnti = rnti;
     m_ceMode = ceMode;
     m_ceLevel = ceLevel;
@@ -991,8 +995,13 @@ EmtcUeMac::ReleaseConnection()
     m_contentionTimeoutEvent.Cancel();
     m_rachRetryEvent.Cancel();
     m_bsrEvent.Cancel();
+    CancelPendingTaCommands();
     m_activeDlGrants.clear();
     m_ulHarqBuffers.clear();
+    if (m_dlHarq)
+    {
+        m_dlHarq->ClearAllRxSoftBuffers();
+    }
     m_rnti = 0;
     m_tempCRnti = 0;
     m_rachState = RachState::IDLE;
@@ -1011,7 +1020,7 @@ EmtcUeMac::StartRandomAccess(std::optional<EmtcCeLevel> forcedCeLevel)
         return;
     }
 
-    m_activeDlGrants.clear();
+    ReleaseConnection();
     m_rachStartTime = Simulator::Now();
     m_procedureRachAttempts = 0;
     m_attemptsAtCurrentCe = 0;
@@ -1136,6 +1145,16 @@ EmtcUeMac::OnContentionResolutionTimeout()
     {
         return;
     }
+    // 3GPP TS 36.321 Sec. 5.1.5: discard TC-RNTI and flush Msg4 DL HARQ soft buffer.
+    if (m_dlHarq)
+    {
+        m_dlHarq->ClearAllRxSoftBuffers();
+    }
+    m_tempCRnti = 0;
+    if (m_phy)
+    {
+        m_phy->SetRnti(0);
+    }
     m_rachState = RachState::WAIT_RAR;
     OnRarWindowTimeout();
 }
@@ -1199,13 +1218,30 @@ EmtcUeMac::SendPeriodicBsrAndCqi()
 }
 
 void
-EmtcUeMac::ApplyDeferredTaCommand(double taAdjustmentUs)
+EmtcUeMac::CancelPendingTaCommands()
 {
-    if (m_phy)
+    if (m_pendingTaEvents.empty())
     {
-        m_phy->ApplyClosedLoopTaAdjustment(taAdjustmentUs);
-        ++m_appliedTaCommands;
+        return;
     }
+    std::map<uint64_t, EventId> pending;
+    pending.swap(m_pendingTaEvents);
+    for (auto& kv : pending)
+    {
+        kv.second.Cancel();
+    }
+}
+
+void
+EmtcUeMac::ApplyDeferredTaCommand(uint64_t seq, uint16_t expectedRnti, double taAdjustmentUs)
+{
+    m_pendingTaEvents.erase(seq);
+    if (!m_phy || m_rachState != RachState::CONNECTED || m_rnti == 0 || m_rnti != expectedRnti)
+    {
+        return;
+    }
+    m_phy->ApplyClosedLoopTaAdjustment(taAdjustmentUs);
+    ++m_appliedTaCommands;
 }
 
 void
@@ -1267,8 +1303,8 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
     }
     case EmtcControlMessage::MessageType::MPDCCH_DL_DCI: {
         auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
-        if (dci && !dci->grant.isRar && !dci->grant.isMsg4 && m_rnti != 0 &&
-            dci->grant.rnti == m_rnti)
+        if (dci && !dci->grant.isRar && !dci->grant.isMsg4 &&
+            m_rachState == RachState::CONNECTED && m_rnti != 0 && dci->grant.rnti == m_rnti)
         {
             m_activeDlGrants[dci->grant.harqProcessId] = dci->grant;
         }
@@ -1276,7 +1312,8 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
     }
     case EmtcControlMessage::MessageType::MPDCCH_UL_DCI: {
         auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
-        if (!dci || dci->grant.rnti != m_rnti)
+        if (!dci || m_rachState != RachState::CONNECTED || m_rnti == 0 ||
+            dci->grant.rnti != m_rnti)
         {
             return;
         }
@@ -1399,14 +1436,17 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
     }
     case EmtcControlMessage::MessageType::TA_COMMAND: {
         auto ta = DynamicCast<EmtcTaCommandMessage>(msg);
-        if (ta && ta->rnti == m_rnti)
+        if (ta && m_rachState == RachState::CONNECTED && m_rnti != 0 && ta->rnti == m_rnti)
         {
             uint64_t nowSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
             uint64_t delaySf = (ta->activationAbsSf > nowSf) ? (ta->activationAbsSf - nowSf) : 0;
-            Simulator::Schedule(MilliSeconds(delaySf),
-                                &EmtcUeMac::ApplyDeferredTaCommand,
-                                this,
-                                ta->taAdjustmentUs);
+            const uint64_t seq = ++m_nextTaEventSeq;
+            m_pendingTaEvents[seq] = Simulator::Schedule(MilliSeconds(delaySf),
+                                                         &EmtcUeMac::ApplyDeferredTaCommand,
+                                                         this,
+                                                         seq,
+                                                         m_rnti,
+                                                         ta->taAdjustmentUs);
         }
         break;
     }
