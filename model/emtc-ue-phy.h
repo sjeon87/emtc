@@ -200,7 +200,7 @@ class EmtcUePhy : public EmtcPhy
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
         std::vector<double> subframeSinrs;
-        std::vector<double> rxPowerDbmSamples;
+        std::vector<double> rsrpDbmSamples;
         Ptr<PacketBurst> packetBurst;
         std::list<Ptr<EmtcControlMessage>> ctrlMsgs;
     };

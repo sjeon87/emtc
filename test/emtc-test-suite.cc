@@ -4804,6 +4804,1932 @@ class EmtcUlGrantMpdcchNarrowbandTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.214 Sec. 5.1.1 per-RE RSRP measurement (fixing +18.6..24.6 dB wideband
+ *        summation error and CE0-CE3 selection distortion) and 3GPP TS 36.104 eNB total carrier
+ *        TX power budget enforcement across DL channels, LTE bandwidths, and simultaneous NBs.
+ */
+class EmtcRsrpPerReAndEnbTxPowerBudgetTestCase : public TestCase
+{
+  public:
+    EmtcRsrpPerReAndEnbTxPowerBudgetTestCase()
+        : TestCase("eMTC per-RE RSRP (TS 36.214 Sec. 5.1.1) and eNB carrier TX power budget (TS 36.104)")
+    {
+    }
+
+  private:
+    static constexpr double kDlFreqHz = 1.8e9;           ///< Downlink carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9;          ///< Uplink carrier frequency (Hz)
+    static constexpr uint16_t kCellId = 1;               ///< Serving cell ID
+    static constexpr uint16_t kSubcarriersPerPrb = 12;   ///< LTE subcarriers per PRB
+
+    /**
+     * @brief Captured raw spectrum transmission from SpectrumChannel::TxSigParams.
+     */
+    struct CapturedTxPsd
+    {
+        Time txTime;                                             ///< Transmission start time
+        EmtcSignalType signalType{EmtcSignalType::DL_PDSCH};     ///< Physical channel type
+        uint16_t rnti{0};                                        ///< Target/source RNTI
+        uint64_t imsi{0};                                        ///< Optional UE IMSI
+        uint8_t narrowbandIndex{0};                              ///< Active narrowband index
+        uint16_t repetitionIndex{0};                             ///< 0-based repetition index
+        uint16_t totalRepetitions{1};                            ///< Total repetitions
+        std::vector<uint16_t> activePrbs;                        ///< Active PRB indices
+        std::vector<double> psdValues;                           ///< Raw TX PSD per PRB (W/Hz)
+        double totalTxWatts{0.0};                                ///< Integrated TX power (W)
+        double totalTxDbm{-200.0};                               ///< Integrated TX power (dBm)
+        std::list<Ptr<EmtcControlMessage>> ctrlMsgs;             ///< Control messages carried
+    };
+
+    /**
+     * @brief Captured DL control callback event from EmtcUePhy::SetDlCtrlRxCallback.
+     */
+    struct CapturedDlCtrl
+    {
+        Time rxTime;                                             ///< Reception completion time
+        EmtcControlMessage::MessageType msgType{
+            EmtcControlMessage::MessageType::SIB1_BR};           ///< Control message type
+        double rsrpDbm{-200.0};                                  ///< Reported DL RSRP (dBm)
+        double sinrDb{-200.0};                                   ///< Reported DL SINR (dB)
+    };
+
+    /**
+     * @brief Extract raw PSD, integrated TX power, and metadata from a SpectrumChannel TX trace.
+     *
+     * @param baseParams SpectrumSignalParameters passed by SpectrumChannel::TxSigParams.
+     * @return Populated CapturedTxPsd record.
+     */
+    static CapturedTxPsd CaptureTxParams(Ptr<SpectrumSignalParameters> baseParams)
+    {
+        CapturedTxPsd rec;
+        rec.txTime = Simulator::Now();
+        auto params = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!params)
+        {
+            return rec;
+        }
+        rec.signalType = params->signalType;
+        rec.rnti = params->rnti;
+        rec.imsi = params->imsi;
+        rec.narrowbandIndex = params->narrowbandIndex;
+        rec.repetitionIndex = params->repetitionIndex;
+        rec.totalRepetitions = params->totalRepetitions;
+        rec.activePrbs = params->activePrbs;
+        rec.ctrlMsgs = params->ctrlMsgList;
+        if (params->psd)
+        {
+            const std::size_t n = params->psd->GetValuesN();
+            rec.psdValues.resize(n, 0.0);
+            double sumW = 0.0;
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                const double val = (*params->psd)[i];
+                rec.psdValues[i] = val;
+                sumW += val * EMTC_PRB_BANDWIDTH_HZ;
+            }
+            rec.totalTxWatts = sumW;
+            rec.totalTxDbm = EmtcCommon::WattsToDbm(sumW);
+        }
+        return rec;
+    }
+
+    /**
+     * @brief Trace sink bridging SpectrumChannel::TxSigParams into a vector of CapturedTxPsd.
+     *
+     * @param out Destination capture vector.
+     * @param baseParams Transmitted signal parameters.
+     */
+    static void OnChannelTxSigParams(std::vector<CapturedTxPsd>* out,
+                                     Ptr<SpectrumSignalParameters> baseParams)
+    {
+        if (!out || !baseParams)
+        {
+            return;
+        }
+        if (DynamicCast<EmtcSpectrumSignalParameters>(baseParams))
+        {
+            out->push_back(CaptureTxParams(baseParams));
+        }
+    }
+
+    /**
+     * @brief Assert per-PRB PSD density, zero out-of-allocation leakage, and integrated TX power.
+     *
+     * @param tx Captured transmission record.
+     * @param systemPrbs System carrier bandwidth in PRBs.
+     * @param expectedPsdWPerHz Expected PSD on every active PRB (W/Hz).
+     * @param expectedTotalDbm Expected integrated TX power across the carrier (dBm).
+     * @param label Descriptive assertion label.
+     */
+    void AssertTxPsdAndPower(const CapturedTxPsd& tx,
+                             uint16_t systemPrbs,
+                             double expectedPsdWPerHz,
+                             double expectedTotalDbm,
+                             const std::string& label)
+    {
+        NS_TEST_EXPECT_MSG_EQ(tx.psdValues.size(),
+                              static_cast<std::size_t>(systemPrbs),
+                              label << ": TX PSD length must equal systemPrbs");
+        NS_TEST_EXPECT_MSG_EQ_TOL(tx.totalTxDbm,
+                                  expectedTotalDbm,
+                                  1e-3,
+                                  label << ": integrated TX power (dBm) mismatch");
+
+        const std::set<uint16_t> activeSet(tx.activePrbs.begin(), tx.activePrbs.end());
+        if (tx.psdValues.size() == static_cast<std::size_t>(systemPrbs))
+        {
+            for (uint16_t prb = 0; prb < systemPrbs; ++prb)
+            {
+                if (activeSet.count(prb) > 0)
+                {
+                    NS_TEST_EXPECT_MSG_EQ_TOL(tx.psdValues[prb],
+                                              expectedPsdWPerHz,
+                                              expectedPsdWPerHz * 1e-5,
+                                              label << ": active PRB " << prb
+                                                    << " PSD density mismatch");
+                }
+                else
+                {
+                    NS_TEST_EXPECT_MSG_EQ(tx.psdValues[prb],
+                                          0.0,
+                                          label << ": inactive PRB " << prb
+                                                << " must have zero PSD");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Verify 3GPP TS 36.214 Sec. 5.1.1 per-RE RSRP in isolation using direct known-PSD
+     *        injection across 1, 6, and 24 PRBs, multi-rep bundles, non-uniform PSD, and extra loss.
+     */
+    void VerifyPerReRsrpIsolationAndBwInvariance()
+    {
+        constexpr uint16_t kSystemPrbs = 25;
+        constexpr uint16_t kRnti = 7;
+        constexpr double kLossDb = 100.0;
+        constexpr double kPerReTxDbm = 10.0;
+        constexpr double kExpectedRsrpDbm = kPerReTxDbm - kLossDb; // -90.0 dBm
+
+        std::vector<CapturedDlCtrl> dlCtrls;
+        std::array<double, 7> sampledLastRsrp{};
+        sampledLastRsrp.fill(-200.0);
+
+        /**
+         * @brief Isolated UE PHY test rig with direct PSD injection and RAII teardown.
+         */
+        struct IsolationRig
+        {
+            Ptr<Node> enbNode;                   ///< Transmitter node
+            Ptr<Node> ueNode;                    ///< UE receiver node
+            Ptr<MultiModelSpectrumChannel> dlCh; ///< Downlink spectrum channel
+            Ptr<MultiModelSpectrumChannel> ulCh; ///< Uplink spectrum channel
+            Ptr<MatrixPropagationLossModel> dlLoss; ///< Deterministic DL pathloss model
+            Ptr<EmtcSpectrumPhy> enbDlSpec;      ///< TX SpectrumPhy on DL channel
+            Ptr<EmtcSpectrumPhy> ueDlSpec;       ///< UE DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ueUlSpec;       ///< UE UL SpectrumPhy
+            Ptr<EmtcUePhy> uePhy;                ///< UE PHY under test
+
+            /**
+             * @brief Construct the isolated UE PHY rig.
+             *
+             * @param ctrlOut Capture vector for DlCtrlRxCallback events.
+             * @param lossDb Deterministic DL/UL channel pathloss in dB.
+             */
+            IsolationRig(std::vector<CapturedDlCtrl>* ctrlOut, double lossDb)
+            {
+                enbNode = CreateObject<Node>();
+                ueNode = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNode);
+                mob.Install(ueNode);
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+                dlCh = CreateObject<MultiModelSpectrumChannel>();
+                dlLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(lossDb);
+                dlLoss->SetLoss(enbMob, ueMob, lossDb, true);
+                dlCh->AddPropagationLossModel(dlLoss);
+
+                ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(lossDb);
+                ulLoss->SetLoss(enbMob, ueMob, lossDb, true);
+                ulCh->AddPropagationLossModel(ulLoss);
+
+                auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    return spec;
+                };
+
+                enbDlSpec = makeSpec(enbMob, dlCh);
+                enbDlSpec->ConfigureSpectrum(kDlFreqHz, kSystemPrbs, 5.0);
+                ueDlSpec = makeSpec(ueMob, dlCh);
+                ueUlSpec = makeSpec(ueMob, ulCh);
+
+                uePhy = CreateObject<EmtcUePhy>();
+                uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+                uePhy->SetCellId(kCellId);
+                uePhy->SetImsi(1);
+                uePhy->SetRnti(kRnti);
+                uePhy->SetUeCategory(EmtcUeCategory::CAT_M2);
+                uePhy->SetDuplexMode(EmtcDuplexMode::FD_FDD);
+                uePhy->SetTxPowerDbm(23.0);
+                uePhy->SetNoiseFigureDb(7.0);
+                uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                uePhy->SetServingEnbMobility(enbMob);
+                uePhy->GetErrorModel()->AssignStreams(700);
+                uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedDlCtrl>* out,
+                        Ptr<EmtcControlMessage> msg,
+                        double rsrpDbm,
+                        double sinrDb) {
+                        if (out && msg)
+                        {
+                            out->push_back(
+                                CapturedDlCtrl{Simulator::Now(), msg->GetMessageType(), rsrpDbm, sinrDb});
+                        }
+                    },
+                    ctrlOut));
+
+                dlCh->AddRx(ueDlSpec);
+                uePhy->Initialize();
+            }
+
+            ~IsolationRig()
+            {
+                if (uePhy)
+                {
+                    uePhy->Dispose();
+                    uePhy = nullptr;
+                }
+                for (auto* obj : {static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                  static_cast<Object*>(PeekPointer(ueDlSpec)),
+                                  static_cast<Object*>(PeekPointer(ueUlSpec)),
+                                  static_cast<Object*>(PeekPointer(dlCh)),
+                                  static_cast<Object*>(PeekPointer(ulCh))})
+                {
+                    if (obj)
+                    {
+                        obj->Dispose();
+                    }
+                }
+                enbDlSpec = nullptr;
+                ueDlSpec = nullptr;
+                ueUlSpec = nullptr;
+                dlLoss = nullptr;
+                dlCh = nullptr;
+                ulCh = nullptr;
+                enbNode = nullptr;
+                ueNode = nullptr;
+                Simulator::Destroy();
+            }
+
+            IsolationRig(const IsolationRig&) = delete;
+            IsolationRig& operator=(const IsolationRig&) = delete;
+        };
+
+        IsolationRig rig(&dlCtrls, kLossDb);
+
+        auto makeSignal = [&](EmtcSignalType type,
+                              const std::vector<uint16_t>& prbs,
+                              const std::vector<double>& perReTxDbmPerPrb,
+                              uint64_t logicalSf,
+                              uint16_t repIdx,
+                              uint16_t totalReps,
+                              Ptr<EmtcControlMessage> ctrlMsg) {
+            Ptr<SpectrumModel> model =
+                EmtcSpectrumValueHelper::GetSpectrumModel(kDlFreqHz, kSystemPrbs);
+            Ptr<SpectrumValue> psd = Create<SpectrumValue>(model);
+            for (std::size_t i = 0; i < prbs.size(); ++i)
+            {
+                const double reDbm = perReTxDbmPerPrb[i];
+                (*psd)[prbs[i]] = EmtcCommon::DbmToWatts(reDbm) / EMTC_SUBCARRIER_SPACING_HZ;
+            }
+
+            auto sig = Create<EmtcSpectrumSignalParameters>();
+            sig->signalType = type;
+            sig->cellId = kCellId;
+            sig->rnti = (type == EmtcSignalType::DL_BROADCAST) ? 0 : kRnti;
+            sig->narrowbandIndex = 0;
+            sig->activePrbs = prbs;
+            sig->harqProcessId = 0;
+            sig->ndi = true;
+            sig->mcs = 0;
+            sig->tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                    static_cast<uint8_t>(prbs.size()),
+                                                    (prbs.size() > 6) ? EmtcUeCategory::CAT_M2
+                                                                      : EmtcUeCategory::CAT_M1,
+                                                    EmtcCeMode::CE_MODE_A,
+                                                    EmtcDirection::DOWNLINK);
+            sig->repetitionIndex = repIdx;
+            sig->totalRepetitions = totalReps;
+            sig->ceMode = EmtcCeMode::CE_MODE_A;
+            sig->ueCategory =
+                (prbs.size() > 6) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1;
+            sig->logicalSubframe = logicalSf;
+            sig->duration = MilliSeconds(EMTC_TTI_MS);
+            sig->psd = psd;
+            if (ctrlMsg)
+            {
+                sig->ctrlMsgList.push_back(ctrlMsg);
+            }
+            return sig;
+        };
+
+        const std::vector<uint16_t> prbs6 = EmtcCommon::GetAllocatedPrbs(0, 1, 6, kSystemPrbs);
+        const std::vector<uint16_t> prbs24 = EmtcCommon::GetAllocatedPrbs(0, 4, 24, kSystemPrbs);
+        const std::vector<uint16_t> prbs1 = EmtcCommon::GetAllocatedPrbs(0, 1, 1, kSystemPrbs);
+
+        // Stage 0 (t=10 ms): 6-PRB (72 REs) DL_BROADCAST -> per-RE RSRP = -90.0 dBm
+        // (old wideband bug inflated this by +10*log10(72) = +18.57 dB to -71.43 dBm).
+        Simulator::Schedule(MilliSeconds(10), [&, prbs6]() {
+            auto sib1 = Create<EmtcSib1BrMessage>();
+            sib1->cellId = kCellId;
+            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_BROADCAST,
+                                              prbs6,
+                                              std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                              10,
+                                              0,
+                                              1,
+                                              sib1));
+        });
+        Simulator::Schedule(MilliSeconds(12), [&]() {
+            sampledLastRsrp[0] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 1 (t=20 ms): 24-PRB (288 REs, Cat-M2) DL_PDSCH R=1 -> per-RE RSRP = -90.0 dBm
+        // (old wideband bug inflated this by +10*log10(288) = +24.59 dB to -65.41 dBm).
+        Simulator::Schedule(MilliSeconds(20), [&, prbs24]() {
+            auto ta = Create<EmtcTaCommandMessage>();
+            ta->rnti = kRnti;
+            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
+                                              prbs24,
+                                              std::vector<double>(prbs24.size(), kPerReTxDbm),
+                                              20,
+                                              0,
+                                              1,
+                                              ta));
+        });
+        Simulator::Schedule(MilliSeconds(22), [&]() {
+            sampledLastRsrp[1] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 2 (t=30 ms): 1-PRB (12 REs) DL_PDSCH R=1 -> per-RE RSRP = -90.0 dBm
+        // (old wideband bug inflated this by +10*log10(12) = +10.79 dB to -79.21 dBm).
+        Simulator::Schedule(MilliSeconds(30), [&, prbs1]() {
+            auto ta = Create<EmtcTaCommandMessage>();
+            ta->rnti = kRnti;
+            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
+                                              prbs1,
+                                              std::vector<double>(prbs1.size(), kPerReTxDbm),
+                                              30,
+                                              0,
+                                              1,
+                                              ta));
+        });
+        Simulator::Schedule(MilliSeconds(32), [&]() {
+            sampledLastRsrp[2] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 3 (t=40..43 ms): 6-PRB DL_MPDCCH R=4 -> avgRsrpDbm in DlCtrlRxCb = -90.0 dBm.
+        for (uint16_t r = 0; r < 4; ++r)
+        {
+            Simulator::Schedule(MilliSeconds(40 + r), [&, prbs6, r]() {
+                Ptr<EmtcControlMessage> msg;
+                if (r == 3)
+                {
+                    auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                    dci->grant.rnti = kRnti;
+                    msg = dci;
+                }
+                rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_MPDCCH,
+                                                  prbs6,
+                                                  std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                                  40,
+                                                  r,
+                                                  4,
+                                                  msg));
+            });
+        }
+        Simulator::Schedule(MilliSeconds(46), [&]() {
+            sampledLastRsrp[3] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 4 (t=50..53 ms): 24-PRB Cat-M2 DL_PDSCH R=4 -> avgRsrpDbm in DlCtrlRxCb = -90.0 dBm.
+        for (uint16_t r = 0; r < 4; ++r)
+        {
+            Simulator::Schedule(MilliSeconds(50 + r), [&, prbs24, r]() {
+                Ptr<EmtcControlMessage> msg;
+                if (r == 3)
+                {
+                    auto ta = Create<EmtcTaCommandMessage>();
+                    ta->rnti = kRnti;
+                    msg = ta;
+                }
+                rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_PDSCH,
+                                                  prbs24,
+                                                  std::vector<double>(prbs24.size(), kPerReTxDbm),
+                                                  50,
+                                                  r,
+                                                  4,
+                                                  msg));
+            });
+        }
+        Simulator::Schedule(MilliSeconds(56), [&]() {
+            sampledLastRsrp[4] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 5 (t=60 ms): Frequency-selective 6-PRB PSD (3 PRBs @ +10 dBm/RE, 3 PRBs @ 0 dBm/RE).
+        // TS 36.214 Sec. 5.1.1 linear average = 0.5*(10 mW + 1 mW) = 5.5 mW (+7.4036 dBm) -> -92.5964 dBm.
+        const double expectedLinearAvgRsrpDbm =
+            EmtcCommon::WattsToDbm(0.5 * (EmtcCommon::DbmToWatts(10.0) + EmtcCommon::DbmToWatts(0.0))) -
+            kLossDb;
+        Simulator::Schedule(MilliSeconds(60), [&, prbs6]() {
+            auto sib1 = Create<EmtcSib1BrMessage>();
+            sib1->cellId = kCellId;
+            const std::vector<double> selectiveReDbm = {10.0, 10.0, 10.0, 0.0, 0.0, 0.0};
+            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_BROADCAST,
+                                              prbs6,
+                                              selectiveReDbm,
+                                              60,
+                                              0,
+                                              1,
+                                              sib1));
+        });
+        Simulator::Schedule(MilliSeconds(62), [&]() {
+            sampledLastRsrp[5] = rig.uePhy->GetLastRsrpDbm();
+        });
+
+        // Stage 6 (t=70 ms): ExtraRxLossDb = 20 dB on 6-PRB DL_BROADCAST -> RSRP = -110.0 dBm.
+        Simulator::Schedule(MilliSeconds(69), [&]() { rig.ueDlSpec->SetExtraRxLossDb(20.0); });
+        Simulator::Schedule(MilliSeconds(70), [&, prbs6]() {
+            auto sib1 = Create<EmtcSib1BrMessage>();
+            sib1->cellId = kCellId;
+            rig.enbDlSpec->StartTx(makeSignal(EmtcSignalType::DL_BROADCAST,
+                                              prbs6,
+                                              std::vector<double>(prbs6.size(), kPerReTxDbm),
+                                              70,
+                                              0,
+                                              1,
+                                              sib1));
+        });
+        Simulator::Schedule(MilliSeconds(72), [&]() {
+            sampledLastRsrp[6] = rig.uePhy->GetLastRsrpDbm();
+            rig.ueDlSpec->SetExtraRxLossDb(0.0);
+        });
+
+        Simulator::Stop(MilliSeconds(80));
+        Simulator::Run();
+
+        const std::array<double, 7> expectedRsrps = {
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            kExpectedRsrpDbm,
+            expectedLinearAvgRsrpDbm,
+            kExpectedRsrpDbm - 20.0,
+        };
+        const std::array<const char*, 7> stageNames = {
+            "1a: 6-PRB (72 RE) DL_BROADCAST per-RE RSRP",
+            "1b: 24-PRB (288 RE) Cat-M2 DL_PDSCH R=1 per-RE RSRP",
+            "1c: 1-PRB (12 RE) DL_PDSCH R=1 per-RE RSRP",
+            "1d: 6-PRB DL_MPDCCH R=4 per-RE RSRP",
+            "1e: 24-PRB Cat-M2 DL_PDSCH R=4 per-RE RSRP",
+            "1f: Non-uniform 6-PRB linear-averaged per-RE RSRP",
+            "1g: 6-PRB DL_BROADCAST with +20 dB ExtraRxLossDb",
+        };
+
+        for (std::size_t i = 0; i < expectedRsrps.size(); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(sampledLastRsrp[i],
+                                      expectedRsrps[i],
+                                      1e-3,
+                                      stageNames[i] << " (GetLastRsrpDbm)");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
+                              7u,
+                              "All 7 isolated DL control/broadcast stages must deliver DlCtrlRxCb");
+        if (dlCtrls.size() == 7u)
+        {
+            for (std::size_t i = 0; i < 7u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(dlCtrls[i].rsrpDbm,
+                                          expectedRsrps[i],
+                                          1e-3,
+                                          stageNames[i] << " (DlCtrlRxCallback rsrpDbm)");
+            }
+        }
+    }
+
+    /**
+     * @brief Verify 3GPP TS 36.104 eNB total carrier TX power budget across DL_BROADCAST,
+     *        DL_MPDCCH, DL_PDSCH, and DL control, across all LTE bandwidths (6..100 PRBs),
+     *        with combined eNB->UE per-RE RSRP invariance and UE UL Power Class 3 preservation.
+     */
+    void VerifyEnbTxPowerBudgetPerChannelAndBandwidth()
+    {
+        constexpr double kEnbTxDbm = 43.0;
+        constexpr double kUeTxDbm = 23.0;
+        constexpr double kLossDb = 115.0;
+        constexpr uint16_t kRnti = 11;
+
+        /**
+         * @brief Deterministic eNB-UE PHY loopback rig capturing raw TX PSDs with RAII teardown.
+         */
+        struct EnbUePhyRig
+        {
+            uint16_t systemPrbs{25};                                 ///< Carrier bandwidth (PRBs)
+            Ptr<Node> enbNode;                                       ///< eNB node
+            Ptr<Node> ueNode;                                        ///< UE node
+            Ptr<MultiModelSpectrumChannel> dlCh;                     ///< Downlink spectrum channel
+            Ptr<MultiModelSpectrumChannel> ulCh;                     ///< Uplink spectrum channel
+            Ptr<EmtcSpectrumPhy> enbDlSpec;                          ///< eNB DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> enbUlSpec;                          ///< eNB UL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ueDlSpec;                           ///< UE DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ueUlSpec;                           ///< UE UL SpectrumPhy
+            Ptr<EmtcEnbPhy> enbPhy;                                  ///< eNB PHY under test
+            Ptr<EmtcUePhy> uePhy;                                    ///< UE PHY under test
+            Callback<void, Ptr<SpectrumSignalParameters>> dlTraceCb; ///< DL TxSigParams callback
+            Callback<void, Ptr<SpectrumSignalParameters>> ulTraceCb; ///< UL TxSigParams callback
+
+            /**
+             * @brief Construct an eNB-UE PHY pair for a given LTE carrier bandwidth.
+             *
+             * @param prbs LTE carrier bandwidth in PRBs.
+             * @param enbTxDbm Rated eNB carrier TX power in dBm.
+             * @param ueTxDbm Rated UE TX power in dBm.
+             * @param lossDb Deterministic channel pathloss in dB.
+             * @param dlTxOut Capture vector for DL TX PSD records.
+             * @param ulTxOut Capture vector for UL TX PSD records.
+             * @param dlCtrlOut Optional capture vector for UE DL control callbacks.
+             */
+            EnbUePhyRig(uint16_t prbs,
+                        double enbTxDbm,
+                        double ueTxDbm,
+                        double lossDb,
+                        std::vector<CapturedTxPsd>* dlTxOut,
+                        std::vector<CapturedTxPsd>* ulTxOut,
+                        std::vector<CapturedDlCtrl>* dlCtrlOut)
+                : systemPrbs(prbs)
+            {
+                enbNode = CreateObject<Node>();
+                ueNode = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNode);
+                mob.Install(ueNode);
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+                auto makeCh = [enbMob, ueMob, lossDb]() {
+                    auto ch = CreateObject<MultiModelSpectrumChannel>();
+                    auto loss = CreateObject<MatrixPropagationLossModel>();
+                    loss->SetDefaultLoss(lossDb);
+                    loss->SetLoss(enbMob, ueMob, lossDb, true);
+                    ch->AddPropagationLossModel(loss);
+                    return ch;
+                };
+                dlCh = makeCh();
+                ulCh = makeCh();
+
+                dlTraceCb = MakeBoundCallback(&EmtcRsrpPerReAndEnbTxPowerBudgetTestCase::OnChannelTxSigParams,
+                                              dlTxOut);
+                ulTraceCb = MakeBoundCallback(&EmtcRsrpPerReAndEnbTxPowerBudgetTestCase::OnChannelTxSigParams,
+                                              ulTxOut);
+                dlCh->TraceConnectWithoutContext("TxSigParams", dlTraceCb);
+                ulCh->TraceConnectWithoutContext("TxSigParams", ulTraceCb);
+
+                auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    return spec;
+                };
+
+                enbDlSpec = makeSpec(enbMob, dlCh);
+                enbUlSpec = makeSpec(enbMob, ulCh);
+                ueDlSpec = makeSpec(ueMob, dlCh);
+                ueUlSpec = makeSpec(ueMob, ulCh);
+
+                enbPhy = CreateObject<EmtcEnbPhy>();
+                enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+                enbPhy->SetCellId(kCellId);
+                enbPhy->SetTxPowerDbm(enbTxDbm);
+                enbPhy->SetNoiseFigureDb(5.0);
+                enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, systemPrbs);
+                enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+                enbPhy->GetErrorModel()->AssignStreams(710);
+
+                uePhy = CreateObject<EmtcUePhy>();
+                uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+                uePhy->SetCellId(kCellId);
+                uePhy->SetImsi(1);
+                uePhy->SetRnti(kRnti);
+                uePhy->SetUeCategory(EmtcUeCategory::CAT_M2);
+                uePhy->SetDuplexMode(EmtcDuplexMode::FD_FDD);
+                uePhy->SetTxPowerDbm(ueTxDbm);
+                uePhy->SetNoiseFigureDb(7.0);
+                uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, systemPrbs);
+                uePhy->SetServingEnbMobility(enbMob);
+                uePhy->GetErrorModel()->AssignStreams(720);
+                if (dlCtrlOut)
+                {
+                    uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                        +[](std::vector<CapturedDlCtrl>* out,
+                            Ptr<EmtcControlMessage> msg,
+                            double rsrpDbm,
+                            double sinrDb) {
+                            if (out && msg)
+                            {
+                                out->push_back(CapturedDlCtrl{Simulator::Now(),
+                                                              msg->GetMessageType(),
+                                                              rsrpDbm,
+                                                              sinrDb});
+                            }
+                        },
+                        dlCtrlOut));
+                }
+
+                dlCh->AddRx(ueDlSpec);
+                ulCh->AddRx(enbUlSpec);
+
+                enbPhy->Initialize();
+                uePhy->Initialize();
+            }
+
+            ~EnbUePhyRig()
+            {
+                if (dlCh && !dlTraceCb.IsNull())
+                {
+                    dlCh->TraceDisconnectWithoutContext("TxSigParams", dlTraceCb);
+                }
+                if (ulCh && !ulTraceCb.IsNull())
+                {
+                    ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTraceCb);
+                }
+                for (auto* obj : {static_cast<Object*>(PeekPointer(uePhy)),
+                                  static_cast<Object*>(PeekPointer(enbPhy)),
+                                  static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                  static_cast<Object*>(PeekPointer(enbUlSpec)),
+                                  static_cast<Object*>(PeekPointer(ueDlSpec)),
+                                  static_cast<Object*>(PeekPointer(ueUlSpec)),
+                                  static_cast<Object*>(PeekPointer(dlCh)),
+                                  static_cast<Object*>(PeekPointer(ulCh))})
+                {
+                    if (obj)
+                    {
+                        obj->Dispose();
+                    }
+                }
+                uePhy = nullptr;
+                enbPhy = nullptr;
+                enbDlSpec = nullptr;
+                enbUlSpec = nullptr;
+                ueDlSpec = nullptr;
+                ueUlSpec = nullptr;
+                dlCh = nullptr;
+                ulCh = nullptr;
+                enbNode = nullptr;
+                ueNode = nullptr;
+                Simulator::Destroy();
+            }
+
+            EnbUePhyRig(const EnbUePhyRig&) = delete;
+            EnbUePhyRig& operator=(const EnbUePhyRig&) = delete;
+        };
+
+        // 2a. 5 MHz (25 PRB) carrier at 43 dBm: verify all eNB DL TX paths + combined RSRP
+        //     invariance + UE UL Power Class 3 preservation (23 dBm across active PRBs).
+        {
+            constexpr uint16_t kPrbs25 = 25;
+            std::vector<CapturedTxPsd> dlTxs;
+            std::vector<CapturedTxPsd> ulTxs;
+            std::vector<CapturedDlCtrl> dlCtrls;
+            std::array<double, 7> rsrpSamples{};
+            rsrpSamples.fill(-200.0);
+
+            EnbUePhyRig rig(kPrbs25, kEnbTxDbm, kUeTxDbm, kLossDb, &dlTxs, &ulTxs, &dlCtrls);
+
+            // DL 0 (t=0 ms): initial automatic BroadcastSystemInfo() -> 6 PRBs on NB 0.
+            Simulator::Schedule(MilliSeconds(2), [&]() {
+                rsrpSamples[0] = rig.uePhy->GetLastRsrpDbm();
+            });
+
+            // DL 1 (t=20..23 ms): SendMpdcchDci() R=4 hopping NB 1 -> NB 2 -> 6 PRBs each.
+            Simulator::Schedule(MilliSeconds(20) + MicroSeconds(100), [&]() {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant.rnti = kRnti;
+                dci->grant.startNarrowband = 1;
+                dci->grant.mpdcchStartNarrowband = 1;
+                dci->grant.mpdcchRepetitions = 4;
+                dci->grant.mpdcchStartAbsSf = 20;
+                dci->grant.mpdcchEndAbsSf = 23;
+                dci->grant.freqHoppingEnabled = true;
+                dci->grant.hopIntervalSubframes = 2;
+                dci->grant.hopOffsetNbs = 1;
+                rig.enbPhy->SendMpdcchDci(dci);
+            });
+            Simulator::Schedule(MilliSeconds(26), [&]() {
+                rsrpSamples[1] = rig.uePhy->GetLastRsrpDbm();
+            });
+
+            auto scheduleDlPdsch = [&](uint64_t startSf,
+                                       uint8_t numNbs,
+                                       uint8_t numPrbs,
+                                       std::size_t sampleIdx) {
+                Simulator::Schedule(MilliSeconds(startSf) + MicroSeconds(100),
+                                    [&, startSf, numNbs, numPrbs]() {
+                    EmtcSchedulingGrant g;
+                    g.rnti = kRnti;
+                    g.direction = EmtcDirection::DOWNLINK;
+                    g.ceMode = EmtcCeMode::CE_MODE_A;
+                    g.startNarrowband = 0;
+                    g.numNarrowbands = numNbs;
+                    g.numPrbs = numPrbs;
+                    g.mcs = 0;
+                    g.tbsBytes = EmtcCommon::GetTbsBytes(
+                        0,
+                        numPrbs,
+                        (numNbs > 1) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1,
+                        EmtcCeMode::CE_MODE_A,
+                        EmtcDirection::DOWNLINK);
+                    g.dataRepetitions = 1;
+                    g.dataStartAbsSf = startSf;
+                    g.dataEndAbsSf = startSf;
+                    auto ta = Create<EmtcTaCommandMessage>();
+                    ta->rnti = kRnti;
+                    rig.enbPhy->SendDlData(g, nullptr, {ta});
+                });
+                Simulator::Schedule(MilliSeconds(startSf + 2), [&, sampleIdx]() {
+                    rsrpSamples[sampleIdx] = rig.uePhy->GetLastRsrpDbm();
+                });
+            };
+
+            // DL 2 (t=30 ms): Cat-M1 6-PRB DL_PDSCH.
+            scheduleDlPdsch(30, 1, 6, 2);
+            // DL 3 (t=40 ms): Partial 1-PRB DL_PDSCH.
+            scheduleDlPdsch(40, 1, 1, 3);
+            // DL 4 (t=50 ms): Partial 3-PRB DL_PDSCH.
+            scheduleDlPdsch(50, 1, 3, 4);
+            // DL 5 (t=60 ms): Cat-M2 24-PRB (4-NB) DL_PDSCH.
+            scheduleDlPdsch(60, 4, 24, 5);
+            // DL 6 (t=70 ms): SendDlControl() -> 6-PRB control PDSCH.
+            Simulator::Schedule(MilliSeconds(70) + MicroSeconds(100), [&]() {
+                auto ta = Create<EmtcTaCommandMessage>();
+                ta->rnti = kRnti;
+                rig.enbPhy->SendDlControl(kRnti, ta, 1);
+            });
+            Simulator::Schedule(MilliSeconds(72), [&]() {
+                rsrpSamples[6] = rig.uePhy->GetLastRsrpDbm();
+            });
+
+            // UL 0..3 (t=80..110 ms): verify UE UL Power Class 3 (23 dBm total across activePrbs).
+            Simulator::Schedule(MilliSeconds(80), [&]() {
+                auto msg1 = Create<EmtcRachPreambleMessage>();
+                msg1->imsi = 1;
+                msg1->preambleId = 0;
+                msg1->startAbsSf = 80;
+                msg1->repetitions = 1;
+                rig.uePhy->SendPrachPreamble(msg1, 0);
+            });
+            Simulator::Schedule(MilliSeconds(90), [&]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_A;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 1;
+                g.numPrbs = 6;
+                g.mcs = 0;
+                g.tbsBytes = 19;
+                g.dataRepetitions = 1;
+                g.dataStartAbsSf = 90;
+                g.dataEndAbsSf = 90;
+                rig.uePhy->SendUlData(g, nullptr);
+            });
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_A;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 4;
+                g.numPrbs = 24;
+                g.mcs = 0;
+                g.tbsBytes = 81;
+                g.dataRepetitions = 1;
+                g.dataStartAbsSf = 100;
+                g.dataEndAbsSf = 100;
+                rig.uePhy->SendUlData(g, nullptr);
+            });
+            Simulator::Schedule(MilliSeconds(110), [&]() {
+                auto bsr = Create<EmtcBsrMessage>();
+                bsr->rnti = kRnti;
+                bsr->bufferBytes = 100;
+                rig.uePhy->SendUlControl(bsr, 110, 1, EmtcCeMode::CE_MODE_A);
+            });
+
+            Simulator::Stop(MilliSeconds(120));
+            Simulator::Run();
+
+            // Expect 1 SIB + 4 MPDCCH reps + 4 PDSCH + 1 DlControl = 10 DL TXs.
+            NS_TEST_EXPECT_MSG_EQ(dlTxs.size(),
+                                  10u,
+                                  "2a: Expected 10 DL transmissions (1 SIB + 4 MPDCCH + 4 PDSCH + 1 ctrl)");
+
+            const double expectedDlPsd =
+                EmtcCommon::DbmToWatts(kEnbTxDbm) / (static_cast<double>(kPrbs25) * EMTC_PRB_BANDWIDTH_HZ);
+            const std::array<uint16_t, 10> expectedDlPrbCounts = {6, 6, 6, 6, 6, 6, 1, 3, 24, 6};
+
+            if (dlTxs.size() == 10u)
+            {
+                for (std::size_t i = 0; i < 10u; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(dlTxs[i].activePrbs.size(),
+                                          static_cast<std::size_t>(expectedDlPrbCounts[i]),
+                                          "2a: Unexpected active PRB count at DL TX " << i);
+                    const double expectedAllocDbm =
+                        kEnbTxDbm +
+                        10.0 * std::log10(static_cast<double>(expectedDlPrbCounts[i]) /
+                                          static_cast<double>(kPrbs25));
+                    AssertTxPsdAndPower(dlTxs[i],
+                                        kPrbs25,
+                                        expectedDlPsd,
+                                        expectedAllocDbm,
+                                        "2a DL TX #" + std::to_string(i));
+                }
+            }
+
+            // Combined eNB->UE RSRP must be identical across all DL channels and PRB widths:
+            // RSRP = 43.0 - 10*log10(25 * 12) - 115.0 = -96.7712 dBm.
+            const double expectedRsrp25 =
+                kEnbTxDbm -
+                10.0 * std::log10(static_cast<double>(kPrbs25 * kSubcarriersPerPrb)) - kLossDb;
+            for (std::size_t i = 0; i < rsrpSamples.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(rsrpSamples[i],
+                                          expectedRsrp25,
+                                          1e-3,
+                                          "2a: Combined eNB->UE RSRP must be allocation-invariant at stage "
+                                              << i);
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlCtrls.size(),
+                                  8u,
+                                  "2a: Expected 8 DL control callbacks (SIB1+SIB31 + MPDCCH + 5 PDSCH)");
+            for (std::size_t i = 0; i < dlCtrls.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(dlCtrls[i].rsrpDbm,
+                                          expectedRsrp25,
+                                          1e-3,
+                                          "2a: DlCtrlRxCallback RSRP mismatch at event " << i);
+            }
+
+            // UE UL Power Class 3 (23 dBm) must remain concentrated over each UE's active PRBs.
+            NS_TEST_EXPECT_MSG_EQ(ulTxs.size(),
+                                  4u,
+                                  "2c: Expected 4 UL transmissions (PRACH 6, PUSCH 6, PUSCH 24, PUCCH 1)");
+            const std::array<uint16_t, 4> expectedUlPrbCounts = {6, 6, 24, 1};
+            if (ulTxs.size() == 4u)
+            {
+                for (std::size_t i = 0; i < 4u; ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(ulTxs[i].activePrbs.size(),
+                                          static_cast<std::size_t>(expectedUlPrbCounts[i]),
+                                          "2c: Unexpected UL active PRB count at TX " << i);
+                    const double expectedUlPsd =
+                        EmtcCommon::DbmToWatts(kUeTxDbm) /
+                        (static_cast<double>(expectedUlPrbCounts[i]) * EMTC_PRB_BANDWIDTH_HZ);
+                    AssertTxPsdAndPower(ulTxs[i],
+                                        kPrbs25,
+                                        expectedUlPsd,
+                                        kUeTxDbm,
+                                        "2c UL TX #" + std::to_string(i));
+                }
+            }
+        }
+
+        // 2b. Verify carrier TX power budget and RSRP across all standard LTE bandwidths.
+        const std::array<uint16_t, 6> allLtePrbs = {6, 15, 25, 50, 75, 100};
+        for (uint16_t sysPrbs : allLtePrbs)
+        {
+            std::vector<CapturedTxPsd> dlTxs;
+            std::vector<CapturedTxPsd> ulTxs;
+            std::array<double, 3> rsrpBw{};
+            rsrpBw.fill(-200.0);
+
+            EnbUePhyRig rig(sysPrbs, kEnbTxDbm, kUeTxDbm, kLossDb, &dlTxs, &ulTxs, nullptr);
+
+            // t=0 ms: initial automatic BroadcastSystemInfo() -> 6 PRBs on NB 0.
+            Simulator::Schedule(MilliSeconds(2), [&]() { rsrpBw[0] = rig.uePhy->GetLastRsrpDbm(); });
+
+            Simulator::Schedule(MilliSeconds(15) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::DOWNLINK;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 1;
+                g.numPrbs = 6;
+                g.mcs = 0;
+                g.tbsBytes = 19;
+                g.dataRepetitions = 1;
+                g.dataStartAbsSf = 15;
+                g.dataEndAbsSf = 15;
+                rig.enbPhy->SendDlData(g, nullptr);
+            });
+            Simulator::Schedule(MilliSeconds(17), [&]() { rsrpBw[1] = rig.uePhy->GetLastRsrpDbm(); });
+
+            Simulator::Schedule(MilliSeconds(25) + MicroSeconds(100), [&]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::DOWNLINK;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 1;
+                g.numPrbs = 1;
+                g.mcs = 0;
+                g.tbsBytes = 2;
+                g.dataRepetitions = 1;
+                g.dataStartAbsSf = 25;
+                g.dataEndAbsSf = 25;
+                rig.enbPhy->SendDlData(g, nullptr);
+            });
+            Simulator::Schedule(MilliSeconds(27), [&]() { rsrpBw[2] = rig.uePhy->GetLastRsrpDbm(); });
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            const double expectedPsd =
+                EmtcCommon::DbmToWatts(kEnbTxDbm) /
+                (static_cast<double>(sysPrbs) * EMTC_PRB_BANDWIDTH_HZ);
+            const double expectedRsrp =
+                kEnbTxDbm -
+                10.0 * std::log10(static_cast<double>(sysPrbs * kSubcarriersPerPrb)) - kLossDb;
+
+            NS_TEST_EXPECT_MSG_EQ(dlTxs.size(),
+                                  3u,
+                                  "2b: Expected 3 DL TXs for sysPrbs=" << sysPrbs);
+            if (dlTxs.size() == 3u)
+            {
+                const std::array<uint16_t, 3> prbCounts = {6, 6, 1};
+                for (std::size_t i = 0; i < 3u; ++i)
+                {
+                    const double expDbm =
+                        kEnbTxDbm + 10.0 * std::log10(static_cast<double>(prbCounts[i]) /
+                                                      static_cast<double>(sysPrbs));
+                    AssertTxPsdAndPower(dlTxs[i],
+                                        sysPrbs,
+                                        expectedPsd,
+                                        expDbm,
+                                        "2b sysPrbs=" + std::to_string(sysPrbs) + " tx#" +
+                                            std::to_string(i));
+                }
+                // All narrowbands scheduled simultaneously must stay within rated carrier power.
+                const uint8_t numNbs = EmtcCommon::GetNumNarrowbands(sysPrbs);
+                const double allNbAggregateW =
+                    static_cast<double>(numNbs) * dlTxs[1].totalTxWatts;
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(allNbAggregateW,
+                                            EmtcCommon::DbmToWatts(kEnbTxDbm) * (1.0 + 1e-6),
+                                            "2b: All-NB aggregate TX power exceeds rated 43 dBm for sysPrbs="
+                                                << sysPrbs);
+            }
+
+            for (std::size_t i = 0; i < 3u; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(rsrpBw[i],
+                                          expectedRsrp,
+                                          1e-3,
+                                          "2b: Per-RE RSRP mismatch for sysPrbs="
+                                              << sysPrbs << " stage " << i);
+            }
+        }
+    }
+
+    /**
+     * @brief Verify 3GPP TS 36.104 aggregate eNB TX power budget when all 4 narrowbands of a
+     *        5 MHz (25-PRB) carrier are scheduled simultaneously, both directly at PHY and
+     *        end-to-end through EmtcEnbMac + EmtcRrScheduler + EmtcEnbPhy.
+     */
+    void VerifySimultaneousMultiNbAggregateTxPowerBudget()
+    {
+        constexpr uint16_t kSystemPrbs = 25;
+        constexpr double kEnbTxDbm = 43.0;
+        constexpr double kLossDb = 115.0;
+        const double ratedCarrierW = EmtcCommon::DbmToWatts(kEnbTxDbm);
+        const double expected4NbDbm =
+            kEnbTxDbm + 10.0 * std::log10(24.0 / static_cast<double>(kSystemPrbs));
+
+        // 3a. Direct PHY: 4 concurrent 6-PRB DL transmissions across NB 0..3 in the same subframe.
+        {
+            std::vector<CapturedTxPsd> dlTxs;
+
+            /**
+             * @brief Standalone eNB PHY rig for direct 4-narrowband simultaneous TX verification.
+             */
+            struct Direct4NbRig
+            {
+                Ptr<Node> enbNode;                                       ///< eNB node
+                Ptr<MultiModelSpectrumChannel> dlCh;                     ///< DL spectrum channel
+                Ptr<MultiModelSpectrumChannel> ulCh;                     ///< UL spectrum channel
+                Ptr<EmtcSpectrumPhy> enbDlSpec;                          ///< eNB DL SpectrumPhy
+                Ptr<EmtcSpectrumPhy> enbUlSpec;                          ///< eNB UL SpectrumPhy
+                Ptr<EmtcEnbPhy> enbPhy;                                  ///< eNB PHY under test
+                Callback<void, Ptr<SpectrumSignalParameters>> dlTraceCb; ///< DL TxSigParams hook
+
+                /**
+                 * @brief Construct the standalone eNB PHY rig.
+                 *
+                 * @param dlOut Capture vector for DL TX PSD records.
+                 */
+                Direct4NbRig(std::vector<CapturedTxPsd>* dlOut)
+                {
+                    enbNode = CreateObject<Node>();
+                    MobilityHelper mob;
+                    Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                    pos->Add(Vector(0.0, 0.0, 25.0));
+                    mob.SetPositionAllocator(pos);
+                    mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                    mob.Install(enbNode);
+
+                    Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                    dlCh = CreateObject<MultiModelSpectrumChannel>();
+                    ulCh = CreateObject<MultiModelSpectrumChannel>();
+                    dlTraceCb =
+                        MakeBoundCallback(&EmtcRsrpPerReAndEnbTxPowerBudgetTestCase::OnChannelTxSigParams,
+                                          dlOut);
+                    dlCh->TraceConnectWithoutContext("TxSigParams", dlTraceCb);
+
+                    auto makeSpec = [enbMob](Ptr<MultiModelSpectrumChannel> ch) {
+                        auto spec = CreateObject<EmtcSpectrumPhy>();
+                        auto ant = CreateObject<IsotropicAntennaModel>();
+                        ant->SetAttribute("Gain", DoubleValue(0.0));
+                        spec->SetMobility(enbMob);
+                        spec->SetChannel(ch);
+                        spec->SetAntenna(ant);
+                        return spec;
+                    };
+                    enbDlSpec = makeSpec(dlCh);
+                    enbUlSpec = makeSpec(ulCh);
+
+                    enbPhy = CreateObject<EmtcEnbPhy>();
+                    enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+                    enbPhy->SetCellId(kCellId);
+                    enbPhy->SetTxPowerDbm(kEnbTxDbm);
+                    enbPhy->SetNoiseFigureDb(5.0);
+                    enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                    enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+                    enbPhy->Initialize();
+                }
+
+                ~Direct4NbRig()
+                {
+                    if (dlCh && !dlTraceCb.IsNull())
+                    {
+                        dlCh->TraceDisconnectWithoutContext("TxSigParams", dlTraceCb);
+                    }
+                    for (auto* obj : {static_cast<Object*>(PeekPointer(enbPhy)),
+                                      static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                      static_cast<Object*>(PeekPointer(enbUlSpec)),
+                                      static_cast<Object*>(PeekPointer(dlCh)),
+                                      static_cast<Object*>(PeekPointer(ulCh))})
+                    {
+                        if (obj)
+                        {
+                            obj->Dispose();
+                        }
+                    }
+                    enbPhy = nullptr;
+                    enbDlSpec = nullptr;
+                    enbUlSpec = nullptr;
+                    dlCh = nullptr;
+                    ulCh = nullptr;
+                    enbNode = nullptr;
+                    Simulator::Destroy();
+                }
+
+                Direct4NbRig(const Direct4NbRig&) = delete;
+                Direct4NbRig& operator=(const Direct4NbRig&) = delete;
+            };
+
+            Direct4NbRig rig(&dlTxs);
+
+            // Subframe 10: 2 DL_MPDCCH (NB 0, 1) + 2 DL_PDSCH (NB 2, 3) simultaneously.
+            Simulator::Schedule(MilliSeconds(10) + MicroSeconds(100), [&]() {
+                for (uint8_t nb = 0; nb < 2; ++nb)
+                {
+                    auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                    dci->grant.rnti = static_cast<uint16_t>(nb + 1);
+                    dci->grant.startNarrowband = nb;
+                    dci->grant.mpdcchStartNarrowband = nb;
+                    dci->grant.mpdcchRepetitions = 1;
+                    dci->grant.mpdcchStartAbsSf = 10;
+                    dci->grant.mpdcchEndAbsSf = 10;
+                    rig.enbPhy->SendMpdcchDci(dci);
+                }
+                for (uint8_t nb = 2; nb < 4; ++nb)
+                {
+                    EmtcSchedulingGrant g;
+                    g.rnti = static_cast<uint16_t>(nb + 1);
+                    g.direction = EmtcDirection::DOWNLINK;
+                    g.startNarrowband = nb;
+                    g.numNarrowbands = 1;
+                    g.numPrbs = 6;
+                    g.mcs = 0;
+                    g.tbsBytes = 19;
+                    g.dataRepetitions = 1;
+                    g.dataStartAbsSf = 10;
+                    g.dataEndAbsSf = 10;
+                    rig.enbPhy->SendDlData(g, nullptr);
+                }
+            });
+
+            // Subframe 20: 4 DL_PDSCH (NB 0..3) simultaneously.
+            Simulator::Schedule(MilliSeconds(20) + MicroSeconds(100), [&]() {
+                for (uint8_t nb = 0; nb < 4; ++nb)
+                {
+                    EmtcSchedulingGrant g;
+                    g.rnti = static_cast<uint16_t>(nb + 1);
+                    g.direction = EmtcDirection::DOWNLINK;
+                    g.startNarrowband = nb;
+                    g.numNarrowbands = 1;
+                    g.numPrbs = 6;
+                    g.mcs = 0;
+                    g.tbsBytes = 19;
+                    g.dataRepetitions = 1;
+                    g.dataStartAbsSf = 20;
+                    g.dataEndAbsSf = 20;
+                    rig.enbPhy->SendDlData(g, nullptr);
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(25));
+            Simulator::Run();
+
+            for (int64_t sf : {int64_t{10}, int64_t{20}})
+            {
+                double sumWatts = 0.0;
+                uint32_t count = 0;
+                std::set<uint16_t> uniquePrbs;
+                for (const auto& tx : dlTxs)
+                {
+                    if (tx.txTime.GetMilliSeconds() == sf)
+                    {
+                        sumWatts += tx.totalTxWatts;
+                        ++count;
+                        for (uint16_t p : tx.activePrbs)
+                        {
+                            uniquePrbs.insert(p);
+                        }
+                    }
+                }
+                NS_TEST_EXPECT_MSG_EQ(count,
+                                      4u,
+                                      "3a: Expected 4 concurrent narrowband TXs at sf=" << sf);
+                NS_TEST_EXPECT_MSG_EQ(uniquePrbs.size(),
+                                      24u,
+                                      "3a: 4 concurrent NBs must occupy 24 disjoint PRBs at sf="
+                                          << sf);
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(sumWatts,
+                                            ratedCarrierW * (1.0 + 1e-6),
+                                            "3a: 4-NB aggregate TX power must not exceed rated 43 dBm at sf="
+                                                << sf);
+                NS_TEST_EXPECT_MSG_EQ_TOL(EmtcCommon::WattsToDbm(sumWatts),
+                                          expected4NbDbm,
+                                          1e-3,
+                                          "3a: 4-NB aggregate TX power must equal 43 + 10*log10(24/25) dBm at sf="
+                                              << sf);
+            }
+        }
+
+        // 3b. End-to-end 4-UE MAC + EmtcRrScheduler + PHY simultaneous 4-NB DL scheduling.
+        {
+            std::vector<CapturedTxPsd> dlTxs;
+            std::array<std::vector<uint32_t>, 4> ueDlRxSizes;
+
+            /**
+             * @brief End-to-end 4-UE MAC+Scheduler+PHY rig for 4-narrowband simultaneous DL TX.
+             */
+            struct FourUeSchedRig
+            {
+                Ptr<Node> enbNode;                                       ///< eNB node
+                std::array<Ptr<Node>, 4> ueNodes;                        ///< 4 UE nodes
+                Ptr<MultiModelSpectrumChannel> dlCh;                     ///< DL spectrum channel
+                Ptr<MultiModelSpectrumChannel> ulCh;                     ///< UL spectrum channel
+                Ptr<EmtcSpectrumPhy> enbDlSpec;                          ///< eNB DL SpectrumPhy
+                Ptr<EmtcSpectrumPhy> enbUlSpec;                          ///< eNB UL SpectrumPhy
+                Ptr<EmtcEnbPhy> enbPhy;                                  ///< eNB PHY
+                Ptr<EmtcEnbMac> enbMac;                                  ///< eNB MAC + scheduler
+                std::array<Ptr<EmtcSpectrumPhy>, 4> ueDlSpecs;           ///< UE DL SpectrumPhys
+                std::array<Ptr<EmtcSpectrumPhy>, 4> ueUlSpecs;           ///< UE UL SpectrumPhys
+                std::array<Ptr<EmtcUePhy>, 4> uePhys;                    ///< UE PHYs
+                std::array<Ptr<EmtcUeMac>, 4> ueMacs;                    ///< UE MACs
+                std::array<Ptr<EmtcHarqEntity>, 4> ueDlHarqs;            ///< UE DL HARQ entities
+                std::array<Ptr<EmtcRlc>, 4> enbDlRlcs;                   ///< eNB DL RLCs
+                std::array<Ptr<EmtcRlc>, 4> enbUlRlcs;                   ///< eNB UL RLCs
+                std::array<Ptr<EmtcRlc>, 4> ueDlRlcs;                    ///< UE DL RLCs
+                std::array<Ptr<EmtcRlc>, 4> ueUlRlcs;                    ///< UE UL RLCs
+                Callback<void, Ptr<SpectrumSignalParameters>> dlTraceCb; ///< DL TxSigParams hook
+
+                /**
+                 * @brief Construct and wire the 4-UE MAC+PHY stack.
+                 *
+                 * @param dlOut Capture vector for DL TX PSD records.
+                 * @param rxSizesOut Per-UE received DL SDU sizes.
+                 */
+                FourUeSchedRig(std::vector<CapturedTxPsd>* dlOut,
+                               std::array<std::vector<uint32_t>, 4>* rxSizesOut)
+                {
+                    enbNode = CreateObject<Node>();
+                    NodeContainer allNodes;
+                    allNodes.Add(enbNode);
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        ueNodes[i] = CreateObject<Node>();
+                        allNodes.Add(ueNodes[i]);
+                    }
+
+                    MobilityHelper mob;
+                    Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                    pos->Add(Vector(0.0, 0.0, 25.0));
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        pos->Add(Vector(100.0 + 10.0 * static_cast<double>(i), 0.0, 1.5));
+                    }
+                    mob.SetPositionAllocator(pos);
+                    mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                    mob.Install(allNodes);
+
+                    Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+
+                    dlCh = CreateObject<MultiModelSpectrumChannel>();
+                    ulCh = CreateObject<MultiModelSpectrumChannel>();
+                    auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                    auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                    dlLoss->SetDefaultLoss(kLossDb);
+                    ulLoss->SetDefaultLoss(kLossDb);
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        Ptr<MobilityModel> ueMob = ueNodes[i]->GetObject<MobilityModel>();
+                        dlLoss->SetLoss(enbMob, ueMob, kLossDb, true);
+                        ulLoss->SetLoss(enbMob, ueMob, kLossDb, true);
+                    }
+                    dlCh->AddPropagationLossModel(dlLoss);
+                    ulCh->AddPropagationLossModel(ulLoss);
+
+                    dlTraceCb =
+                        MakeBoundCallback(&EmtcRsrpPerReAndEnbTxPowerBudgetTestCase::OnChannelTxSigParams,
+                                          dlOut);
+                    dlCh->TraceConnectWithoutContext("TxSigParams", dlTraceCb);
+
+                    auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                        auto spec = CreateObject<EmtcSpectrumPhy>();
+                        auto ant = CreateObject<IsotropicAntennaModel>();
+                        ant->SetAttribute("Gain", DoubleValue(0.0));
+                        spec->SetMobility(m);
+                        spec->SetChannel(ch);
+                        spec->SetAntenna(ant);
+                        return spec;
+                    };
+
+                    enbDlSpec = makeSpec(enbMob, dlCh);
+                    enbUlSpec = makeSpec(enbMob, ulCh);
+
+                    enbPhy = CreateObject<EmtcEnbPhy>();
+                    enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+                    enbPhy->SetCellId(kCellId);
+                    enbPhy->SetTxPowerDbm(kEnbTxDbm);
+                    enbPhy->SetNoiseFigureDb(5.0);
+                    enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                    enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+                    enbPhy->GetErrorModel()->AssignStreams(730);
+
+                    enbMac = CreateObject<EmtcEnbMac>();
+                    enbMac->SetScheduler(CreateObject<EmtcRrScheduler>());
+                    enbMac->SetPhy(enbPhy);
+
+                    ulCh->AddRx(enbUlSpec);
+
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        const uint16_t rnti = static_cast<uint16_t>(i + 1);
+                        const uint64_t imsi = 2000 + i;
+                        Ptr<MobilityModel> ueMob = ueNodes[i]->GetObject<MobilityModel>();
+
+                        ueDlSpecs[i] = makeSpec(ueMob, dlCh);
+                        ueUlSpecs[i] = makeSpec(ueMob, ulCh);
+
+                        enbDlRlcs[i] = CreateObject<EmtcRlc>();
+                        enbUlRlcs[i] = CreateObject<EmtcRlc>();
+                        ueDlRlcs[i] = CreateObject<EmtcRlc>();
+                        ueUlRlcs[i] = CreateObject<EmtcRlc>();
+
+                        enbMac->RegisterUe(rnti,
+                                           imsi,
+                                           EmtcUeCategory::CAT_M1,
+                                           EmtcDuplexMode::FD_FDD,
+                                           EmtcCeMode::CE_MODE_A,
+                                           EmtcCeLevel::CE_LEVEL_0,
+                                           enbDlRlcs[i],
+                                           enbUlRlcs[i]);
+                        enbMac->SetUeLinkAdaptationOverride(rnti, 5, 1);
+
+                        uePhys[i] = CreateObject<EmtcUePhy>();
+                        uePhys[i]->SetSpectrumPhys(ueDlSpecs[i], ueUlSpecs[i]);
+                        uePhys[i]->SetCellId(kCellId);
+                        uePhys[i]->SetImsi(imsi);
+                        uePhys[i]->SetRnti(rnti);
+                        uePhys[i]->SetUeCategory(EmtcUeCategory::CAT_M1);
+                        uePhys[i]->SetDuplexMode(EmtcDuplexMode::FD_FDD);
+                        uePhys[i]->SetTxPowerDbm(23.0);
+                        uePhys[i]->SetNoiseFigureDb(7.0);
+                        uePhys[i]->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                        uePhys[i]->SetServingEnbMobility(enbMob);
+                        uePhys[i]->GetErrorModel()->AssignStreams(740 + static_cast<int64_t>(i));
+
+                        ueDlHarqs[i] = CreateObject<EmtcHarqEntity>();
+                        ueDlHarqs[i]->Configure(8, 3, true);
+
+                        ueMacs[i] = CreateObject<EmtcUeMac>();
+                        ueMacs[i]->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                        ueMacs[i]->SetPhy(uePhys[i]);
+                        ueMacs[i]->SetRlcs(ueDlRlcs[i], ueUlRlcs[i]);
+                        ueMacs[i]->SetDlHarqEntity(ueDlHarqs[i]);
+                        ueMacs[i]->SetImsi(imsi);
+                        ueMacs[i]->AssignStreams(750 + static_cast<int64_t>(i));
+                        ueMacs[i]->SetConnected(rnti, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                        ueDlRlcs[i]->SetRxSduCallback(MakeBoundCallback(
+                            +[](std::vector<uint32_t>* out, Ptr<Packet> p) {
+                                if (out && p)
+                                {
+                                    out->push_back(p->GetSize());
+                                }
+                            },
+                            &(*rxSizesOut)[i]));
+
+                        dlCh->AddRx(ueDlSpecs[i]);
+                    }
+
+                    enbPhy->Initialize();
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        uePhys[i]->Initialize();
+                    }
+                }
+
+                ~FourUeSchedRig()
+                {
+                    if (dlCh && !dlTraceCb.IsNull())
+                    {
+                        dlCh->TraceDisconnectWithoutContext("TxSigParams", dlTraceCb);
+                    }
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        if (ueDlRlcs[i])
+                        {
+                            ueDlRlcs[i]->SetRxSduCallback(MakeNullCallback<void, Ptr<Packet>>());
+                        }
+                    }
+                    for (std::size_t i = 0; i < 4; ++i)
+                    {
+                        for (auto* obj : {static_cast<Object*>(PeekPointer(ueMacs[i])),
+                                          static_cast<Object*>(PeekPointer(uePhys[i])),
+                                          static_cast<Object*>(PeekPointer(ueDlHarqs[i])),
+                                          static_cast<Object*>(PeekPointer(enbDlRlcs[i])),
+                                          static_cast<Object*>(PeekPointer(enbUlRlcs[i])),
+                                          static_cast<Object*>(PeekPointer(ueDlRlcs[i])),
+                                          static_cast<Object*>(PeekPointer(ueUlRlcs[i])),
+                                          static_cast<Object*>(PeekPointer(ueDlSpecs[i])),
+                                          static_cast<Object*>(PeekPointer(ueUlSpecs[i]))})
+                        {
+                            if (obj)
+                            {
+                                obj->Dispose();
+                            }
+                        }
+                        ueMacs[i] = nullptr;
+                        uePhys[i] = nullptr;
+                        ueDlHarqs[i] = nullptr;
+                        enbDlRlcs[i] = nullptr;
+                        enbUlRlcs[i] = nullptr;
+                        ueDlRlcs[i] = nullptr;
+                        ueUlRlcs[i] = nullptr;
+                        ueDlSpecs[i] = nullptr;
+                        ueUlSpecs[i] = nullptr;
+                        ueNodes[i] = nullptr;
+                    }
+                    for (auto* obj : {static_cast<Object*>(PeekPointer(enbMac)),
+                                      static_cast<Object*>(PeekPointer(enbPhy)),
+                                      static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                      static_cast<Object*>(PeekPointer(enbUlSpec)),
+                                      static_cast<Object*>(PeekPointer(dlCh)),
+                                      static_cast<Object*>(PeekPointer(ulCh))})
+                    {
+                        if (obj)
+                        {
+                            obj->Dispose();
+                        }
+                    }
+                    enbMac = nullptr;
+                    enbPhy = nullptr;
+                    enbDlSpec = nullptr;
+                    enbUlSpec = nullptr;
+                    dlCh = nullptr;
+                    ulCh = nullptr;
+                    enbNode = nullptr;
+                    Simulator::Destroy();
+                }
+
+                FourUeSchedRig(const FourUeSchedRig&) = delete;
+                FourUeSchedRig& operator=(const FourUeSchedRig&) = delete;
+            };
+
+            FourUeSchedRig rig(&dlTxs, &ueDlRxSizes);
+
+            // Enqueue 40 B DL SDU for all 4 UEs at t=5.5 ms so sf=6 schedules all 4 NBs at once.
+            Simulator::Schedule(MilliSeconds(5) + MicroSeconds(500), [&]() {
+                for (std::size_t i = 0; i < 4; ++i)
+                {
+                    rig.enbDlRlcs[i]->EnqueueSdu(Create<Packet>(40));
+                }
+            });
+
+            Simulator::Stop(MilliSeconds(30));
+            Simulator::Run();
+
+            std::map<int64_t, double> sfPowerWatts;
+            std::map<int64_t, std::set<uint8_t>> sfNbs;
+            for (const auto& tx : dlTxs)
+            {
+                const int64_t sf = tx.txTime.GetMilliSeconds();
+                sfPowerWatts[sf] += tx.totalTxWatts;
+                sfNbs[sf].insert(tx.narrowbandIndex);
+            }
+
+            uint32_t peakConcurrentNbs = 0;
+            double peak4NbDbm = -200.0;
+            for (const auto& kv : sfPowerWatts)
+            {
+                const int64_t sf = kv.first;
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    kv.second,
+                    ratedCarrierW * (1.0 + 1e-6),
+                    "3b: Subframe " << sf
+                                    << " aggregate eNB DL TX power must not exceed rated 43 dBm");
+                const uint32_t nNbs = static_cast<uint32_t>(sfNbs[sf].size());
+                if (nNbs > peakConcurrentNbs)
+                {
+                    peakConcurrentNbs = nNbs;
+                    peak4NbDbm = EmtcCommon::WattsToDbm(kv.second);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(peakConcurrentNbs,
+                                  4u,
+                                  "3b: Scheduler must schedule all 4 narrowbands concurrently");
+            NS_TEST_EXPECT_MSG_EQ_TOL(peak4NbDbm,
+                                      expected4NbDbm,
+                                      1e-3,
+                                      "3b: 4-NB scheduled subframe TX power must equal 43 + 10*log10(24/25) dBm");
+            for (std::size_t i = 0; i < 4; ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(ueDlRxSizes[i].size(),
+                                      1u,
+                                      "3b: UE " << (i + 1) << " must receive 1 DL SDU");
+                if (ueDlRxSizes[i].size() == 1u)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(ueDlRxSizes[i][0],
+                                          40u,
+                                          "3b: UE " << (i + 1) << " DL SDU size must be 40 bytes");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Verify RSRP-driven CE0..CE3 RACH level selection (including CE0/CE1 threshold boundary
+     *        and post-Cat-M2 24-PRB PDSCH invariance) plus Msg3 and periodic CQI RSRP reporting.
+     */
+    void VerifyCeLevelSelectionAndCqiMsg3RsrpReporting()
+    {
+        constexpr uint16_t kSystemPrbs = 25;
+        constexpr double kEnbTxDbm = 43.0;
+        // Per-RE TX power (EPRE) = 43.0 - 10*log10(25 * 12) = +18.2287875 dBm.
+        const double enbEpreDbm =
+            kEnbTxDbm - 10.0 * std::log10(static_cast<double>(kSystemPrbs * kSubcarriersPerPrb));
+
+        /**
+         * @brief Per-UE RSRP and CE-level RACH expectation entry.
+         */
+        struct UeCeExpectation
+        {
+            uint64_t imsi;                 ///< UE IMSI
+            EmtcUeCategory cat;            ///< UE category (Cat-M1 or Cat-M2)
+            double targetRsrpDbm;          ///< Expected per-RE RSRP (dBm)
+            EmtcCeLevel expectedCeLevel;   ///< Expected RACH CE level (CE0..CE3)
+            EmtcCeMode expectedCeMode;     ///< Expected CE mode (A or B)
+            uint16_t expectedPreambleReps; ///< Expected PRACH preamble repetitions
+            uint8_t firstPreambleId;       ///< Lower bound of CE level preamble pool
+            uint8_t numPreambles;          ///< Size of CE level preamble pool
+            uint64_t rachStartMs;          ///< Scheduled RACH trigger time (ms)
+        };
+
+        // Default SIB1-BR RACH CE thresholds: CE0 >= -110, CE1 >= -120, CE2 >= -130, CE3 < -130.
+        const std::array<UeCeExpectation, 7> ueSpecs = {{
+            {3001, EmtcUeCategory::CAT_M1, -105.0, EmtcCeLevel::CE_LEVEL_0, EmtcCeMode::CE_MODE_A, 1, 0, 16, 10},
+            {3002, EmtcUeCategory::CAT_M2, -115.0, EmtcCeLevel::CE_LEVEL_1, EmtcCeMode::CE_MODE_A, 4, 16, 16, 70},
+            {3003, EmtcUeCategory::CAT_M1, -109.5, EmtcCeLevel::CE_LEVEL_0, EmtcCeMode::CE_MODE_A, 1, 0, 16, 110},
+            {3004, EmtcUeCategory::CAT_M1, -110.5, EmtcCeLevel::CE_LEVEL_1, EmtcCeMode::CE_MODE_A, 4, 16, 16, 135},
+            {3005, EmtcUeCategory::CAT_M1, -115.0, EmtcCeLevel::CE_LEVEL_1, EmtcCeMode::CE_MODE_A, 4, 16, 16, 170},
+            {3006, EmtcUeCategory::CAT_M1, -125.0, EmtcCeLevel::CE_LEVEL_2, EmtcCeMode::CE_MODE_B, 16, 32, 16, 210},
+            {3007, EmtcUeCategory::CAT_M1, -135.0, EmtcCeLevel::CE_LEVEL_3, EmtcCeMode::CE_MODE_B, 64, 48, 16, 290},
+        }};
+
+        std::vector<CapturedTxPsd> ulTxs;
+        std::array<double, 7> measuredRsrpBeforeRach{};
+        measuredRsrpBeforeRach.fill(-200.0);
+        std::array<EmtcCeLevel, 7> selectedCeLevels{};
+        std::array<EmtcCeMode, 7> selectedCeModes{};
+
+        /**
+         * @brief Multi-UE RACH CE-level selection and RSRP reporting rig with RAII teardown.
+         */
+        struct CeRachRig
+        {
+            Ptr<Node> enbNode;                                       ///< eNB node
+            std::array<Ptr<Node>, 7> ueNodes;                        ///< 7 UE nodes
+            Ptr<MultiModelSpectrumChannel> dlCh;                     ///< DL spectrum channel
+            Ptr<MultiModelSpectrumChannel> ulCh;                     ///< UL spectrum channel
+            Ptr<EmtcSpectrumPhy> enbDlSpec;                          ///< eNB DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> enbUlSpec;                          ///< eNB UL SpectrumPhy
+            Ptr<EmtcEnbPhy> enbPhy;                                  ///< eNB PHY
+            Ptr<EmtcEnbMac> enbMac;                                  ///< eNB MAC
+            std::array<Ptr<EmtcSpectrumPhy>, 7> ueDlSpecs;           ///< UE DL SpectrumPhys
+            std::array<Ptr<EmtcSpectrumPhy>, 7> ueUlSpecs;           ///< UE UL SpectrumPhys
+            std::array<Ptr<EmtcUePhy>, 7> uePhys;                    ///< UE PHYs
+            std::array<Ptr<EmtcUeMac>, 7> ueMacs;                    ///< UE MACs
+            std::array<Ptr<EmtcHarqEntity>, 7> ueDlHarqs;            ///< UE DL HARQ entities
+            std::array<Ptr<EmtcRlc>, 7> ueDlRlcs;                    ///< UE DL RLCs
+            std::array<Ptr<EmtcRlc>, 7> ueUlRlcs;                    ///< UE UL RLCs
+            Callback<void, Ptr<SpectrumSignalParameters>> ulTraceCb; ///< UL TxSigParams hook
+
+            /**
+             * @brief Construct and wire the 7-UE RACH CE-level test topology.
+             *
+             * @param specs Per-UE RSRP and CE-level expectations.
+             * @param epreDbm eNB per-RE transmit power (dBm).
+             * @param ulOut Capture vector for UL TX records.
+             */
+            CeRachRig(const std::array<UeCeExpectation, 7>& specs,
+                      double epreDbm,
+                      std::vector<CapturedTxPsd>* ulOut)
+            {
+                enbNode = CreateObject<Node>();
+                NodeContainer allNodes;
+                allNodes.Add(enbNode);
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    ueNodes[i] = CreateObject<Node>();
+                    allNodes.Add(ueNodes[i]);
+                }
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    pos->Add(Vector(200.0 + 10.0 * static_cast<double>(i), 0.0, 1.5));
+                }
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(allNodes);
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+
+                dlCh = CreateObject<MultiModelSpectrumChannel>();
+                ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(130.0);
+                ulLoss->SetDefaultLoss(130.0);
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    const double lossDb = epreDbm - specs[i].targetRsrpDbm;
+                    Ptr<MobilityModel> ueMob = ueNodes[i]->GetObject<MobilityModel>();
+                    dlLoss->SetLoss(enbMob, ueMob, lossDb, true);
+                    ulLoss->SetLoss(enbMob, ueMob, lossDb, true);
+                }
+                dlCh->AddPropagationLossModel(dlLoss);
+                ulCh->AddPropagationLossModel(ulLoss);
+
+                ulTraceCb =
+                    MakeBoundCallback(&EmtcRsrpPerReAndEnbTxPowerBudgetTestCase::OnChannelTxSigParams,
+                                      ulOut);
+                ulCh->TraceConnectWithoutContext("TxSigParams", ulTraceCb);
+
+                auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    return spec;
+                };
+
+                enbDlSpec = makeSpec(enbMob, dlCh);
+                enbUlSpec = makeSpec(enbMob, ulCh);
+
+                enbPhy = CreateObject<EmtcEnbPhy>();
+                enbPhy->SetSpectrumPhys(enbDlSpec, enbUlSpec);
+                enbPhy->SetCellId(kCellId);
+                enbPhy->SetTxPowerDbm(kEnbTxDbm);
+                enbPhy->SetNoiseFigureDb(5.0);
+                enbPhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                enbPhy->SetSibBroadcastInterval(Seconds(10.0));
+                enbPhy->GetErrorModel()->AssignStreams(760);
+
+                enbMac = CreateObject<EmtcEnbMac>();
+                enbMac->SetScheduler(CreateObject<EmtcRrScheduler>());
+                enbMac->SetPhy(enbPhy);
+
+                ulCh->AddRx(enbUlSpec);
+
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    Ptr<MobilityModel> ueMob = ueNodes[i]->GetObject<MobilityModel>();
+                    ueDlSpecs[i] = makeSpec(ueMob, dlCh);
+                    ueUlSpecs[i] = makeSpec(ueMob, ulCh);
+
+                    uePhys[i] = CreateObject<EmtcUePhy>();
+                    uePhys[i]->SetSpectrumPhys(ueDlSpecs[i], ueUlSpecs[i]);
+                    uePhys[i]->SetCellId(kCellId);
+                    uePhys[i]->SetImsi(specs[i].imsi);
+                    uePhys[i]->SetUeCategory(specs[i].cat);
+                    uePhys[i]->SetDuplexMode(EmtcDuplexMode::HD_FDD);
+                    uePhys[i]->SetTxPowerDbm(23.0);
+                    uePhys[i]->SetNoiseFigureDb(7.0);
+                    uePhys[i]->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+                    uePhys[i]->SetServingEnbMobility(enbMob);
+                    uePhys[i]->GetErrorModel()->AssignStreams(770 + static_cast<int64_t>(i));
+
+                    ueDlHarqs[i] = CreateObject<EmtcHarqEntity>();
+                    ueDlHarqs[i]->Configure(8, 3, true);
+                    ueDlRlcs[i] = CreateObject<EmtcRlc>();
+                    ueUlRlcs[i] = CreateObject<EmtcRlc>();
+
+                    ueMacs[i] = CreateObject<EmtcUeMac>();
+                    ueMacs[i]->SetAttribute(
+                        "BsrReportPeriod",
+                        TimeValue((i == 0) ? MilliSeconds(20) : Seconds(10.0)));
+                    ueMacs[i]->SetPhy(uePhys[i]);
+                    ueMacs[i]->SetRlcs(ueDlRlcs[i], ueUlRlcs[i]);
+                    ueMacs[i]->SetDlHarqEntity(ueDlHarqs[i]);
+                    ueMacs[i]->SetImsi(specs[i].imsi);
+                    ueMacs[i]->AssignStreams(780 + static_cast<int64_t>(i));
+
+                    dlCh->AddRx(ueDlSpecs[i]);
+                }
+
+                enbPhy->Initialize();
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    uePhys[i]->Initialize();
+                }
+            }
+
+            ~CeRachRig()
+            {
+                if (ulCh && !ulTraceCb.IsNull())
+                {
+                    ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTraceCb);
+                }
+                for (std::size_t i = 0; i < 7; ++i)
+                {
+                    for (auto* obj : {static_cast<Object*>(PeekPointer(ueMacs[i])),
+                                      static_cast<Object*>(PeekPointer(uePhys[i])),
+                                      static_cast<Object*>(PeekPointer(ueDlHarqs[i])),
+                                      static_cast<Object*>(PeekPointer(ueDlRlcs[i])),
+                                      static_cast<Object*>(PeekPointer(ueUlRlcs[i])),
+                                      static_cast<Object*>(PeekPointer(ueDlSpecs[i])),
+                                      static_cast<Object*>(PeekPointer(ueUlSpecs[i]))})
+                    {
+                        if (obj)
+                        {
+                            obj->Dispose();
+                        }
+                    }
+                    ueMacs[i] = nullptr;
+                    uePhys[i] = nullptr;
+                    ueDlHarqs[i] = nullptr;
+                    ueDlRlcs[i] = nullptr;
+                    ueUlRlcs[i] = nullptr;
+                    ueDlSpecs[i] = nullptr;
+                    ueUlSpecs[i] = nullptr;
+                    ueNodes[i] = nullptr;
+                }
+                for (auto* obj : {static_cast<Object*>(PeekPointer(enbMac)),
+                                  static_cast<Object*>(PeekPointer(enbPhy)),
+                                  static_cast<Object*>(PeekPointer(enbDlSpec)),
+                                  static_cast<Object*>(PeekPointer(enbUlSpec)),
+                                  static_cast<Object*>(PeekPointer(dlCh)),
+                                  static_cast<Object*>(PeekPointer(ulCh))})
+                {
+                    if (obj)
+                    {
+                        obj->Dispose();
+                    }
+                }
+                enbMac = nullptr;
+                enbPhy = nullptr;
+                enbDlSpec = nullptr;
+                enbUlSpec = nullptr;
+                dlCh = nullptr;
+                ulCh = nullptr;
+                enbNode = nullptr;
+                Simulator::Destroy();
+            }
+
+            CeRachRig(const CeRachRig&) = delete;
+            CeRachRig& operator=(const CeRachRig&) = delete;
+        };
+
+        CeRachRig rig(ueSpecs, enbEpreDbm, &ulTxs);
+
+        // UE 1 (index 1, Cat-M2 @ -115.0 dBm): receive a 24-PRB Cat-M2 DL_PDSCH at t=65 ms
+        // prior to RACH at t=70 ms to prove wideband 24-PRB RX does not skew CE1 into CE0.
+        Simulator::Schedule(MilliSeconds(65) + MicroSeconds(100), [&]() {
+            constexpr uint16_t kCatM2ProbeRnti = 400;
+            rig.uePhys[1]->SetRnti(kCatM2ProbeRnti);
+            EmtcSchedulingGrant g;
+            g.rnti = kCatM2ProbeRnti;
+            g.direction = EmtcDirection::DOWNLINK;
+            g.ceMode = EmtcCeMode::CE_MODE_A;
+            g.startNarrowband = 0;
+            g.numNarrowbands = 4;
+            g.numPrbs = 24;
+            g.mcs = 0;
+            g.tbsBytes = 81;
+            g.dataRepetitions = 1;
+            g.dataStartAbsSf = 65;
+            g.dataEndAbsSf = 65;
+            rig.enbPhy->SendDlData(g, nullptr);
+        });
+
+        for (std::size_t i = 0; i < ueSpecs.size(); ++i)
+        {
+            const uint64_t tMs = ueSpecs[i].rachStartMs;
+            Simulator::Schedule(MilliSeconds(tMs), [&, i]() {
+                measuredRsrpBeforeRach[i] = rig.uePhys[i]->GetLastRsrpDbm();
+                rig.ueMacs[i]->StartRandomAccess();
+            });
+            Simulator::Schedule(MilliSeconds(tMs + 1), [&, i]() {
+                selectedCeLevels[i] = rig.ueMacs[i]->GetCurrentCeLevel();
+                selectedCeModes[i] = rig.ueMacs[i]->GetCurrentCeMode();
+            });
+        }
+
+        Simulator::Stop(MilliSeconds(310));
+        Simulator::Run();
+
+        // Map each UE IMSI to its first emitted UL_PRACH preamble message.
+        std::map<uint64_t, Ptr<EmtcRachPreambleMessage>> firstPrachByImsi;
+        std::optional<double> ue0Msg3RsrpDbm;
+        std::optional<double> ue0CqiRsrpDbm;
+
+        for (const auto& tx : ulTxs)
+        {
+            for (const auto& msg : tx.ctrlMsgs)
+            {
+                if (!msg)
+                {
+                    continue;
+                }
+                if (msg->GetMessageType() == EmtcControlMessage::MessageType::RACH_PREAMBLE &&
+                    tx.repetitionIndex == 0)
+                {
+                    auto prach = DynamicCast<EmtcRachPreambleMessage>(msg);
+                    if (prach && firstPrachByImsi.find(prach->imsi) == firstPrachByImsi.end())
+                    {
+                        firstPrachByImsi[prach->imsi] = prach;
+                    }
+                }
+                else if (msg->GetMessageType() ==
+                         EmtcControlMessage::MessageType::RRC_CONN_REQUEST)
+                {
+                    auto req = DynamicCast<EmtcRrcConnRequestMessage>(msg);
+                    if (req && req->imsi == ueSpecs[0].imsi && !ue0Msg3RsrpDbm.has_value())
+                    {
+                        ue0Msg3RsrpDbm = req->measuredRsrpDbm;
+                    }
+                }
+                else if (msg->GetMessageType() == EmtcControlMessage::MessageType::CQI_REPORT)
+                {
+                    auto cqi = DynamicCast<EmtcCqiReportMessage>(msg);
+                    if (cqi && tx.imsi == ueSpecs[0].imsi && !ue0CqiRsrpDbm.has_value())
+                    {
+                        ue0CqiRsrpDbm = cqi->rsrpDbm;
+                    }
+                }
+            }
+        }
+
+        for (std::size_t i = 0; i < ueSpecs.size(); ++i)
+        {
+            const auto& spec = ueSpecs[i];
+            NS_TEST_EXPECT_MSG_EQ_TOL(measuredRsrpBeforeRach[i],
+                                      spec.targetRsrpDbm,
+                                      0.01,
+                                      "4: UE IMSI=" << spec.imsi << " pre-RACH per-RE RSRP mismatch");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(selectedCeLevels[i]),
+                                  static_cast<uint32_t>(spec.expectedCeLevel),
+                                  "4: UE IMSI=" << spec.imsi << " selected wrong RACH CE level");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(selectedCeModes[i]),
+                                  static_cast<uint32_t>(spec.expectedCeMode),
+                                  "4: UE IMSI=" << spec.imsi << " selected wrong RACH CE mode");
+
+            auto it = firstPrachByImsi.find(spec.imsi);
+            NS_TEST_EXPECT_MSG_EQ(it != firstPrachByImsi.end(),
+                                  true,
+                                  "4: UE IMSI=" << spec.imsi << " must transmit Msg1 PRACH");
+            if (it != firstPrachByImsi.end() && it->second)
+            {
+                const auto& prach = it->second;
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(prach->ceLevel),
+                                      static_cast<uint32_t>(spec.expectedCeLevel),
+                                      "4: UE IMSI=" << spec.imsi << " Msg1 ceLevel mismatch");
+                NS_TEST_EXPECT_MSG_EQ(prach->repetitions,
+                                      spec.expectedPreambleReps,
+                                      "4: UE IMSI=" << spec.imsi
+                                                    << " Msg1 preamble repetitions mismatch");
+                NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                    static_cast<uint32_t>(prach->preambleId),
+                    static_cast<uint32_t>(spec.firstPreambleId),
+                    "4: UE IMSI=" << spec.imsi << " Msg1 preambleId below CE pool lower bound");
+                NS_TEST_EXPECT_MSG_LT(
+                    static_cast<uint32_t>(prach->preambleId),
+                    static_cast<uint32_t>(spec.firstPreambleId + spec.numPreambles),
+                    "4: UE IMSI=" << spec.imsi << " Msg1 preambleId above CE pool upper bound");
+            }
+        }
+
+        // Verify Msg3 RRCConnectionRequest and periodic CQI report carry per-RE RSRP (-105.0 dBm).
+        NS_TEST_EXPECT_MSG_EQ(ue0Msg3RsrpDbm.has_value(),
+                              true,
+                              "4: UE 0 must complete RAR->Msg3 carrying measuredRsrpDbm");
+        if (ue0Msg3RsrpDbm.has_value())
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(*ue0Msg3RsrpDbm,
+                                      ueSpecs[0].targetRsrpDbm,
+                                      0.01,
+                                      "4: UE 0 Msg3 measuredRsrpDbm must be per-RE RSRP (-105.0 dBm)");
+        }
+        NS_TEST_EXPECT_MSG_EQ(ue0CqiRsrpDbm.has_value(),
+                              true,
+                              "4: UE 0 must transmit periodic CQI report carrying rsrpDbm");
+        if (ue0CqiRsrpDbm.has_value())
+        {
+            NS_TEST_EXPECT_MSG_EQ_TOL(*ue0CqiRsrpDbm,
+                                      ueSpecs[0].targetRsrpDbm,
+                                      0.01,
+                                      "4: UE 0 CQI rsrpDbm must be per-RE RSRP (-105.0 dBm)");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyPerReRsrpIsolationAndBwInvariance();
+        VerifyEnbTxPowerBudgetPerChannelAndBandwidth();
+        VerifySimultaneousMultiNbAggregateTxPowerBudget();
+        VerifyCeLevelSelectionAndCqiMsg3RsrpReporting();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -4823,6 +6749,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcHdFddGuardAndUlDelaySlipTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcFdFddSimultaneousDlUlSchedulerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcUlGrantMpdcchNarrowbandTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcRsrpPerReAndEnbTxPowerBudgetTestCase(), TestCase::Duration::QUICK);
     }
 };
 
