@@ -73,6 +73,30 @@ ComputeDlBundleExpiry(Time rxEndTime, const EmtcSpectrumSignalParameters& params
            MilliSeconds(EMTC_TTI_MS);
 }
 
+/**
+ * @brief Build the DL repetition accumulator key for a received spectrum signal.
+ *
+ * Isolates concurrent RA-RNTI (rnti=0, isRar=true) RAR MPDCCH and PDSCH bundles across distinct
+ * narrowbands at identical logical subframes per 3GPP TS 36.321 Sec. 5.1.4 and TS 36.213
+ * Sec. 9.1.5, while leaving unicast and broadcast keys narrowband-independent so frequency-hopped
+ * repetitions accumulate into one bundle.
+ *
+ * @param params Received DL spectrum signal parameters.
+ * @return Tuple key for m_dlAccumulators.
+ */
+std::tuple<uint8_t, uint16_t, uint8_t, uint64_t, bool, uint8_t>
+MakeDlAccKey(const EmtcSpectrumSignalParameters& params)
+{
+    const uint8_t rarNb = params.isRar ? params.narrowbandIndex : 0;
+    return std::tuple<uint8_t, uint16_t, uint8_t, uint64_t, bool, uint8_t>{
+        static_cast<uint8_t>(params.signalType),
+        params.rnti,
+        params.harqProcessId,
+        params.logicalSubframe,
+        params.isRar,
+        rarNb};
+}
+
 } // namespace
 
 TypeId
@@ -552,7 +576,7 @@ EmtcUePhy::PruneStaleAuthorizedGrants(uint64_t currentLogicalSf)
     }
     for (auto it = m_authorizedRarGrants.begin(); it != m_authorizedRarGrants.end();)
     {
-        if (it->first < cutoffSf)
+        if (it->first.first < cutoffSf)
         {
             it = m_authorizedRarGrants.erase(it);
         }
@@ -596,7 +620,8 @@ EmtcUePhy::PruneExpiredDlAccumulators(Time now)
             {
                 if (it->second.isRar)
                 {
-                    auto rarIt = m_authorizedRarGrants.find(logicalSf);
+                    AuthorizedRarGrantKey rarKey{logicalSf, it->second.narrowbandIndex};
+                    auto rarIt = m_authorizedRarGrants.find(rarKey);
                     if (rarIt != m_authorizedRarGrants.end())
                     {
                         if (rarIt->second <= 1)
@@ -1101,7 +1126,8 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     {
         if (params->isRar)
         {
-            auto rarIt = m_authorizedRarGrants.find(params->logicalSubframe);
+            AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
+            auto rarIt = m_authorizedRarGrants.find(rarKey);
             isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
         }
         else
@@ -1121,11 +1147,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         ++m_hdFddConflictDrops;
         if (params->repetitionIndex + 1 >= params->totalRepetitions)
         {
-            DlAccKey key{static_cast<uint8_t>(params->signalType),
-                         params->rnti,
-                         params->harqProcessId,
-                         params->logicalSubframe};
-            m_dlAccumulators.erase(key);
+            m_dlAccumulators.erase(MakeDlAccKey(*params));
             if (isPdsch && isAuthorizedPdsch && !params->isRar)
             {
                 m_authorizedDlGrants.erase(
@@ -1212,7 +1234,9 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             DlAccKey bcastKey{static_cast<uint8_t>(params->signalType),
                               0,
                               0,
-                              params->logicalSubframe};
+                              params->logicalSubframe,
+                              false,
+                              0};
             auto& acc = m_dlAccumulators[bcastKey];
             acc.mcs = params->mcs;
             acc.tbsBytes = tbsBytes;
@@ -1271,10 +1295,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     }
 
     // Case 2: DL MPDCCH, standalone DL control, or DL PDSCH repetition accumulation.
-    DlAccKey key{static_cast<uint8_t>(params->signalType),
-                 params->rnti,
-                 params->harqProcessId,
-                 params->logicalSubframe};
+    DlAccKey key = MakeDlAccKey(*params);
 
     auto& acc = m_dlAccumulators[key];
     acc.harqProcessId = params->harqProcessId;
@@ -1282,6 +1303,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     acc.mcs = params->mcs;
     acc.tbsBytes = params->tbsBytes;
     acc.numPrbs = static_cast<uint8_t>(params->activePrbs.size());
+    acc.narrowbandIndex = params->narrowbandIndex;
     acc.totalRepetitions = params->totalRepetitions;
     acc.isRar = params->isRar;
     acc.ceMode = params->ceMode;
@@ -1332,7 +1354,9 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                     {
                         if (dci->grant.isRar)
                         {
-                            ++m_authorizedRarGrants[dci->grant.dataStartAbsSf];
+                            AuthorizedRarGrantKey rarKey{dci->grant.dataStartAbsSf,
+                                                         dci->grant.startNarrowband};
+                            ++m_authorizedRarGrants[rarKey];
                         }
                         else if (m_rnti != 0 && dci->grant.rnti == m_rnti)
                         {
@@ -1373,7 +1397,8 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
 
     if (completed.isRar)
     {
-        auto rarIt = m_authorizedRarGrants.find(params->logicalSubframe);
+        AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
+        auto rarIt = m_authorizedRarGrants.find(rarKey);
         if (rarIt != m_authorizedRarGrants.end())
         {
             if (rarIt->second <= 1)

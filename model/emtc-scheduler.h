@@ -53,6 +53,32 @@ struct EmtcSchedulerUeInfo
 
 /**
  * @ingroup emtc
+ * @brief Result of reserving a single contiguous narrowband time window on DL or UL.
+ */
+struct EmtcNarrowbandWindowAllocation
+{
+    uint8_t startNarrowband{0}; ///< Allocated starting narrowband index
+    uint64_t startAbsSf{0};     ///< Allocated first subframe (inclusive)
+    uint64_t endAbsSf{0};       ///< Allocated last subframe (inclusive)
+};
+
+/**
+ * @ingroup emtc
+ * @brief Result of reserving a paired DL MPDCCH + PDSCH cross-subframe allocation
+ *        for RACH Msg2 RAR or Msg4 scheduling (3GPP TS 36.213 Sec. 9.1.5).
+ */
+struct EmtcPairedDlAllocation
+{
+    uint8_t mpdcchNarrowband{0};  ///< Allocated DL narrowband for MPDCCH
+    uint64_t mpdcchStartAbsSf{0}; ///< MPDCCH first subframe (inclusive)
+    uint64_t mpdcchEndAbsSf{0};   ///< MPDCCH last subframe (inclusive)
+    uint8_t dataNarrowband{0};    ///< Allocated DL narrowband for PDSCH
+    uint64_t dataStartAbsSf{0};   ///< PDSCH first subframe (inclusive)
+    uint64_t dataEndAbsSf{0};     ///< PDSCH last subframe (inclusive)
+};
+
+/**
+ * @ingroup emtc
  * @brief Base class for narrowband, repetition-aware, HD-FDD and NTN-aware eMTC MAC schedulers.
  *
  * Manages:
@@ -110,6 +136,60 @@ class EmtcScheduler : public Object
                             uint8_t numNbs,
                             uint64_t startSf,
                             uint64_t endSf);
+
+    /**
+     * @brief Find and atomically reserve the earliest conflict-free contiguous narrowband window
+     *        on @p dir starting at or after @p earliestStartSf.
+     * @param dir Downlink or Uplink.
+     * @param numNbs Number of contiguous narrowbands to reserve (>= 1).
+     * @param earliestStartSf Earliest permitted start subframe (inclusive).
+     * @param durationSf Number of consecutive subframes to reserve (>= 1).
+     * @param maxSearchSf Maximum forward subframe search horizon.
+     * @return Reserved narrowband window allocation, or std::nullopt if none fits within horizon.
+     */
+    std::optional<EmtcNarrowbandWindowAllocation> AllocateAndReserveNarrowbands(
+        EmtcDirection dir,
+        uint8_t numNbs,
+        uint64_t earliestStartSf,
+        uint16_t durationSf,
+        uint32_t maxSearchSf = 2048);
+
+    /**
+     * @brief Find and atomically reserve the earliest conflict-free paired DL MPDCCH + PDSCH
+     *        cross-subframe allocation (3GPP TS 36.213 Sec. 9.1.5).
+     *
+     * Guarantees dataStartAbsSf >= mpdcchEndAbsSf + minGapSubframes (at least 2 subframes for
+     * the eMTC MPDCCH-to-PDSCH retuning gap). Prefers placing MPDCCH and PDSCH on the same
+     * narrowband before falling back to cross-narrowband or later subframes.
+     *
+     * @param earliestMpdcchStartSf Earliest permitted MPDCCH start subframe (inclusive).
+     * @param mpdcchReps Number of consecutive MPDCCH repetition subframes (>= 1).
+     * @param dataReps Number of consecutive PDSCH repetition subframes (>= 1).
+     * @param minGapSubframes Minimum offset from mpdcchEndAbsSf to dataStartAbsSf (>= 2).
+     * @param maxSearchSf Maximum forward subframe search horizon.
+     * @return Reserved paired DL allocation, or std::nullopt if none fits within horizon.
+     */
+    std::optional<EmtcPairedDlAllocation> AllocateAndReservePairedDl(
+        uint64_t earliestMpdcchStartSf,
+        uint16_t mpdcchReps,
+        uint16_t dataReps,
+        uint16_t minGapSubframes = 2,
+        uint32_t maxSearchSf = 2048);
+
+    /**
+     * @brief Reserve a UE-local timeline busy window externally (e.g., for in-flight Msg4 RX).
+     * @param rnti UE C-RNTI.
+     * @param dir Link direction (DOWNLINK RX or UPLINK TX).
+     * @param startSf First UE-local subframe (inclusive).
+     * @param endSf Last UE-local subframe (inclusive).
+     */
+    void ReserveUeWindow(uint16_t rnti, EmtcDirection dir, uint64_t startSf, uint64_t endSf);
+
+    /**
+     * @brief Get the number of 6-PRB narrowbands configured for this cell.
+     * @return Configured narrowband count.
+     */
+    uint8_t GetNumNarrowbands() const;
 
     /**
      * @brief Clear per-UE local timeline reservations when a C-RNTI is retired.
