@@ -343,10 +343,16 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     uint16_t pucchReps = (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1;
     uint64_t harqFbSf = pdschEnd + 4 + ue.kOffsetMs;
 
-    // Check UE local timeline DL busy/HD-FDD constraint (offset DL by +halfRtt on UE timeline).
-    uint64_t halfRttSf = ue.kOffsetMs / 2;
-    uint64_t ueMpdcchStart = mpdcchStart + halfRttSf;
-    uint64_t uePdschEnd = pdschEnd + halfRttSf;
+    // Check UE local timeline DL busy/HD-FDD constraint using actual one-way NTN propagation
+    // delay (from SIB31 Common TA / 2) when available so HD-FDD guards align with real UE RX/TX.
+    const uint64_t halfRttFloor = (ue.oneWayPropDelayMs > 0.0)
+                                      ? static_cast<uint64_t>(std::floor(ue.oneWayPropDelayMs))
+                                      : static_cast<uint64_t>(ue.kOffsetMs / 2);
+    const uint64_t halfRttCeil = (ue.oneWayPropDelayMs > 0.0)
+                                     ? static_cast<uint64_t>(std::ceil(ue.oneWayPropDelayMs))
+                                     : static_cast<uint64_t>(ue.kOffsetMs / 2);
+    uint64_t ueMpdcchStart = mpdcchStart + halfRttFloor;
+    uint64_t uePdschEnd = pdschEnd + halfRttCeil;
     if (!IsUeFreeForWindow(ue.rnti,
                            EmtcDirection::DOWNLINK,
                            ue.duplexMode,
@@ -358,8 +364,9 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
 
     // When HARQ feedback is enabled, ensure the UL PUCCH ACK window is free of same-direction UL
     // collisions (TS 36.213 single-carrier UL) and HD-FDD DL/UL guard conflicts.
-    uint64_t uePucchStart = (harqFbSf > halfRttSf) ? (harqFbSf - halfRttSf) : 0;
-    uint64_t uePucchEnd = uePucchStart + pucchReps - 1;
+    uint64_t uePucchStart = (harqFbSf > halfRttCeil) ? (harqFbSf - halfRttCeil) : 0;
+    uint64_t uePucchEnd =
+        (harqFbSf + pucchReps - 1 > halfRttFloor) ? (harqFbSf + pucchReps - 1 - halfRttFloor) : 0;
     if (fbEnabled && !IsUeFreeForWindow(ue.rnti,
                                         EmtcDirection::UPLINK,
                                         ue.duplexMode,
@@ -543,12 +550,17 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     uint64_t puschEnd = puschStart + dataReps + extraResyncGapSf - 1;
 
-    // UE local timeline checks: DL MPDCCH at +halfRtt, UL PUSCH TX at -halfRtt.
-    uint64_t halfRttSf = ue.kOffsetMs / 2;
-    uint64_t ueMpdcchStart = mpdcchStart + halfRttSf;
-    uint64_t ueMpdcchEnd = mpdcchEnd + halfRttSf;
-    uint64_t uePuschStart = (puschStart > halfRttSf) ? (puschStart - halfRttSf) : 0;
-    uint64_t uePuschEnd = (puschEnd > halfRttSf) ? (puschEnd - halfRttSf) : 0;
+    // UE local timeline checks: DL MPDCCH at +oneWayDelay, UL PUSCH TX at -oneWayDelay.
+    const uint64_t halfRttFloor = (ue.oneWayPropDelayMs > 0.0)
+                                      ? static_cast<uint64_t>(std::floor(ue.oneWayPropDelayMs))
+                                      : static_cast<uint64_t>(ue.kOffsetMs / 2);
+    const uint64_t halfRttCeil = (ue.oneWayPropDelayMs > 0.0)
+                                     ? static_cast<uint64_t>(std::ceil(ue.oneWayPropDelayMs))
+                                     : static_cast<uint64_t>(ue.kOffsetMs / 2);
+    uint64_t ueMpdcchStart = mpdcchStart + halfRttFloor;
+    uint64_t ueMpdcchEnd = mpdcchEnd + halfRttCeil;
+    uint64_t uePuschStart = (puschStart > halfRttCeil) ? (puschStart - halfRttCeil) : 0;
+    uint64_t uePuschEnd = (puschEnd > halfRttFloor) ? (puschEnd - halfRttFloor) : 0;
 
     if (!IsUeFreeForWindow(ue.rnti,
                            EmtcDirection::DOWNLINK,

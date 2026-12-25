@@ -32,7 +32,8 @@ enum class EmtcSignalType : uint8_t
     DL_PDSCH = 2,     ///< Downlink PDSCH data transmission (single repetition subframe)
     UL_PRACH = 3,     ///< Uplink PRACH preamble (single repetition subframe)
     UL_PUSCH = 4,     ///< Uplink PUSCH data transmission (single repetition subframe)
-    UL_PUCCH = 5      ///< Uplink PUCCH HARQ-ACK/SR/CQI (single repetition subframe)
+    UL_PUCCH = 5,     ///< Uplink PUCCH HARQ-ACK/SR/CQI (single repetition subframe)
+    DL_CONTROL = 6    ///< Standalone non-HARQ DL control (TA Command, Paging)
 };
 
 /**
@@ -65,6 +66,7 @@ struct EmtcSpectrumSignalParameters : public SpectrumSignalParameters
     uint16_t repetitionIndex{0};                         ///< 0-based index of this repetition (0..R-1)
     uint16_t totalRepetitions{1};                        ///< Total repetition count R
     bool isHopSubframe{false};                           ///< True if UE retuned narrowband on this subframe
+    bool isRar{false};                                   ///< True if DL signal carries non-HARQ Msg2 RAR (RA-RNTI)
     EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};            ///< CE mode
     EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};   ///< UE category
     uint64_t logicalSubframe{0};                         ///< Scheduled eNB-reference subframe index

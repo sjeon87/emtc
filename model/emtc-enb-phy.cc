@@ -233,6 +233,12 @@ EmtcEnbPhy::BroadcastSystemInfo()
     sig->rnti = 0;
     sig->narrowbandIndex = 0;
     sig->activePrbs = prbs;
+    sig->mcs = 0;
+    sig->tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                            EMTC_PRBS_PER_NARROWBAND,
+                                            EmtcUeCategory::CAT_M1,
+                                            EmtcCeMode::CE_MODE_A,
+                                            EmtcDirection::DOWNLINK);
     sig->duration = MilliSeconds(EMTC_TTI_MS);
     sig->logicalSubframe = m_currentAbsSf;
     sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
@@ -293,13 +299,14 @@ EmtcEnbPhy::SendMpdcchDci(Ptr<EmtcMpdcchDciMessage> dci)
         auto sig = Create<EmtcSpectrumSignalParameters>();
         sig->signalType = EmtcSignalType::DL_MPDCCH;
         sig->cellId = m_cellId;
-        sig->rnti = grant.rnti;
+        sig->rnti = grant.isRar ? 0 : grant.rnti;
         sig->narrowbandIndex = nb;
         sig->activePrbs = prbs;
         sig->harqProcessId = grant.harqProcessId;
         sig->repetitionIndex = r;
         sig->totalRepetitions = reps;
         sig->isHopSubframe = hopped;
+        sig->isRar = grant.isRar;
         sig->ceMode = grant.ceMode;
         sig->logicalSubframe = grant.mpdcchStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
@@ -370,6 +377,7 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
         sig->repetitionIndex = r;
         sig->totalRepetitions = reps;
         sig->isHopSubframe = hopped;
+        sig->isRar = grant.isRar;
         sig->ceMode = grant.ceMode;
         sig->ueCategory =
             (grant.numNarrowbands > 1) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1;
@@ -408,18 +416,55 @@ EmtcEnbPhy::SendDlControl(uint16_t rnti, Ptr<EmtcControlMessage> msg, uint16_t r
         return;
     }
 
-    EmtcSchedulingGrant grant;
-    grant.rnti = rnti;
-    grant.direction = EmtcDirection::DOWNLINK;
-    grant.dataStartAbsSf = m_currentAbsSf;
-    grant.dataEndAbsSf = m_currentAbsSf + std::max<uint16_t>(1, repetitions) - 1;
-    grant.dataRepetitions = std::max<uint16_t>(1, repetitions);
-    grant.startNarrowband = 0;
-    grant.numNarrowbands = 1;
-    grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
-    grant.mcs = 0;
-    grant.tbsBytes = 19;
-    SendDlData(grant, nullptr, {msg});
+    // Transmit standalone non-HARQ DL control (TA Command, Paging) on DL_CONTROL (3GPP TS 36.321).
+    uint16_t reps = std::max<uint16_t>(1, repetitions);
+    Time feederDelay = (m_sib31.ntnEnabled && m_sib31.payloadType == EmtcNtnPayloadType::TRANSPARENT)
+                           ? m_sib31.feederLinkDelay
+                           : Seconds(0.0);
+    std::vector<uint16_t> prbs =
+        EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
+    const uint64_t logicalSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
+    const uint16_t tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                      EMTC_PRBS_PER_NARROWBAND,
+                                                      EmtcUeCategory::CAT_M1,
+                                                      EmtcCeMode::CE_MODE_A,
+                                                      EmtcDirection::DOWNLINK);
+
+    for (uint16_t r = 0; r < reps; ++r)
+    {
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = EmtcSignalType::DL_CONTROL;
+        sig->cellId = m_cellId;
+        sig->rnti = rnti;
+        sig->narrowbandIndex = 0;
+        sig->activePrbs = prbs;
+        sig->mcs = 0;
+        sig->tbsBytes = tbsBytes;
+        sig->repetitionIndex = r;
+        sig->totalRepetitions = reps;
+        sig->ceMode = EmtcCeMode::CE_MODE_A;
+        sig->ueCategory = EmtcUeCategory::CAT_M1;
+        sig->logicalSubframe = logicalSf;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
+                                                                           m_systemPrbs,
+                                                                           m_txPowerDbm,
+                                                                           prbs);
+        if (r == reps - 1)
+        {
+            sig->ctrlMsgList.push_back(msg);
+        }
+
+        Time txTimeOffset = MilliSeconds(r) + feederDelay;
+        if (txTimeOffset.IsStrictlyPositive())
+        {
+            Simulator::Schedule(txTimeOffset, &EmtcEnbPhy::TransmitOnDlChannel, this, sig);
+        }
+        else
+        {
+            TransmitOnDlChannel(sig);
+        }
+    }
 }
 
 void

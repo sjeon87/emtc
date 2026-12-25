@@ -21,6 +21,37 @@ NS_LOG_COMPONENT_DEFINE("EmtcUePhy");
 
 NS_OBJECT_ENSURE_REGISTERED(EmtcUePhy);
 
+namespace
+{
+
+/**
+ * @brief Compute linear-power average per-RE RSRP (dBm) across repetition subframes
+ *        per 3GPP TS 36.214 Sec. 5.1.1.
+ *
+ * @param rsrpSamples Per-subframe RSRP samples in dBm.
+ * @param fallbackDbm Fallback value when @p rsrpSamples is empty.
+ * @return Linear-averaged RSRP in dBm.
+ */
+double
+ComputeAverageRsrpDbm(const std::vector<double>& rsrpSamples, double fallbackDbm)
+{
+    if (rsrpSamples.empty())
+    {
+        return fallbackDbm;
+    }
+    double sumRsrpWatts = 0.0;
+    for (double sampleDbm : rsrpSamples)
+    {
+        if (sampleDbm > -200.0)
+        {
+            sumRsrpWatts += EmtcCommon::DbmToWatts(sampleDbm);
+        }
+    }
+    return EmtcCommon::WattsToDbm(sumRsrpWatts / static_cast<double>(rsrpSamples.size()));
+}
+
+} // namespace
+
 TypeId
 EmtcUePhy::GetTypeId()
 {
@@ -95,6 +126,8 @@ EmtcUePhy::DoDispose()
     NS_LOG_FUNCTION(this);
     m_sib31ReacqEvent.Cancel();
     m_dlAccumulators.clear();
+    m_authorizedDlGrants.clear();
+    m_authorizedRarGrants.clear();
     m_servingEnbMobility = nullptr;
     m_dlHarqEntity = nullptr;
     m_powerModel = nullptr;
@@ -119,6 +152,22 @@ EmtcUePhy::GetImsi() const
 void
 EmtcUePhy::SetRnti(uint16_t rnti)
 {
+    if (rnti != m_rnti)
+    {
+        m_authorizedDlGrants.clear();
+        for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
+        {
+            const uint16_t accRnti = std::get<1>(it->first);
+            if (accRnti != 0 && accRnti != rnti)
+            {
+                it = m_dlAccumulators.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
     m_rnti = rnti;
 }
 
@@ -221,6 +270,10 @@ EmtcUePhy::IsUlSynchronized() const
 {
     if (!m_sib31.ntnEnabled)
     {
+        if (m_ntnModel && m_ntnModel->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL)
+        {
+            return false;
+        }
         return true;
     }
     if (m_reacquiringSib31)
@@ -296,6 +349,10 @@ EmtcUePhy::CheckT430AndVisibility(EmtcNtnLinkState& outLinkState)
     outLinkState = GetCurrentNtnLinkState();
     if (!m_sib31.ntnEnabled)
     {
+        if (m_ntnModel && m_ntnModel->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL)
+        {
+            return false;
+        }
         return true;
     }
 
@@ -356,6 +413,40 @@ EmtcUePhy::CompleteSib31Reacquisition()
     if (!m_ntnSyncStatusCb.IsNull())
     {
         m_ntnSyncStatusCb(m_lastVisible, true);
+    }
+}
+
+void
+EmtcUePhy::PruneStaleAuthorizedGrants(uint64_t currentLogicalSf)
+{
+    constexpr uint64_t kRetentionWindowSf = 200;
+    if (currentLogicalSf <= kRetentionWindowSf)
+    {
+        return;
+    }
+    const uint64_t cutoffSf = currentLogicalSf - kRetentionWindowSf;
+    for (auto it = m_authorizedDlGrants.begin(); it != m_authorizedDlGrants.end();)
+    {
+        const uint64_t endSf = std::max(it->second.dataStartAbsSf, it->second.dataEndAbsSf);
+        if (endSf < cutoffSf)
+        {
+            it = m_authorizedDlGrants.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
+    }
+    for (auto it = m_authorizedRarGrants.begin(); it != m_authorizedRarGrants.end();)
+    {
+        if (it->first < cutoffSf)
+        {
+            it = m_authorizedRarGrants.erase(it);
+        }
+        else
+        {
+            ++it;
+        }
     }
 }
 
@@ -703,9 +794,9 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         return;
     }
 
-    // Filter unicast signals destined for other UEs.
+    // Filter unicast signals destined for other UEs (3GPP TS 36.213 Sec. 9.1.5 / TS 36.212).
     bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST) || (params->rnti == 0);
-    if (!isBroadcast && m_rnti != 0 && params->rnti != m_rnti)
+    if (!isBroadcast && params->rnti != m_rnti)
     {
         return;
     }
@@ -716,9 +807,12 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         return;
     }
 
-    // NTN elevation visibility check on DL.
+    // NTN elevation visibility and DL Doppler CFO check (applies even before initial OTA SIB31).
     double dlResidualCfoHz = params->residualFreqOffsetHz;
-    if (m_ntnModel && m_sib31.ntnEnabled && m_servingEnbMobility && m_dlSpectrumPhy->GetMobility())
+    const bool ntnActive =
+        m_sib31.ntnEnabled ||
+        (m_ntnModel && m_ntnModel->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL);
+    if (m_ntnModel && ntnActive && m_servingEnbMobility && m_dlSpectrumPhy->GetMobility())
     {
         EmtcNtnLinkState dlLink = m_ntnModel->ComputeLinkState(m_servingEnbMobility,
                                                                m_dlSpectrumPhy->GetMobility(),
@@ -735,6 +829,14 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             }
             return;
         }
+        if (!m_lastVisible)
+        {
+            m_lastVisible = true;
+            if (!m_ntnSyncStatusCb.IsNull())
+            {
+                m_ntnSyncStatusCb(true, IsUlSynchronized());
+            }
+        }
         if (!m_ntnModel->IsPreCompensationEnabled())
         {
             // Uncompensated DL Doppler affects OFDM reception severely in LEO.
@@ -750,15 +852,63 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     Time now = Simulator::Now();
     Time rxStart = (now > params->duration) ? (now - params->duration) : Seconds(0.0);
 
+    // 3GPP TS 36.213 Sec. 7.1 / 9.1.5: UE only attempts DL PDSCH reception/decoding when
+    // authorized by a prior successfully decoded MPDCCH DL DCI.
+    const bool isPdsch = (params->signalType == EmtcSignalType::DL_PDSCH);
+    bool isAuthorizedPdsch = false;
+    if (isPdsch)
+    {
+        if (params->isRar)
+        {
+            auto rarIt = m_authorizedRarGrants.find(params->logicalSubframe);
+            isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
+        }
+        else
+        {
+            AuthorizedDlGrantKey grantKey{params->harqProcessId, params->logicalSubframe};
+            auto grantIt = m_authorizedDlGrants.find(grantKey);
+            isAuthorizedPdsch =
+                (grantIt != m_authorizedDlGrants.end() && grantIt->second.rnti == params->rnti);
+        }
+    }
+
     // HD-FDD Type B UL->DL guard check (TS 36.211 / TS 36.213 Sec. 4.3):
     // Unicast DL reception must start at least m_hdFddSwitchGuard after UL TX completion.
-    if (m_duplexMode == EmtcDuplexMode::HD_FDD && !isBroadcast &&
+    if ((!isPdsch || isAuthorizedPdsch) && m_duplexMode == EmtcDuplexMode::HD_FDD && !isBroadcast &&
         m_txBusyUntil.IsStrictlyPositive() && rxStart < m_txBusyUntil + m_hdFddSwitchGuard)
     {
         ++m_hdFddConflictDrops;
         NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at rxStart="
                                 << rxStart.GetMilliSeconds() << " ms (txBusyUntil="
                                 << m_txBusyUntil.GetMilliSeconds() << " ms)");
+        return;
+    }
+
+    // Update DL per-RE RSRP (3GPP TS 36.214 Sec. 5.1.1) before channel-specific decode gating.
+    const std::size_t nVals =
+        params->psd ? params->psd->GetValuesN() : static_cast<std::size_t>(m_systemPrbs);
+    uint32_t validPrbs = 0;
+    for (uint16_t prb : params->activePrbs)
+    {
+        if (prb < nVals)
+        {
+            ++validPrbs;
+        }
+    }
+    double rsrpDbm = EmtcSpectrumValueHelper::ConvertRxPowerDbmToRsrpDbm(rxPowerDbm, validPrbs);
+    m_lastRsrpDbm = rsrpDbm;
+
+    if (isPdsch && !isAuthorizedPdsch)
+    {
+        double effSinrLinear =
+            m_errorModel->ComputeSubframeEffectiveSinr(rawSinrLinear,
+                                                       params->isHopSubframe,
+                                                       dlResidualCfoHz,
+                                                       params->residualTimingOffsetUs);
+        m_lastSinrDb = EmtcCommon::LinearToDb(effSinrLinear);
+        NS_LOG_LOGIC("UE RNTI=" << m_rnti << " ignoring unscheduled DL_PDSCH (harq="
+                                << static_cast<uint32_t>(params->harqProcessId)
+                                << ", sf=" << params->logicalSubframe << ") without MPDCCH DCI");
         return;
     }
 
@@ -783,26 +933,71 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                                    retuned,
                                                    dlResidualCfoHz,
                                                    params->residualTimingOffsetUs);
-
-    // Update DL per-RE RSRP (3GPP TS 36.214 Sec. 5.1.1) and SINR measurements.
-    const std::size_t nVals =
-        params->psd ? params->psd->GetValuesN() : static_cast<std::size_t>(m_systemPrbs);
-    uint32_t validPrbs = 0;
-    for (uint16_t prb : params->activePrbs)
-    {
-        if (prb < nVals)
-        {
-            ++validPrbs;
-        }
-    }
-    double rsrpDbm = EmtcSpectrumValueHelper::ConvertRxPowerDbmToRsrpDbm(rxPowerDbm, validPrbs);
-    m_lastRsrpDbm = rsrpDbm;
     m_lastSinrDb = EmtcCommon::LinearToDb(effSinrLinear);
 
-    // Case 1: Broadcast SIB1-BR / SIB31.
+    // Case 1: Broadcast SIB1-BR / SIB31 (3GPP TS 36.213 Sec. 7.1.7.2.7).
     if (params->signalType == EmtcSignalType::DL_BROADCAST)
     {
-        for (const auto& msg : params->ctrlMsgList)
+        const uint8_t numPrbs =
+            params->activePrbs.empty() ? EMTC_PRBS_PER_NARROWBAND
+                                       : static_cast<uint8_t>(params->activePrbs.size());
+        const uint16_t tbsBytes =
+            (params->tbsBytes > 0)
+                ? params->tbsBytes
+                : EmtcCommon::GetTbsBytes(params->mcs,
+                                          numPrbs,
+                                          EmtcUeCategory::CAT_M1,
+                                          params->ceMode,
+                                          EmtcDirection::DOWNLINK);
+        double combinedSinr = effSinrLinear;
+        double avgRsrpDbm = rsrpDbm;
+        std::list<Ptr<EmtcControlMessage>> ctrlMsgs = params->ctrlMsgList;
+
+        if (params->totalRepetitions > 1)
+        {
+            DlAccKey bcastKey{static_cast<uint8_t>(params->signalType),
+                              0,
+                              0,
+                              params->logicalSubframe};
+            auto& acc = m_dlAccumulators[bcastKey];
+            acc.mcs = params->mcs;
+            acc.tbsBytes = tbsBytes;
+            acc.numPrbs = numPrbs;
+            acc.totalRepetitions = params->totalRepetitions;
+            acc.ceMode = params->ceMode;
+            acc.ueCategory = EmtcUeCategory::CAT_M1;
+            acc.subframeSinrs.push_back(effSinrLinear);
+            acc.rsrpDbmSamples.push_back(rsrpDbm);
+            if (!params->ctrlMsgList.empty())
+            {
+                acc.ctrlMsgs = params->ctrlMsgList;
+            }
+            if (params->repetitionIndex + 1 < params->totalRepetitions)
+            {
+                return;
+            }
+            DlRepAccumulator completed = std::move(acc);
+            m_dlAccumulators.erase(bcastKey);
+            combinedSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
+            avgRsrpDbm = ComputeAverageRsrpDbm(completed.rsrpDbmSamples, m_lastRsrpDbm);
+            m_lastRsrpDbm = avgRsrpDbm;
+            ctrlMsgs = std::move(completed.ctrlMsgs);
+        }
+
+        double bler = m_errorModel->ComputeDataBler(combinedSinr,
+                                                    params->mcs,
+                                                    tbsBytes,
+                                                    params->ceMode,
+                                                    EmtcUeCategory::CAT_M1,
+                                                    EmtcDirection::DOWNLINK,
+                                                    numPrbs);
+        if (!m_errorModel->IsDecodedSuccessfully(bler))
+        {
+            return;
+        }
+
+        double combinedSinrDb = EmtcCommon::LinearToDb(combinedSinr);
+        for (const auto& msg : ctrlMsgs)
         {
             if (msg && msg->GetMessageType() == EmtcControlMessage::MessageType::SIB31_NTN)
             {
@@ -814,14 +1009,15 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             }
             if (!m_dlCtrlRxCb.IsNull())
             {
-                m_dlCtrlRxCb(msg, rsrpDbm, m_lastSinrDb);
+                m_dlCtrlRxCb(msg, avgRsrpDbm, combinedSinrDb);
             }
         }
         return;
     }
 
-    // Case 2: DL MPDCCH or DL PDSCH repetition accumulation.
+    // Case 2: DL MPDCCH, standalone DL control, or DL PDSCH repetition accumulation.
     DlAccKey key{static_cast<uint8_t>(params->signalType),
+                 params->rnti,
                  params->harqProcessId,
                  params->logicalSubframe};
 
@@ -832,6 +1028,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     acc.tbsBytes = params->tbsBytes;
     acc.numPrbs = static_cast<uint8_t>(params->activePrbs.size());
     acc.totalRepetitions = params->totalRepetitions;
+    acc.isRar = params->isRar;
     acc.ceMode = params->ceMode;
     acc.ueCategory = params->ueCategory;
     acc.subframeSinrs.push_back(effSinrLinear);
@@ -855,23 +1052,50 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     m_dlAccumulators.erase(key);
 
     // Linear-power average of per-RE RSRP across repetition subframes (3GPP TS 36.214 Sec. 5.1.1).
-    double avgRsrpDbm = m_lastRsrpDbm;
-    if (!completed.rsrpDbmSamples.empty())
-    {
-        double sumRsrpWatts = 0.0;
-        for (double sampleDbm : completed.rsrpDbmSamples)
-        {
-            if (sampleDbm > -200.0)
-            {
-                sumRsrpWatts += EmtcCommon::DbmToWatts(sampleDbm);
-            }
-        }
-        avgRsrpDbm = EmtcCommon::WattsToDbm(sumRsrpWatts /
-                                            static_cast<double>(completed.rsrpDbmSamples.size()));
-        m_lastRsrpDbm = avgRsrpDbm;
-    }
+    double avgRsrpDbm = ComputeAverageRsrpDbm(completed.rsrpDbmSamples, m_lastRsrpDbm);
+    m_lastRsrpDbm = avgRsrpDbm;
 
     if (params->signalType == EmtcSignalType::DL_MPDCCH)
+    {
+        double combinedSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
+        double bler = m_errorModel->ComputeControlBler(combinedSinr, completed.ceMode);
+        bool ok = m_errorModel->IsDecodedSuccessfully(bler);
+        if (ok)
+        {
+            PruneStaleAuthorizedGrants(params->logicalSubframe);
+            for (const auto& msg : completed.ctrlMsgs)
+            {
+                if (msg && msg->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                {
+                    auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                    if (dci)
+                    {
+                        if (dci->grant.isRar)
+                        {
+                            ++m_authorizedRarGrants[dci->grant.dataStartAbsSf];
+                        }
+                        else if (m_rnti != 0 && dci->grant.rnti == m_rnti)
+                        {
+                            AuthorizedDlGrantKey grantKey{dci->grant.harqProcessId,
+                                                          dci->grant.dataStartAbsSf};
+                            m_authorizedDlGrants[grantKey] = dci->grant;
+                        }
+                    }
+                }
+            }
+            if (!m_dlCtrlRxCb.IsNull())
+            {
+                double combDb = EmtcCommon::LinearToDb(combinedSinr);
+                for (const auto& msg : completed.ctrlMsgs)
+                {
+                    m_dlCtrlRxCb(msg, avgRsrpDbm, combDb);
+                }
+            }
+        }
+        return;
+    }
+
+    if (params->signalType == EmtcSignalType::DL_CONTROL)
     {
         double combinedSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
         double bler = m_errorModel->ComputeControlBler(combinedSinr, completed.ceMode);
@@ -886,6 +1110,45 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         }
         return;
     }
+
+    if (completed.isRar)
+    {
+        auto rarIt = m_authorizedRarGrants.find(params->logicalSubframe);
+        if (rarIt != m_authorizedRarGrants.end())
+        {
+            if (rarIt->second <= 1)
+            {
+                m_authorizedRarGrants.erase(rarIt);
+            }
+            else
+            {
+                --rarIt->second;
+            }
+        }
+
+        double bundleSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
+        double bler = m_errorModel->ComputeDataBler(bundleSinr,
+                                                    completed.mcs,
+                                                    completed.tbsBytes,
+                                                    completed.ceMode,
+                                                    completed.ueCategory,
+                                                    EmtcDirection::DOWNLINK,
+                                                    completed.numPrbs);
+        bool decodedOk = m_errorModel->IsDecodedSuccessfully(bler);
+        if (decodedOk && !completed.ctrlMsgs.empty() && !m_dlCtrlRxCb.IsNull())
+        {
+            double combinedSinrDb = EmtcCommon::LinearToDb(bundleSinr);
+            for (const auto& msg : completed.ctrlMsgs)
+            {
+                m_dlCtrlRxCb(msg, avgRsrpDbm, combinedSinrDb);
+            }
+        }
+        return;
+    }
+
+    // Consume single-use MPDCCH DL grant authorization upon PDSCH bundle completion.
+    AuthorizedDlGrantKey grantKey{completed.harqProcessId, params->logicalSubframe};
+    m_authorizedDlGrants.erase(grantKey);
 
     // DL PDSCH decoding (with HARQ soft combining).
     double bundleSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);

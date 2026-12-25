@@ -40,6 +40,7 @@ EmtcSpectrumSignalParameters::EmtcSpectrumSignalParameters(const EmtcSpectrumSig
       repetitionIndex(p.repetitionIndex),
       totalRepetitions(p.totalRepetitions),
       isHopSubframe(p.isHopSubframe),
+      isRar(p.isRar),
       ceMode(p.ceMode),
       ueCategory(p.ueCategory),
       logicalSubframe(p.logicalSubframe),
