@@ -195,8 +195,9 @@ class EmtcUePhy : public EmtcPhy
         bool ndi{true};
         uint8_t mcs{0};
         uint16_t tbsBytes{0};
-        uint8_t numPrbs{0};
-        uint16_t totalRepetitions{1};
+        uint8_t numPrbs{0};           ///< Allocated PRB count
+        uint16_t totalRepetitions{1}; ///< Total repetition count R
+        bool isRar{false};            ///< True if bundle carries non-HARQ Msg2 RAR (RA-RNTI)
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};
         std::vector<double> subframeSinrs;
@@ -211,6 +212,13 @@ class EmtcUePhy : public EmtcPhy
     void TransmitOnUlChannel(Ptr<EmtcSpectrumSignalParameters> params);
     bool CheckT430AndVisibility(EmtcNtnLinkState& outLinkState);
     void CompleteSib31Reacquisition();
+
+    /**
+     * @brief Remove expired unconsumed MPDCCH DL grant authorizations.
+     *
+     * @param currentLogicalSf Current eNB-reference logical subframe.
+     */
+    void PruneStaleAuthorizedGrants(uint64_t currentLogicalSf);
 
     uint64_t m_imsi{0};
     uint16_t m_rnti{0};
@@ -247,9 +255,16 @@ class EmtcUePhy : public EmtcPhy
     uint64_t m_t430ReacqCount{0};
     uint64_t m_ulResyncGapCount{0};
 
-    /// Key: (signalType, harqProcId, logicalSubframe)
-    using DlAccKey = std::tuple<uint8_t, uint8_t, uint64_t>;
+    /// Key: (signalType, rnti, harqProcId, logicalSubframe)
+    using DlAccKey = std::tuple<uint8_t, uint16_t, uint8_t, uint64_t>;
     std::map<DlAccKey, DlRepAccumulator> m_dlAccumulators;
+
+    /// Key: (harqProcId, dataStartAbsSf) for MPDCCH-authorized unicast DL PDSCH grants
+    using AuthorizedDlGrantKey = std::pair<uint8_t, uint64_t>;
+    std::map<AuthorizedDlGrantKey, EmtcSchedulingGrant> m_authorizedDlGrants;
+
+    /// Count of MPDCCH-authorized non-HARQ Msg2 RAR PDSCH assignments keyed by dataStartAbsSf
+    std::map<uint64_t, uint32_t> m_authorizedRarGrants;
 
     DlDataRxCallback m_dlDataRxCb;
     DlCtrlRxCallback m_dlCtrlRxCb;

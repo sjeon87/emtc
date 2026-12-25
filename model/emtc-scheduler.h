@@ -41,6 +41,7 @@ struct EmtcSchedulerUeInfo
     Ptr<EmtcHarqEntity> dlHarq;
     Ptr<EmtcHarqEntity> ulHarq;
     uint16_t kOffsetMs{0};              ///< Effective NTN K_offset for this UE (ms)
+    double oneWayPropDelayMs{0.0};      ///< One-way NTN propagation delay (ms, Common TA / 2)
     bool isReachableForDl{true};        ///< False during PSM / eDRX deep sleep
     bool isUlSynced{true};              ///< False during T430 re-acq or out-of-coverage
     bool freqHoppingEnabled{true};      ///< Enable eMTC narrowband hopping

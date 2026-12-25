@@ -395,10 +395,12 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
                 ueExtra = kIt->second;
             }
             ue.kOffsetMs = static_cast<uint16_t>(sib31.kCellOffsetMs + ueExtra);
+            ue.oneWayPropDelayMs = sib31.commonTaSec * 500.0;
         }
         else
         {
             ue.kOffsetMs = 0;
+            ue.oneWayPropDelayMs = 0.0;
         }
     }
 
@@ -635,19 +637,23 @@ EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combined
     uint64_t nowSf = m_phy->GetCurrentAbsSubframe();
     uint16_t kOffset = m_phy->GetSib31Config().ntnEnabled ? m_phy->GetSib31Config().kCellOffsetMs : 0;
 
-    // Schedule Msg2 RAR PDSCH starting 2 ms from now.
+    // Schedule Msg2 RAR MPDCCH (Type2-CSS, RA-RNTI) and RAR PDSCH (TS 36.213 Sec. 9.1.5).
     EmtcSchedulingGrant rarGrant;
     rarGrant.rnti = tempRnti;
     rarGrant.direction = EmtcDirection::DOWNLINK;
     rarGrant.ceMode = ceCfg.ceMode;
     rarGrant.isRar = true;
     rarGrant.startNarrowband = 0;
+    rarGrant.mpdcchStartNarrowband = 0;
     rarGrant.numNarrowbands = 1;
     rarGrant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
     rarGrant.mcs = 0;
     rarGrant.tbsBytes = 19;
+    rarGrant.mpdcchRepetitions = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
+    rarGrant.mpdcchStartAbsSf = nowSf + 1;
+    rarGrant.mpdcchEndAbsSf = rarGrant.mpdcchStartAbsSf + rarGrant.mpdcchRepetitions - 1;
     rarGrant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
-    rarGrant.dataStartAbsSf = nowSf + 2;
+    rarGrant.dataStartAbsSf = rarGrant.mpdcchEndAbsSf + 2;
     rarGrant.dataEndAbsSf = rarGrant.dataStartAbsSf + rarGrant.dataRepetitions - 1;
     rarGrant.kOffsetMs = kOffset;
     rarGrant.harqFeedbackEnabled = false;
@@ -682,6 +688,11 @@ EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combined
         m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
                                         0,
                                         1,
+                                        rarGrant.mpdcchStartAbsSf,
+                                        rarGrant.mpdcchEndAbsSf);
+        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
+                                        0,
+                                        1,
                                         rarGrant.dataStartAbsSf,
                                         rarGrant.dataEndAbsSf);
         m_scheduler->ReserveNarrowbands(EmtcDirection::UPLINK,
@@ -691,6 +702,9 @@ EmtcEnbMac::HandleRachPreamble(Ptr<EmtcRachPreambleMessage> msg, double combined
                                         msg3Grant.dataEndAbsSf);
     }
 
+    auto rarDci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+    rarDci->grant = rarGrant;
+    m_phy->SendMpdcchDci(rarDci);
     m_phy->SendDlData(rarGrant, nullptr, {rarMsg});
 }
 
@@ -724,12 +738,17 @@ EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double comb
     msg4Grant.ceMode = ue.ceMode;
     msg4Grant.isMsg4 = true;
     msg4Grant.startNarrowband = 0;
+    msg4Grant.mpdcchStartNarrowband = 0;
     msg4Grant.numNarrowbands = 1;
     msg4Grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
     msg4Grant.mcs = 0;
     msg4Grant.tbsBytes = 32;
+    // Allow at least 1 full HD-FDD Type B UL->DL guard subframe after Msg3 PUSCH ends at nowSf.
+    msg4Grant.mpdcchRepetitions = std::max<uint16_t>(1, ceCfg.mpdcchRepetitions);
+    msg4Grant.mpdcchStartAbsSf = nowSf + 2;
+    msg4Grant.mpdcchEndAbsSf = msg4Grant.mpdcchStartAbsSf + msg4Grant.mpdcchRepetitions - 1;
     msg4Grant.dataRepetitions = std::max<uint16_t>(1, ceCfg.msg4Repetitions);
-    msg4Grant.dataStartAbsSf = nowSf + 2;
+    msg4Grant.dataStartAbsSf = msg4Grant.mpdcchEndAbsSf + 2;
     msg4Grant.dataEndAbsSf = msg4Grant.dataStartAbsSf + msg4Grant.dataRepetitions - 1;
     msg4Grant.harqFeedbackEnabled = false;
 
@@ -744,6 +763,23 @@ EmtcEnbMac::HandleMsg3RrcRequest(Ptr<EmtcRrcConnRequestMessage> msg, double comb
         sib31.ntnEnabled ? sib31.defaultHarqFeedbackEnabled : m_defaultHarqFeedbackEnabled;
     msg4->kUeOffsetMs = 0;
 
+    if (m_scheduler)
+    {
+        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
+                                        0,
+                                        1,
+                                        msg4Grant.mpdcchStartAbsSf,
+                                        msg4Grant.mpdcchEndAbsSf);
+        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
+                                        0,
+                                        1,
+                                        msg4Grant.dataStartAbsSf,
+                                        msg4Grant.dataEndAbsSf);
+    }
+
+    auto msg4Dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+    msg4Dci->grant = msg4Grant;
+    m_phy->SendMpdcchDci(msg4Dci);
     m_phy->SendDlData(msg4Grant, nullptr, {msg4});
 
     ++m_rachSuccessCount;
@@ -1097,27 +1133,31 @@ EmtcUeMac::OnDlDataRx(uint8_t harqProcId,
     (void)bler;
     (void)repetitions;
 
+    // 3GPP TS 36.321 Sec. 5.3.1: only process DL-SCH TB and transmit HARQ feedback
+    // when a matching MPDCCH DL assignment was decoded for this HARQ process.
+    auto it = m_activeDlGrants.find(harqProcId);
+    if (it == m_activeDlGrants.end())
+    {
+        return;
+    }
+
+    EmtcSchedulingGrant grant = it->second;
+    m_activeDlGrants.erase(it);
+
     if (decodedOk && burst && m_dlRlc)
     {
         m_dlRlc->ReceiveTransportBlock(burst);
     }
 
     // Send PUCCH HARQ-ACK/NACK if expected grant has HARQ feedback enabled (Rel-17 configurable).
-    auto it = m_activeDlGrants.find(harqProcId);
-    if (it != m_activeDlGrants.end())
+    if (grant.harqFeedbackEnabled && m_phy && m_rachState == RachState::CONNECTED)
     {
-        EmtcSchedulingGrant grant = it->second;
-        m_activeDlGrants.erase(it);
-
-        if (grant.harqFeedbackEnabled && m_phy && m_rachState == RachState::CONNECTED)
-        {
-            auto fb = Create<EmtcHarqFeedbackMessage>();
-            fb->rnti = m_rnti;
-            fb->harqProcessId = harqProcId;
-            fb->ack = decodedOk;
-            fb->measuredSinrDb = combinedSinrDb;
-            m_phy->SendUlControl(fb, grant.harqFeedbackAbsSf, grant.pucchRepetitions, grant.ceMode);
-        }
+        auto fb = Create<EmtcHarqFeedbackMessage>();
+        fb->rnti = m_rnti;
+        fb->harqProcessId = harqProcId;
+        fb->ack = decodedOk;
+        fb->measuredSinrDb = combinedSinrDb;
+        m_phy->SendUlControl(fb, grant.harqFeedbackAbsSf, grant.pucchRepetitions, grant.ceMode);
     }
 }
 
@@ -1141,7 +1181,8 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
     }
     case EmtcControlMessage::MessageType::MPDCCH_DL_DCI: {
         auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
-        if (dci && dci->grant.rnti == m_rnti)
+        if (dci && !dci->grant.isRar && !dci->grant.isMsg4 && m_rnti != 0 &&
+            dci->grant.rnti == m_rnti)
         {
             m_activeDlGrants[dci->grant.harqProcessId] = dci->grant;
         }

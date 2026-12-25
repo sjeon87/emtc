@@ -435,11 +435,7 @@ EmtcHelper::AttachViaRach(const NetDeviceContainer& ueDevs,
         ueDev->GetPhy()->SetCellId(enbDev->GetCellId());
         ueDev->GetPhy()->SetServingEnbMobility(enbDev->GetNode()->GetObject<MobilityModel>());
 
-        if (enbDev->GetPhy()->GetSib31Config().ntnEnabled)
-        {
-            ueDev->GetPhy()->ApplySib31Config(enbDev->GetPhy()->GetSib31Config());
-        }
-
+        // SIB1-BR and Rel-17 SIB31 are acquired over-the-air before startTime (TS 36.331).
         Time t = startTime + stagger * i;
         Simulator::Schedule(t,
                             &EmtcUeRrc::StartRandomAccessConnection,
