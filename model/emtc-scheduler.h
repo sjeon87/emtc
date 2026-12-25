@@ -59,7 +59,8 @@ struct EmtcSchedulerUeInfo
  * - Cross-subframe scheduling delays:
  *   - DL: MPDCCH ends at n -> PDSCH starts at n + 2 -> HARQ-ACK at n_end + 4 + K_offset
  *   - UL: MPDCCH ends at n -> PUSCH starts at n + 4 + K_offset (plus Rel-17 256 ms UL re-sync gaps)
- * - HD-FDD UE conflict avoidance (enforcing 1 ms TX/RX switching guard on UE local timeline)
+ * - Decoupled DL/UL UE local timeline conflict avoidance (allowing simultaneous DL+UL in FD-FDD
+ *   while enforcing same-direction exclusion and HD-FDD Type B 1-subframe TX/RX switching guards)
  * - Cat-M1 (1 narrowband / 6 PRBs) and Cat-M2 (up to 4 narrowbands / 24 PRBs) allocation
  * - Rel-17 HARQ up to 32 processes and per-process HARQ feedback disabling
  */
@@ -143,8 +144,30 @@ class EmtcScheduler : public Object
                              bool hoppingEnabled,
                              uint16_t hopInterval,
                              uint8_t hopOffset);
-    bool IsUeFreeForWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf) const;
-    void MarkUeBusyWindow(uint16_t rnti, uint64_t startSf, uint64_t endSf, bool addGuard);
+    /**
+     * @brief Check whether a UE local timeline window is free of same-direction collisions
+     *        and (for HD-FDD Type B) opposite-direction TX/RX guard violations.
+     * @param rnti UE C-RNTI.
+     * @param dir Link direction of the candidate window (DOWNLINK RX or UPLINK TX).
+     * @param duplexMode UE duplex mode (HD_FDD enforces 1-subframe guard against opposite dir).
+     * @param startSf First UE-local subframe (inclusive).
+     * @param endSf Last UE-local subframe (inclusive).
+     * @return True if the window is free for scheduling, false otherwise.
+     */
+    bool IsUeFreeForWindow(uint16_t rnti,
+                           EmtcDirection dir,
+                           EmtcDuplexMode duplexMode,
+                           uint64_t startSf,
+                           uint64_t endSf) const;
+
+    /**
+     * @brief Mark a UE local timeline window as busy in the given direction.
+     * @param rnti UE C-RNTI.
+     * @param dir Link direction (DOWNLINK RX or UPLINK TX).
+     * @param startSf First UE-local subframe (inclusive).
+     * @param endSf Last UE-local subframe (inclusive).
+     */
+    void MarkUeBusyWindow(uint16_t rnti, EmtcDirection dir, uint64_t startSf, uint64_t endSf);
     void PruneOldReservations(uint64_t currentAbsSf);
 
     std::optional<EmtcSchedulingGrant> TryScheduleDlUe(uint64_t currentAbsSf,
@@ -154,7 +177,10 @@ class EmtcScheduler : public Object
 
     std::map<uint64_t, uint32_t> m_dlNbBitmap; ///< absSf -> occupied DL narrowband bitmask
     std::map<uint64_t, uint32_t> m_ulNbBitmap; ///< absSf -> occupied UL narrowband bitmask
-    std::map<uint16_t, std::set<uint64_t>> m_ueLocalBusySf; ///< RNTI -> UE local busy subframes
+    std::map<uint16_t, std::set<uint64_t>>
+        m_ueLocalDlBusySf; ///< RNTI -> UE local DL RX busy subframes
+    std::map<uint16_t, std::set<uint64_t>>
+        m_ueLocalUlBusySf; ///< RNTI -> UE local UL TX busy subframes
 };
 
 /**
