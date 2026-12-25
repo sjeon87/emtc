@@ -152,6 +152,22 @@ EmtcUePhy::GetImsi() const
 void
 EmtcUePhy::SetRnti(uint16_t rnti)
 {
+    if (rnti != m_rnti)
+    {
+        m_authorizedDlGrants.clear();
+        for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
+        {
+            const uint16_t accRnti = std::get<1>(it->first);
+            if (accRnti != 0 && accRnti != rnti)
+            {
+                it = m_dlAccumulators.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
+    }
     m_rnti = rnti;
 }
 
@@ -778,9 +794,9 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         return;
     }
 
-    // Filter unicast signals destined for other UEs.
+    // Filter unicast signals destined for other UEs (3GPP TS 36.213 Sec. 9.1.5 / TS 36.212).
     bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST) || (params->rnti == 0);
-    if (!isBroadcast && m_rnti != 0 && params->rnti != m_rnti)
+    if (!isBroadcast && params->rnti != m_rnti)
     {
         return;
     }
@@ -791,9 +807,12 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         return;
     }
 
-    // NTN elevation visibility check on DL.
+    // NTN elevation visibility and DL Doppler CFO check (applies even before initial OTA SIB31).
     double dlResidualCfoHz = params->residualFreqOffsetHz;
-    if (m_ntnModel && m_sib31.ntnEnabled && m_servingEnbMobility && m_dlSpectrumPhy->GetMobility())
+    const bool ntnActive =
+        m_sib31.ntnEnabled ||
+        (m_ntnModel && m_ntnModel->GetOrbitType() != EmtcNtnOrbitType::TERRESTRIAL);
+    if (m_ntnModel && ntnActive && m_servingEnbMobility && m_dlSpectrumPhy->GetMobility())
     {
         EmtcNtnLinkState dlLink = m_ntnModel->ComputeLinkState(m_servingEnbMobility,
                                                                m_dlSpectrumPhy->GetMobility(),
@@ -809,6 +828,14 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                 }
             }
             return;
+        }
+        if (!m_lastVisible)
+        {
+            m_lastVisible = true;
+            if (!m_ntnSyncStatusCb.IsNull())
+            {
+                m_ntnSyncStatusCb(true, IsUlSynchronized());
+            }
         }
         if (!m_ntnModel->IsPreCompensationEnabled())
         {
@@ -1047,7 +1074,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                         {
                             ++m_authorizedRarGrants[dci->grant.dataStartAbsSf];
                         }
-                        else if (m_rnti == 0 || dci->grant.rnti == m_rnti)
+                        else if (m_rnti != 0 && dci->grant.rnti == m_rnti)
                         {
                             AuthorizedDlGrantKey grantKey{dci->grant.harqProcessId,
                                                           dci->grant.dataStartAbsSf};
