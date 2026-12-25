@@ -1144,7 +1144,11 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     acc.totalRepetitions = params->totalRepetitions;
     acc.isRar = params->isRar;
     acc.ceMode = params->ceMode;
-    acc.ueCategory = params->ueCategory;
+    // 3GPP TS 36.213 Sec. 7.1.7.1 / TS 36.306 Sec. 4.1: unicast DL PDSCH decoding uses
+    // the receiving UE's own configured category (Cat-M1 vs Cat-M2) rather than signal metadata.
+    acc.ueCategory = (params->signalType == EmtcSignalType::DL_PDSCH && !params->isRar)
+                         ? m_ueCategory
+                         : params->ueCategory;
     acc.subframeSinrs.push_back(effSinrLinear);
     acc.rsrpDbmSamples.push_back(rsrpDbm);
 
@@ -1283,7 +1287,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                                 completed.mcs,
                                                 completed.tbsBytes,
                                                 completed.ceMode,
-                                                completed.ueCategory,
+                                                m_ueCategory,
                                                 EmtcDirection::DOWNLINK,
                                                 completed.numPrbs);
     bool decodedOk = m_errorModel->IsDecodedSuccessfully(bler);

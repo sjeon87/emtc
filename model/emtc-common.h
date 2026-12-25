@@ -278,7 +278,8 @@ struct EmtcSchedulingGrant
 {
     uint16_t rnti{0};                              ///< Target UE C-RNTI or T-C-RNTI
     EmtcDirection direction{EmtcDirection::DOWNLINK}; ///< DL assignment or UL grant
-    EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};      ///< CE Mode A or B
+    EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};          ///< CE Mode A or B
+    EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1}; ///< Target UE category (Cat-M1 or Cat-M2)
     uint8_t harqProcessId{0};                      ///< HARQ process ID (0..9)
     bool ndi{true};                                ///< New Data Indicator (true = new TB)
     uint8_t rv{0};                                 ///< Redundancy version (0..3)

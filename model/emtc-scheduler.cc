@@ -463,6 +463,7 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     grant.rnti = ue.rnti;
     grant.direction = EmtcDirection::DOWNLINK;
     grant.ceMode = ue.ceMode;
+    grant.ueCategory = ue.ueCategory;
     grant.harqProcessId = *harqId;
     grant.ndi = isRetx ? ue.dlHarq->GetTxProcess(*harqId).ndi : !ue.dlHarq->GetTxProcess(*harqId).ndi;
     grant.rv = isRetx ? static_cast<uint8_t>((ue.dlHarq->GetTxProcess(*harqId).retxCount + 1) % 4) : 0;
@@ -671,6 +672,7 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     grant.rnti = ue.rnti;
     grant.direction = EmtcDirection::UPLINK;
     grant.ceMode = ue.ceMode;
+    grant.ueCategory = ue.ueCategory;
     grant.harqProcessId = *harqId;
     grant.ndi = isRetx ? ue.ulHarq->GetTxProcess(*harqId).ndi : !ue.ulHarq->GetTxProcess(*harqId).ndi;
     grant.rv = isRetx ? static_cast<uint8_t>((ue.ulHarq->GetTxProcess(*harqId).retxCount + 1) % 4) : 0;
@@ -761,7 +763,9 @@ EmtcPfScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedul
         uint8_t mcs = 0;
         uint16_t reps = 1;
         EmtcCommon::SelectMcsAndRepetitions(sinrDb, ue.ueCategory, ue.ceMode, mcs, reps, dir);
-        uint8_t prbs = (ue.ueCategory == EmtcUeCategory::CAT_M2) ? 24 : 6;
+        uint8_t allocNbs =
+            (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+        uint8_t prbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
         uint16_t tbsBytes = EmtcCommon::GetTbsBytes(mcs, prbs, ue.ueCategory, ue.ceMode, dir);
         double instRate = (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(reps) * 1e-3);
         double avgRate =

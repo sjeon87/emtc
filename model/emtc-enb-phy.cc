@@ -21,6 +21,37 @@ NS_LOG_COMPONENT_DEFINE("EmtcEnbPhy");
 
 NS_OBJECT_ENSURE_REGISTERED(EmtcEnbPhy);
 
+namespace
+{
+
+/**
+ * @brief Resolve the UE category tag for a downlink scheduling grant.
+ *
+ * Propagates EmtcSchedulingGrant::ueCategory directly so 1-narrowband Cat-M2 allocations
+ * retain Cat-M2 per 3GPP TS 36.213 Sec. 7.1.7.1 and TS 36.306 Sec. 4.1, keeps common RA-RNTI
+ * RAR on Cat-M1, and preserves Cat-M2 labeling for legacy wideband grants that do not explicitly
+ * set ueCategory.
+ *
+ * @param grant Downlink scheduling grant.
+ * @return Effective UE category for the downlink signal.
+ */
+EmtcUeCategory
+ResolveGrantUeCategory(const EmtcSchedulingGrant& grant)
+{
+    if (grant.isRar)
+    {
+        return EmtcUeCategory::CAT_M1;
+    }
+    if (grant.ueCategory == EmtcUeCategory::CAT_M2 || grant.numNarrowbands > 1 ||
+        grant.numPrbs > EMTC_PRBS_PER_NARROWBAND)
+    {
+        return EmtcUeCategory::CAT_M2;
+    }
+    return EmtcUeCategory::CAT_M1;
+}
+
+} // namespace
+
 TypeId
 EmtcEnbPhy::GetTypeId()
 {
@@ -309,6 +340,7 @@ EmtcEnbPhy::SendMpdcchDci(Ptr<EmtcMpdcchDciMessage> dci)
         sig->isHopSubframe = hopped;
         sig->isRar = grant.isRar;
         sig->ceMode = grant.ceMode;
+        sig->ueCategory = ResolveGrantUeCategory(grant);
         sig->logicalSubframe = grant.mpdcchStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
@@ -378,8 +410,7 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
         sig->isHopSubframe = hopped;
         sig->isRar = grant.isRar;
         sig->ceMode = grant.ceMode;
-        sig->ueCategory =
-            (grant.numNarrowbands > 1) ? EmtcUeCategory::CAT_M2 : EmtcUeCategory::CAT_M1;
+        sig->ueCategory = ResolveGrantUeCategory(grant);
         sig->logicalSubframe = grant.dataStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
