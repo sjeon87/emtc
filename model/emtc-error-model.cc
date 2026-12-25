@@ -25,12 +25,27 @@ NS_OBJECT_ENSURE_REGISTERED(EmtcErrorModel);
 namespace
 {
 
-// Calibrated 50%-BLER inflection thresholds (dB) for Turbo-coded LTE/eMTC MCS 0..24.
-// At target SINR ~ threshold + 1.2 dB, BLER drops to ~10%; +2.0 dB drops below 1%.
-constexpr std::array<double, 25> kMcsBler50ThresholdDb = {
+// Calibrated 50%-BLER inflection thresholds (dB) for Turbo-coded DL PDSCH MCS 0..24
+// (TS 36.213 Table 7.1.7.1-1). At target SINR ~ threshold + 1.2 dB, BLER drops to ~10%.
+constexpr std::array<double, 25> kDlMcsBler50ThresholdDb = {
     -6.8, -5.5, -4.2, -2.8, -1.5, -0.2, 1.0,  2.2,  3.4,  4.5,  // MCS 0..9 (QPSK)
     5.2,  6.4,  7.6,  8.8,  10.0, 11.2, 12.4,                   // MCS 10..16 (16QAM)
     13.2, 14.5, 15.8, 17.0, 18.2, 19.5, 20.8, 22.0              // MCS 17..24 (64QAM)
+};
+
+// Calibrated 50%-BLER inflection thresholds (dB) for Turbo-coded UL PUSCH MCS 0..20
+// (TS 36.213 Table 8.6.1-1, 16QAM cap for eMTC UL).
+constexpr std::array<double, 21> kUlMcsBler50ThresholdDb = {
+    -6.8, -5.5, -4.2, -2.8, -1.5, -0.2, 1.0,  2.2,  3.4,  4.5,  5.7, // MCS 0..10 (QPSK)
+    6.4,  7.6,  8.8,  10.0, 11.2, 12.4, 14.5, 15.8, 17.0, 18.2       // MCS 11..20 (16QAM)
+};
+
+// Calibrated 50%-BLER inflection thresholds (dB) indexed by effective I_TBS 0..22.
+// Used when TBS capping steps down effective I_TBS below the signaled MCS index.
+constexpr std::array<double, 23> kItbsBler50ThresholdDb = {
+    -6.8, -5.5, -4.2, -2.8, -1.5, -0.2, 1.0,  2.2,  3.4,  4.5,  // I_TBS 0..9
+    6.4,  7.6,  8.8,  10.0, 11.2, 12.4,                         // I_TBS 10..15
+    14.5, 15.8, 17.0, 18.2, 19.5, 20.8, 22.0                    // I_TBS 16..22
 };
 
 constexpr double kPi = 3.14159265358979323846;
@@ -186,7 +201,9 @@ EmtcErrorModel::ComputeDataBler(double combinedSinrLinear,
                                 uint8_t mcs,
                                 uint16_t tbsBytes,
                                 EmtcCeMode ceMode,
-                                EmtcUeCategory cat) const
+                                EmtcUeCategory cat,
+                                EmtcDirection dir,
+                                uint8_t numPrbs) const
 {
     if (!m_errorModelEnabled)
     {
@@ -197,9 +214,37 @@ EmtcErrorModel::ComputeDataBler(double combinedSinrLinear,
         return 1.0;
     }
 
-    uint8_t clampedMcs = std::min(mcs, EmtcCommon::GetMaxMcs(cat, ceMode));
+    uint8_t clampedMcs = std::min(mcs, EmtcCommon::GetMaxMcs(cat, ceMode, dir));
+    uint8_t requestedItbs = EmtcCommon::GetItbs(clampedMcs, cat, ceMode, dir);
+    uint8_t maxPrbs = (cat == EmtcUeCategory::CAT_M1) ? 6 : 24;
+    uint8_t refPrbs = (numPrbs > 0) ? std::clamp<uint8_t>(numPrbs, 1, maxPrbs) : maxPrbs;
+
+    // Align BLER evaluation with the actual transmitted TBS when category/CE-mode capping
+    // steps down I_TBS below the signaled MCS index.
+    uint8_t effectiveItbs = requestedItbs;
+    if (tbsBytes > 0)
+    {
+        uint32_t tbsBits = static_cast<uint32_t>(tbsBytes) * 8U;
+        while (effectiveItbs > 0 && EmtcCommon::GetRawTbsBits(effectiveItbs, refPrbs) > tbsBits)
+        {
+            --effectiveItbs;
+        }
+    }
+
     double sinrDb = EmtcCommon::LinearToDb(combinedSinrLinear);
-    double thresholdDb = kMcsBler50ThresholdDb[clampedMcs];
+    double thresholdDb = 0.0;
+    if (effectiveItbs < requestedItbs)
+    {
+        uint8_t idx =
+            std::min<uint8_t>(effectiveItbs,
+                              static_cast<uint8_t>(kItbsBler50ThresholdDb.size() - 1));
+        thresholdDb = kItbsBler50ThresholdDb[idx];
+    }
+    else
+    {
+        thresholdDb = (dir == EmtcDirection::UPLINK) ? kUlMcsBler50ThresholdDb[clampedMcs]
+                                                     : kDlMcsBler50ThresholdDb[clampedMcs];
+    }
 
     // Small block-length coding gain adjustment (larger TBs have slightly steeper Turbo waterfall).
     double slope = (tbsBytes >= 64) ? 2.2 : 1.7;

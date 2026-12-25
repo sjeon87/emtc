@@ -159,6 +159,7 @@ class EmtcEnbPhy : public EmtcPhy
         bool ndi{true};
         uint8_t mcs{0};
         uint16_t tbsBytes{0};
+        uint8_t numPrbs{0};
         uint16_t totalRepetitions{1};
         EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};
         EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1};

@@ -572,6 +572,7 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
     acc.ndi = params->ndi;
     acc.mcs = params->mcs;
     acc.tbsBytes = params->tbsBytes;
+    acc.numPrbs = static_cast<uint8_t>(params->activePrbs.size());
     acc.totalRepetitions = params->totalRepetitions;
     acc.ceMode = params->ceMode;
     acc.ueCategory = params->ueCategory;
@@ -634,7 +635,9 @@ EmtcEnbPhy::ProcessUlRxAfterFeeder(Ptr<const EmtcSpectrumSignalParameters> param
                                                 completed.mcs,
                                                 completed.tbsBytes,
                                                 completed.ceMode,
-                                                completed.ueCategory);
+                                                completed.ueCategory,
+                                                EmtcDirection::UPLINK,
+                                                completed.numPrbs);
     bool decodedOk = m_errorModel->IsDecodedSuccessfully(bler);
     double combinedSinrDb = EmtcCommon::LinearToDb(totalCombinedSinr);
 
