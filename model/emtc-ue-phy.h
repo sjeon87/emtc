@@ -22,6 +22,7 @@
 #include <list>
 #include <map>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ns3
@@ -302,6 +303,8 @@ class EmtcUePhy : public EmtcPhy
     double m_closedLoopTaUs{0.0};         ///< Closed-loop TA command offset (us)
     uint64_t m_nextUlTxEventSeq{0};       ///< Monotonic key generator for pending UL TX events
     std::map<uint64_t, EventId> m_pendingUlTxEvents; ///< Tracked deferred UL RF TX events
+    /// Active and scheduled UL PUCCH transmission windows [start, end) to prevent self-overlap
+    std::vector<std::pair<Time, Time>> m_ulPucchWindows;
 
     // HD-FDD active TX/RX window tracking
     Time m_txBusyUntil{Seconds(0.0)};

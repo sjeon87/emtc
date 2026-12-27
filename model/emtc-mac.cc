@@ -1107,6 +1107,7 @@ EmtcUeMac::DoDispose()
     m_dlHarq = nullptr;
     m_activeDlGrants.clear();
     m_ulHarqBuffers.clear();
+    m_sendCqiOnNextPeriodicTick = false;
     m_rachResultCb.Nullify();
     m_pagingRxCb.Nullify();
     Object::DoDispose();
@@ -1162,6 +1163,7 @@ EmtcUeMac::SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel)
     m_ceMode = ceMode;
     m_ceLevel = ceLevel;
     m_rachState = RachState::CONNECTED;
+    m_sendCqiOnNextPeriodicTick = false;
     if (m_phy)
     {
         m_phy->SetRnti(rnti);
@@ -1195,6 +1197,7 @@ EmtcUeMac::ReleaseConnection()
     m_rnti = 0;
     m_tempCRnti = 0;
     m_rachState = RachState::IDLE;
+    m_sendCqiOnNextPeriodicTick = false;
     if (m_phy)
     {
         m_phy->SetRnti(0);
@@ -1349,6 +1352,19 @@ EmtcUeMac::OnContentionResolutionTimeout()
     OnRarWindowTimeout();
 }
 
+uint16_t
+EmtcUeMac::GetPucchControlRepetitions() const
+{
+    // 3GPP TS 36.213 Sec. 10.1.2.2.1 / TS 36.331 Sec. 6.3.2:
+    // pucch-NumRepetitionCE-ModeB-r13 in {4, 8, 16, 32} (minimum 4);
+    // pucch-NumRepetitionCE-ModeA-r13 in {1, 2, 4, 8}.
+    if (m_ceMode == EmtcCeMode::CE_MODE_B)
+    {
+        return (m_ceLevel == EmtcCeLevel::CE_LEVEL_3) ? 8 : 4;
+    }
+    return 1;
+}
+
 void
 EmtcUeMac::NotifyUlDataQueued()
 {
@@ -1362,7 +1378,7 @@ EmtcUeMac::NotifyUlDataQueued()
         auto bsr = Create<EmtcBsrMessage>();
         bsr->rnti = m_rnti;
         bsr->bufferBytes = bufBytes;
-        m_phy->SendUlControl(bsr, 0, (m_ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1, m_ceMode);
+        m_phy->SendUlControl(bsr, 0, GetPucchControlRepetitions(), m_ceMode);
     }
 }
 
@@ -1374,16 +1390,24 @@ EmtcUeMac::SendPeriodicBsrAndCqi()
         return;
     }
 
-    if (m_ulRlc && m_ulRlc->GetBufferBytes() > 0)
+    const uint16_t pucchReps = GetPucchControlRepetitions();
+    const uint32_t ulBufBytes = m_ulRlc ? m_ulRlc->GetBufferBytes() : 0;
+
+    if (ulBufBytes > 0 && !m_sendCqiOnNextPeriodicTick)
     {
         auto bsr = Create<EmtcBsrMessage>();
         bsr->rnti = m_rnti;
-        bsr->bufferBytes = m_ulRlc->GetBufferBytes();
-        m_phy->SendUlControl(bsr, 0, (m_ceMode == EmtcCeMode::CE_MODE_B) ? 4 : 1, m_ceMode);
+        bsr->bufferBytes = ulBufBytes;
+        if (m_phy->SendUlControl(bsr, 0, pucchReps, m_ceMode))
+        {
+            m_sendCqiOnNextPeriodicTick = true;
+        }
     }
     else
     {
-        // Only send standalone CQI when not transmitting BSR to reduce HD-FDD UL control load.
+        // Transmit periodic CQI with CE-mode-compliant PUCCH repetitions (TS 36.213 Sec. 7.2 /
+        // 10.1.2.2.1), alternating with periodic BSR under UL backlog so CQI is never starved
+        // while preventing same-subframe UL_PUCCH self-collision.
         auto cqi = Create<EmtcCqiReportMessage>();
         cqi->rnti = m_rnti;
         cqi->rsrpDbm = m_phy->GetLastRsrpDbm();
@@ -1393,7 +1417,10 @@ EmtcUeMac::SendPeriodicBsrAndCqi()
                                             m_ceMode,
                                             cqi->recommendedMcs,
                                             cqi->recommendedReps);
-        m_phy->SendUlControl(cqi, 0, 1, m_ceMode);
+        if (m_phy->SendUlControl(cqi, 0, pucchReps, m_ceMode) || ulBufBytes == 0)
+        {
+            m_sendCqiOnNextPeriodicTick = false;
+        }
     }
 
     Time nextPeriod = m_bsrPeriod;
@@ -1476,6 +1503,7 @@ EmtcUeMac::OnDlDataRx(uint8_t harqProcId,
 void
 EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb)
 {
+    (void)sinrDb;
     if (!msg || !m_phy)
     {
         return;
@@ -1579,6 +1607,8 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
         m_phy->ApplyClosedLoopTaAdjustment(rar->timingAdvanceUs);
 
         // Transmit Msg3 RRCConnectionRequest on granted PUSCH resource.
+        // 3GPP TS 36.213 Sec. 7.2: report per-subframe effective DL SINR for initial link
+        // adaptation rather than the repetition-combined RAR decoding SINR passed in sinrDb.
         auto msg3 = Create<EmtcRrcConnRequestMessage>();
         msg3->imsi = m_imsi;
         msg3->tempCRnti = m_tempCRnti;
@@ -1586,7 +1616,7 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
         msg3->duplexMode = m_phy->GetDuplexMode();
         msg3->ceLevel = m_ceLevel;
         msg3->measuredRsrpDbm = rsrpDbm;
-        msg3->measuredSinrDb = sinrDb;
+        msg3->measuredSinrDb = m_phy->GetLastSinrDb();
 
         m_rachState = RachState::WAIT_MSG4;
         m_phy->SendUlData(rar->msg3Grant, nullptr, {msg3});
@@ -1620,6 +1650,7 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
         m_rnti = msg4->rnti;
         m_ceMode = msg4->ceMode;
         m_rachState = RachState::CONNECTED;
+        m_sendCqiOnNextPeriodicTick = false;
         m_phy->SetRnti(m_rnti);
 
         if (m_dlHarq)

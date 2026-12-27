@@ -15464,6 +15464,1629 @@ class EmtcSimultaneousRachRarAndSchedulingTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Sec. 7.2 (per-subframe DL SINR reporting and link adaptation
+ *        seeded from Msg3 and periodic CQI) and TS 36.213 Sec. 10.1.2.2.1 / TS 36.331 Sec. 6.3.2
+ *        (CE Mode B PUCCH repetition count >= 4 in {4, 8, 16, 32} for CQI_REPORT, and non-starved
+ *        periodic CQI when UL RLC buffer > 0).
+ */
+class EmtcMsg3SinrAndModeBCqiPucchTestCase : public TestCase
+{
+  public:
+    EmtcMsg3SinrAndModeBCqiPucchTestCase()
+        : TestCase("eMTC Msg3 per-subframe DL SINR seeding and CE Mode B CQI PUCCH repetitions")
+    {
+    }
+
+  private:
+    static constexpr double kDlFreqHz = 1.8e9;          ///< DL carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9;         ///< UL carrier frequency (Hz)
+    static constexpr uint16_t kSystemPrbs = 25;         ///< 5 MHz carrier bandwidth (25 PRBs)
+    static constexpr double kEnbTxPowerDbm = 43.0;      ///< eNB rated TX power (dBm)
+    static constexpr double kUeTxPowerDbm = 23.0;       ///< UE Power Class 3 TX power (dBm)
+    static constexpr double kEnbNoiseFigureDb = 5.0;    ///< eNB receiver noise figure (dB)
+    static constexpr double kUeNoiseFigureDb = 7.0;     ///< UE receiver noise figure (dB)
+
+    /**
+     * @brief Captured over-the-air Msg3 RRCConnectionRequest transmitted on UL PUSCH.
+     */
+    struct CapturedMsg3
+    {
+        Time txTime;                                          ///< Final-rep TX start timestamp
+        uint64_t imsi{0};                                     ///< UE IMSI
+        uint16_t tempCRnti{0};                                ///< Temporary C-RNTI
+        EmtcCeLevel ceLevel{EmtcCeLevel::CE_LEVEL_0};         ///< RACH CE level
+        double measuredRsrpDbm{-200.0};                       ///< Reported DL RSRP (dBm)
+        double measuredSinrDb{-200.0};                        ///< Reported DL SINR (dB)
+        uint16_t puschReps{1};                                ///< Msg3 PUSCH repetitions
+    };
+
+    /**
+     * @brief Captured over-the-air UL_PUCCH subframe (all repetitions 0..R-1).
+     */
+    struct CapturedUlPucchSf
+    {
+        Time txTime;                                          ///< Subframe TX start timestamp
+        uint16_t rnti{0};                                     ///< UE C-RNTI
+        uint64_t imsi{0};                                     ///< UE IMSI
+        EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};             ///< Active CE mode on PUCCH
+        uint64_t logicalSubframe{0};                          ///< Bundle logical subframe
+        uint16_t repetitionIndex{0};                          ///< Zero-based repetition index
+        uint16_t totalRepetitions{1};                         ///< Total repetitions R
+        bool hasBsr{false};                                   ///< Carries BSR on final rep
+        uint32_t bsrBytes{0};                                 ///< Reported BSR bytes
+        bool hasCqi{false};                                   ///< Carries CQI_REPORT on final rep
+        double cqiSinrDb{-200.0};                             ///< Reported CQI SINR (dB)
+        uint8_t cqiRecMcs{0};                                 ///< Recommended MCS in CQI
+        uint16_t cqiRecReps{1};                               ///< Recommended repetitions in CQI
+        bool hasHarqFb{false};                                ///< Carries HARQ_FEEDBACK
+    };
+
+    /**
+     * @brief Captured over-the-air UL control message (across UL_PUCCH or UL_PUSCH).
+     */
+    struct CapturedUlCtrlMsg
+    {
+        Time txTime;                                          ///< Final-rep TX start timestamp
+        EmtcSignalType signalType{EmtcSignalType::UL_PUCCH};  ///< UL channel carrying message
+        EmtcControlMessage::MessageType msgType{
+            EmtcControlMessage::MessageType::CQI_REPORT};     ///< Control message type
+        uint16_t rnti{0};                                     ///< UE RNTI
+        EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A};             ///< Signal CE mode
+        uint16_t totalRepetitions{1};                         ///< Signal total repetitions
+        double cqiSinrDb{-200.0};                             ///< CQI sinrDb (for CQI_REPORT)
+    };
+
+    /**
+     * @brief Captured eNB DL scheduling grant from EmtcEnbMac Scheduling trace.
+     */
+    struct CapturedDlSchedGrant
+    {
+        uint64_t absSf{0};      ///< Scheduling subframe
+        uint16_t rnti{0};       ///< Target UE C-RNTI
+        uint8_t mcs{0};         ///< Selected DL MCS
+        uint16_t tbsBytes{0};   ///< Transport block size (bytes)
+        uint16_t dataReps{1};   ///< Selected PDSCH repetitions
+        uint8_t harqProcId{0};  ///< HARQ process ID
+    };
+
+    /**
+     * @brief Captured over-the-air DL MPDCCH DCI grant.
+     */
+    struct CapturedDlDci
+    {
+        Time txTime;                                     ///< Final-rep TX start timestamp
+        uint16_t rnti{0};                                ///< Target RNTI
+        bool isRar{false};                               ///< True for Msg2 RAR DCI
+        bool isMsg4{false};                              ///< True for Msg4 DCI
+        uint8_t mcs{0};                                  ///< Granted MCS
+        uint16_t mpdcchReps{1};                          ///< MPDCCH repetitions
+        uint16_t dataReps{1};                            ///< PDSCH repetitions
+        uint16_t pucchReps{1};                           ///< PUCCH HARQ-ACK repetitions
+        uint64_t mpdcchStartSf{0};                       ///< MPDCCH start subframe
+    };
+
+    /**
+     * @brief Aggregate capture buffers owned on the caller stack outside CellRig.
+     */
+    struct CaptureStore
+    {
+        std::vector<CapturedMsg3> msg3s;               ///< Captured Msg3 requests
+        std::vector<CapturedUlPucchSf> ulPucchSfs;     ///< Captured UL_PUCCH subframes
+        std::vector<CapturedUlCtrlMsg> ulCtrlMsgs;     ///< Captured UL control messages
+        std::vector<CapturedDlSchedGrant> dlGrants;    ///< Captured eNB DL grants
+        std::vector<CapturedDlDci> dlDcis;             ///< Captured DL MPDCCH DCIs
+    };
+
+    /**
+     * @brief Compute deterministic DL pathloss (dB) producing an exact raw per-subframe DL SINR.
+     *
+     * @param targetRawSinrDb Desired raw per-subframe DL SINR (dB).
+     * @param systemPrbs LTE carrier bandwidth in PRBs.
+     * @return Required DL propagation loss (dB).
+     */
+    static double ComputeDlLossDbForRawSinr(double targetRawSinrDb, uint16_t systemPrbs)
+    {
+        const double txPsdDbmPerHz =
+            kEnbTxPowerDbm -
+            10.0 * std::log10(static_cast<double>(systemPrbs) * EMTC_PRB_BANDWIDTH_HZ);
+        const double noisePsdDbmPerHz = EMTC_THERMAL_NOISE_DBM_PER_HZ + kUeNoiseFigureDb;
+        return (txPsdDbmPerHz - noisePsdDbmPerHz) - targetRawSinrDb;
+    }
+
+    /**
+     * @brief Compute deterministic UL pathloss (dB) producing an exact raw per-subframe UL SINR
+     *        for a given active PRB allocation (1 PRB for PUCCH, 6 PRBs for Cat-M1 PUSCH/PRACH).
+     *
+     * @param targetRawSinrDb Desired raw per-subframe UL SINR (dB).
+     * @param activePrbs Number of active UL PRBs sharing kUeTxPowerDbm.
+     * @return Required UL propagation loss (dB).
+     */
+    static double ComputeUlLossDbForRawSinr(double targetRawSinrDb, uint8_t activePrbs)
+    {
+        const double txPsdDbmPerHz =
+            kUeTxPowerDbm -
+            10.0 * std::log10(static_cast<double>(activePrbs) * EMTC_PRB_BANDWIDTH_HZ);
+        const double noisePsdDbmPerHz = EMTC_THERMAL_NOISE_DBM_PER_HZ + kEnbNoiseFigureDb;
+        return (txPsdDbmPerHz - noisePsdDbmPerHz) - targetRawSinrDb;
+    }
+
+    /**
+     * @brief Compute expected per-subframe effective SINR (dB) from raw SINR (dB) via
+     *        EmtcErrorModel (accounting for low-SINR channel-estimation implementation loss).
+     *
+     * @param rawSinrDb Raw per-subframe SINR (dB).
+     * @return Per-subframe effective SINR (dB).
+     */
+    static double ComputeExpectedEffectiveSinrDb(double rawSinrDb)
+    {
+        Ptr<EmtcErrorModel> em = CreateObject<EmtcErrorModel>();
+        double effLin = em->ComputeSubframeEffectiveSinr(EmtcCommon::DbToLinear(rawSinrDb),
+                                                         false,
+                                                         0.0,
+                                                         0.0);
+        return EmtcCommon::LinearToDb(effLin);
+    }
+
+    /**
+     * @brief Check whether a PUCCH repetition count belongs to TS 36.331 Sec. 6.3.2
+     *        pucch-NumRepetitionCE-ModeB-r13 = {4, 8, 16, 32}.
+     *
+     * @param reps PUCCH repetition count.
+     * @return True if reps is in {4, 8, 16, 32}.
+     */
+    static bool IsValidModeBPucchReps(uint16_t reps)
+    {
+        return reps == 4 || reps == 8 || reps == 16 || reps == 32;
+    }
+
+    /**
+     * @brief Check whether a PUCCH repetition count belongs to TS 36.331 Sec. 6.3.2
+     *        pucch-NumRepetitionCE-ModeA-r13 = {1, 2, 4, 8}.
+     *
+     * @param reps PUCCH repetition count.
+     * @return True if reps is in {1, 2, 4, 8}.
+     */
+    static bool IsValidModeAPucchReps(uint16_t reps)
+    {
+        return reps == 1 || reps == 2 || reps == 4 || reps == 8;
+    }
+
+    /**
+     * @brief SpectrumChannel TxSigParams hook capturing UL Msg3, PUCCH subframes, and UL control.
+     *
+     * @param store Destination capture store.
+     * @param baseParams Transmitted spectrum signal parameters.
+     */
+    static void OnUlTxSigParams(CaptureStore* store, Ptr<SpectrumSignalParameters> baseParams)
+    {
+        if (!store || !baseParams)
+        {
+            return;
+        }
+        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!sig)
+        {
+            return;
+        }
+
+        const Time now = Simulator::Now();
+        if (sig->signalType == EmtcSignalType::UL_PUCCH)
+        {
+            CapturedUlPucchSf rec;
+            rec.txTime = now;
+            rec.rnti = sig->rnti;
+            rec.imsi = sig->imsi;
+            rec.ceMode = sig->ceMode;
+            rec.logicalSubframe = sig->logicalSubframe;
+            rec.repetitionIndex = sig->repetitionIndex;
+            rec.totalRepetitions = sig->totalRepetitions;
+            for (const auto& msg : sig->ctrlMsgList)
+            {
+                if (!msg)
+                {
+                    continue;
+                }
+                if (msg->GetMessageType() == EmtcControlMessage::MessageType::BSR)
+                {
+                    auto bsr = DynamicCast<EmtcBsrMessage>(msg);
+                    if (bsr)
+                    {
+                        rec.hasBsr = true;
+                        rec.bsrBytes = bsr->bufferBytes;
+                    }
+                }
+                else if (msg->GetMessageType() == EmtcControlMessage::MessageType::CQI_REPORT)
+                {
+                    auto cqi = DynamicCast<EmtcCqiReportMessage>(msg);
+                    if (cqi)
+                    {
+                        rec.hasCqi = true;
+                        rec.cqiSinrDb = cqi->sinrDb;
+                        rec.cqiRecMcs = cqi->recommendedMcs;
+                        rec.cqiRecReps = cqi->recommendedReps;
+                    }
+                }
+                else if (msg->GetMessageType() == EmtcControlMessage::MessageType::HARQ_FEEDBACK)
+                {
+                    rec.hasHarqFb = true;
+                }
+            }
+            store->ulPucchSfs.push_back(rec);
+        }
+
+        for (const auto& msg : sig->ctrlMsgList)
+        {
+            if (!msg)
+            {
+                continue;
+            }
+            const auto type = msg->GetMessageType();
+            if (type == EmtcControlMessage::MessageType::RRC_CONN_REQUEST)
+            {
+                auto req = DynamicCast<EmtcRrcConnRequestMessage>(msg);
+                if (req)
+                {
+                    store->msg3s.push_back(CapturedMsg3{now,
+                                                        req->imsi,
+                                                        req->tempCRnti,
+                                                        req->ceLevel,
+                                                        req->measuredRsrpDbm,
+                                                        req->measuredSinrDb,
+                                                        sig->totalRepetitions});
+                }
+            }
+            else if (type == EmtcControlMessage::MessageType::BSR ||
+                     type == EmtcControlMessage::MessageType::CQI_REPORT)
+            {
+                CapturedUlCtrlMsg entry;
+                entry.txTime = now;
+                entry.signalType = sig->signalType;
+                entry.msgType = type;
+                entry.rnti = sig->rnti;
+                entry.ceMode = sig->ceMode;
+                entry.totalRepetitions = sig->totalRepetitions;
+                if (type == EmtcControlMessage::MessageType::CQI_REPORT)
+                {
+                    auto cqi = DynamicCast<EmtcCqiReportMessage>(msg);
+                    if (cqi)
+                    {
+                        entry.cqiSinrDb = cqi->sinrDb;
+                    }
+                }
+                store->ulCtrlMsgs.push_back(entry);
+            }
+        }
+    }
+
+    /**
+     * @brief SpectrumChannel TxSigParams hook capturing DL MPDCCH DCI grants.
+     *
+     * @param store Destination capture store.
+     * @param baseParams Transmitted spectrum signal parameters.
+     */
+    static void OnDlTxSigParams(CaptureStore* store, Ptr<SpectrumSignalParameters> baseParams)
+    {
+        if (!store || !baseParams)
+        {
+            return;
+        }
+        auto sig = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!sig || sig->signalType != EmtcSignalType::DL_MPDCCH)
+        {
+            return;
+        }
+        for (const auto& msg : sig->ctrlMsgList)
+        {
+            if (msg && msg->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+            {
+                auto dci = DynamicCast<EmtcMpdcchDciMessage>(msg);
+                if (dci)
+                {
+                    store->dlDcis.push_back(CapturedDlDci{Simulator::Now(),
+                                                          dci->grant.rnti,
+                                                          dci->grant.isRar,
+                                                          dci->grant.isMsg4,
+                                                          dci->grant.mcs,
+                                                          dci->grant.mpdcchRepetitions,
+                                                          dci->grant.dataRepetitions,
+                                                          dci->grant.pucchRepetitions,
+                                                          dci->grant.mpdcchStartAbsSf});
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief EmtcEnbMac Scheduling trace hook capturing DL scheduling grants.
+     *
+     * @param store Destination capture store.
+     * @param absSf Scheduling subframe.
+     * @param rnti Target UE RNTI.
+     * @param isUl True for UL grant, false for DL assignment.
+     * @param mcs Selected MCS.
+     * @param tbsBytes Transport block size (bytes).
+     * @param reps Data repetitions.
+     * @param harqId HARQ process ID.
+     */
+    static void OnEnbScheduling(CaptureStore* store,
+                                uint64_t absSf,
+                                uint16_t rnti,
+                                bool isUl,
+                                uint8_t mcs,
+                                uint16_t tbsBytes,
+                                uint16_t reps,
+                                uint8_t harqId)
+    {
+        if (!store || isUl)
+        {
+            return;
+        }
+        store->dlGrants.push_back(CapturedDlSchedGrant{absSf, rnti, mcs, tbsBytes, reps, harqId});
+    }
+
+    /**
+     * @brief Deterministic single-cell eMTC test rig with dynamic DL/UL pathloss control and
+     *        RAII cleanup before stack-allocated capture buffers go out of scope.
+     */
+    struct DeterministicCellRig
+    {
+        NodeContainer enbNodes;                                     ///< Single eNB node
+        NodeContainer ueNodes;                                      ///< Single UE node
+        Ptr<MultiModelSpectrumChannel> dlCh;                        ///< DL spectrum channel
+        Ptr<MultiModelSpectrumChannel> ulCh;                        ///< UL spectrum channel
+        Ptr<MatrixPropagationLossModel> dlLoss;                     ///< Controllable DL loss
+        Ptr<MatrixPropagationLossModel> ulLoss;                     ///< Controllable UL loss
+        Ptr<EmtcHelper> helper;                                     ///< eMTC helper
+        NetDeviceContainer enbDevs;                                 ///< eNB net device
+        NetDeviceContainer ueDevs;                                  ///< UE net device
+        Ptr<EmtcEnbNetDevice> enbDev;                               ///< Typed eNB device
+        Ptr<EmtcUeNetDevice> ueDev;                                 ///< Typed UE device
+        Ptr<MobilityModel> enbMob;                                  ///< eNB mobility model
+        Ptr<MobilityModel> ueMob;                                   ///< UE mobility model
+        Callback<void, Ptr<SpectrumSignalParameters>> dlTraceCb;    ///< DL TxSigParams callback
+        Callback<void, Ptr<SpectrumSignalParameters>> ulTraceCb;    ///< UL TxSigParams callback
+        Callback<void, uint64_t, uint16_t, bool, uint8_t, uint16_t, uint16_t, uint8_t>
+            schedTraceCb;                                           ///< eNB Scheduling callback
+
+        /**
+         * @brief Build a deterministic 1-eNB, 1-UE cell with configurable DL and UL pathloss.
+         *
+         * @param initialDlLossDb Initial DL pathloss (dB).
+         * @param initialUlLossDb Initial UL pathloss (dB).
+         * @param duplex UE duplex mode (HD-FDD or FD-FDD).
+         * @param seed Stream seed for deterministic RNGs.
+         * @param store Capture store (must outlive DeterministicCellRig).
+         */
+        DeterministicCellRig(double initialDlLossDb,
+                             double initialUlLossDb,
+                             EmtcDuplexMode duplex,
+                             int64_t seed,
+                             CaptureStore* store)
+        {
+            enbNodes.Create(1);
+            ueNodes.Create(1);
+
+            MobilityHelper mob;
+            Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+            pos->Add(Vector(0.0, 0.0, 25.0));
+            pos->Add(Vector(500.0, 0.0, 1.5));
+            mob.SetPositionAllocator(pos);
+            mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+            mob.Install(enbNodes);
+            mob.Install(ueNodes);
+
+            enbMob = enbNodes.Get(0)->GetObject<MobilityModel>();
+            ueMob = ueNodes.Get(0)->GetObject<MobilityModel>();
+
+            dlCh = CreateObject<MultiModelSpectrumChannel>();
+            ulCh = CreateObject<MultiModelSpectrumChannel>();
+            dlLoss = CreateObject<MatrixPropagationLossModel>();
+            ulLoss = CreateObject<MatrixPropagationLossModel>();
+            dlLoss->SetDefaultLoss(initialDlLossDb);
+            ulLoss->SetDefaultLoss(initialUlLossDb);
+            dlLoss->SetLoss(enbMob, ueMob, initialDlLossDb, true);
+            ulLoss->SetLoss(enbMob, ueMob, initialUlLossDb, true);
+            dlCh->AddPropagationLossModel(dlLoss);
+            ulCh->AddPropagationLossModel(ulLoss);
+
+            helper = CreateObject<EmtcHelper>();
+            helper->SetCarrierConfiguration(kDlFreqHz, kUlFreqHz, kSystemPrbs);
+            helper->SetSchedulerType("ns3::EmtcRrScheduler");
+            helper->SetChannels(dlCh, ulCh);
+            helper->SetEnbAntennaGainDbi(0.0);
+            helper->SetUeAntennaGainDbi(0.0);
+            helper->SetEnbRadioParameters(kEnbTxPowerDbm, kEnbNoiseFigureDb);
+            helper->SetUeRadioParameters(kUeTxPowerDbm, kUeNoiseFigureDb);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, duplex);
+            helper->SetHarqConfiguration(8, 3, true);
+
+            enbDevs = helper->InstallEnbDevice(enbNodes);
+            ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(enbDevs, seed);
+            helper->AssignStreams(ueDevs, seed + 50);
+
+            enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+            ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+            if (store)
+            {
+                dlTraceCb = MakeBoundCallback(
+                    &EmtcMsg3SinrAndModeBCqiPucchTestCase::OnDlTxSigParams,
+                    store);
+                ulTraceCb = MakeBoundCallback(
+                    &EmtcMsg3SinrAndModeBCqiPucchTestCase::OnUlTxSigParams,
+                    store);
+                schedTraceCb = MakeBoundCallback(
+                    &EmtcMsg3SinrAndModeBCqiPucchTestCase::OnEnbScheduling,
+                    store);
+                dlCh->TraceConnectWithoutContext("TxSigParams", dlTraceCb);
+                ulCh->TraceConnectWithoutContext("TxSigParams", ulTraceCb);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedTraceCb);
+            }
+        }
+
+        /**
+         * @brief Update DL pathloss dynamically during simulation.
+         *
+         * @param newLossDb New DL propagation loss (dB).
+         */
+        void SetDlLossDb(double newLossDb)
+        {
+            dlLoss->SetDefaultLoss(newLossDb);
+            dlLoss->SetLoss(enbMob, ueMob, newLossDb, true);
+        }
+
+        /**
+         * @brief Update UL pathloss dynamically during simulation.
+         *
+         * @param newLossDb New UL propagation loss (dB).
+         */
+        void SetUlLossDb(double newLossDb)
+        {
+            ulLoss->SetDefaultLoss(newLossDb);
+            ulLoss->SetLoss(enbMob, ueMob, newLossDb, true);
+        }
+
+        ~DeterministicCellRig()
+        {
+            if (dlCh && !dlTraceCb.IsNull())
+            {
+                dlCh->TraceDisconnectWithoutContext("TxSigParams", dlTraceCb);
+            }
+            if (ulCh && !ulTraceCb.IsNull())
+            {
+                ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTraceCb);
+            }
+            if (enbDev && enbDev->GetMac() && !schedTraceCb.IsNull())
+            {
+                enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedTraceCb);
+            }
+            if (ueDev)
+            {
+                if (ueDev->GetRrc())
+                {
+                    ueDev->GetRrc()->SetDlPacketRxCallback(MakeNullCallback<void, Ptr<Packet>>());
+                }
+                ueDev->Dispose();
+                ueDev = nullptr;
+            }
+            if (enbDev)
+            {
+                if (enbDev->GetRrc())
+                {
+                    enbDev->GetRrc()->SetUlPacketRxCallback(
+                        MakeNullCallback<void, Ptr<Packet>, uint16_t>());
+                }
+                enbDev->Dispose();
+                enbDev = nullptr;
+            }
+            if (helper)
+            {
+                helper->Dispose();
+                helper = nullptr;
+            }
+            if (dlCh)
+            {
+                dlCh->Dispose();
+                dlCh = nullptr;
+            }
+            if (ulCh)
+            {
+                ulCh->Dispose();
+                ulCh = nullptr;
+            }
+            dlLoss = nullptr;
+            ulLoss = nullptr;
+            enbMob = nullptr;
+            ueMob = nullptr;
+            enbDevs = NetDeviceContainer();
+            ueDevs = NetDeviceContainer();
+            enbNodes = NodeContainer();
+            ueNodes = NodeContainer();
+            Simulator::Destroy();
+        }
+
+        DeterministicCellRig(const DeterministicCellRig&) = delete;
+        DeterministicCellRig& operator=(const DeterministicCellRig&) = delete;
+    };
+
+    /**
+     * @brief Sub-test 1: Verify 4-step RACH Msg3 reports per-subframe effective DL SINR (NOT
+     *        repetition-combined RAR SINR) and seeds eNB DL link adaptation accurately BEFORE any
+     *        periodic CQI arrives, across CE2 (-10 dB / R=16), CE3 (-14 dB / R=64), CE1 (-3 dB /
+     *        R=4), and CE0 (+10 dB / R=1 control) per 3GPP TS 36.213 Sec. 7.2.
+     */
+    void VerifyMsg3PerSubframeSinrAndImmediateDlLinkAdaptation()
+    {
+        struct RachSinrCase
+        {
+            const char* label;             ///< Diagnostic label
+            EmtcCeLevel ceLevel;           ///< RACH CE level (CE0..CE3)
+            EmtcCeMode ceMode;             ///< Expected CE mode (A or B)
+            uint16_t rarReps;              ///< Expected RAR PDSCH repetitions
+            double rawDlSinrDb;            ///< Per-subframe raw DL SINR (dB)
+            double rawUl6PrbSinrDb;        ///< Per-subframe raw 6-PRB UL SINR (dB)
+            uint64_t dlStartMs;            ///< First DL packet enqueue time (ms)
+            uint64_t dlSpacingMs;          ///< Spacing between 3 DL packets (ms)
+            uint64_t stopMs;               ///< Simulation stop time (ms)
+            uint32_t pktBytes;             ///< DL packet size (bytes)
+            int64_t seed;                  ///< Deterministic RNG seed
+        };
+
+        const std::array<RachSinrCase, 4> cases = {{
+            {"1a CE2 (R=16 RAR, -10 dB DL)",
+             EmtcCeLevel::CE_LEVEL_2,
+             EmtcCeMode::CE_MODE_B,
+             16,
+             -10.0,
+             -10.0,
+             200,
+             80,
+             550,
+             16,
+             8100},
+            {"1b CE3 (R=64 RAR, -14 dB DL)",
+             EmtcCeLevel::CE_LEVEL_3,
+             EmtcCeMode::CE_MODE_B,
+             64,
+             -14.0,
+             -14.0,
+             420,
+             180,
+             1100,
+             16,
+             8200},
+            {"1c CE1 (R=4 RAR, -3 dB DL)",
+             EmtcCeLevel::CE_LEVEL_1,
+             EmtcCeMode::CE_MODE_A,
+             4,
+             -3.0,
+             -3.0,
+             100,
+             40,
+             320,
+             20,
+             8300},
+            {"1d CE0 control (R=1 RAR, +10 dB DL)",
+             EmtcCeLevel::CE_LEVEL_0,
+             EmtcCeMode::CE_MODE_A,
+             1,
+             10.0,
+             10.0,
+             80,
+             30,
+             240,
+             32,
+             8400},
+        }};
+
+        for (const auto& tc : cases)
+        {
+            const double expectedEffSinrDb = ComputeExpectedEffectiveSinrDb(tc.rawDlSinrDb);
+            uint8_t expectedMcs = 0;
+            uint16_t expectedDataReps = 1;
+            EmtcCommon::SelectMcsAndRepetitions(expectedEffSinrDb,
+                                                EmtcUeCategory::CAT_M1,
+                                                tc.ceMode,
+                                                expectedMcs,
+                                                expectedDataReps,
+                                                EmtcDirection::DOWNLINK);
+            uint16_t expectedMpdcchReps =
+                (expectedDataReps == 1)
+                    ? 1
+                    : std::clamp<uint16_t>(
+                          static_cast<uint16_t>(std::max<uint16_t>(1, expectedDataReps / 2)),
+                          1,
+                          (tc.ceMode == EmtcCeMode::CE_MODE_B) ? 64 : 8);
+
+            CaptureStore store;
+            EmtcRrcState finalState = EmtcRrcState::RRC_IDLE;
+            uint16_t assignedRnti = 0;
+            uint32_t rachAttempts = 0;
+            uint32_t dlRxCount = 0;
+            EmtcHarqStats dlHarqStats;
+
+            {
+                const double dlLossDb = ComputeDlLossDbForRawSinr(tc.rawDlSinrDb, kSystemPrbs);
+                const double ulLossDb = ComputeUlLossDbForRawSinr(tc.rawUl6PrbSinrDb, 6);
+                DeterministicCellRig rig(dlLossDb,
+                                         ulLossDb,
+                                         EmtcDuplexMode::HD_FDD,
+                                         tc.seed,
+                                         &store);
+
+                // Suppress periodic SIB1-BR and periodic CQI so Msg3 seeding is tested in pure
+                // isolation without CQI masking a poisoned eNB dlSinrDb.
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          rig.enbDev,
+                                          MilliSeconds(20),
+                                          Seconds(0.0),
+                                          tc.ceLevel);
+
+                for (uint32_t p = 0; p < 3; ++p)
+                {
+                    Simulator::Schedule(MilliSeconds(tc.dlStartMs + p * tc.dlSpacingMs),
+                                        [enbDev = rig.enbDev,
+                                         ueDev = rig.ueDev,
+                                         sz = tc.pktBytes]() {
+                                            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                                            if (rnti != 0)
+                                            {
+                                                enbDev->GetRrc()->SendDlDataToRnti(
+                                                    rnti,
+                                                    Create<Packet>(sz));
+                                            }
+                                        });
+                }
+
+                Simulator::Stop(MilliSeconds(tc.stopMs));
+                Simulator::Run();
+
+                finalState = rig.ueDev->GetRrc()->GetState();
+                assignedRnti = rig.ueDev->GetRrc()->GetRnti();
+                rachAttempts = rig.ueDev->GetMac()->GetRachAttempts();
+                if (assignedRnti != 0)
+                {
+                    dlHarqStats = rig.enbDev->GetMac()->GetUeDlHarqStats(assignedRnti);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(finalState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  tc.label << ": UE must complete 4-step RACH");
+            NS_TEST_EXPECT_MSG_NE(assignedRnti, 0u, tc.label << ": UE must receive non-zero RNTI");
+            NS_TEST_EXPECT_MSG_EQ(rachAttempts,
+                                  1u,
+                                  tc.label << ": 4-step RACH must succeed on first attempt");
+            NS_TEST_EXPECT_MSG_EQ(store.msg3s.size(),
+                                  1u,
+                                  tc.label << ": Exactly 1 Msg3 RRCConnectionRequest transmitted");
+            if (!store.msg3s.empty())
+            {
+                // Verify per-subframe effective DL SINR (NOT inflated by +10*log10(rarReps)).
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    store.msg3s[0].measuredSinrDb,
+                    expectedEffSinrDb,
+                    0.5,
+                    tc.label << ": Msg3 measuredSinrDb must carry per-subframe DL SINR, not "
+                             << "repetition-combined RAR SINR (R=" << tc.rarReps << ")");
+            }
+
+            // Verify zero periodic CQI intervened before DL packets were scheduled.
+            uint32_t cqiCount = 0;
+            for (const auto& ctrl : store.ulCtrlMsgs)
+            {
+                if (ctrl.msgType == EmtcControlMessage::MessageType::CQI_REPORT)
+                {
+                    ++cqiCount;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(cqiCount,
+                                  0u,
+                                  tc.label << ": Test isolation sanity: zero periodic CQI emitted");
+
+            // Verify eNB initial DL grants match per-subframe SelectMcsAndRepetitions output.
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(store.dlGrants.size(),
+                                        3u,
+                                        tc.label << ": eNB must schedule all 3 DL packets");
+            if (!store.dlGrants.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(store.dlGrants[0].mcs),
+                                      static_cast<uint32_t>(expectedMcs),
+                                      tc.label << ": Initial DL MCS must match per-subframe SINR");
+                NS_TEST_EXPECT_MSG_EQ(
+                    store.dlGrants[0].dataReps,
+                    expectedDataReps,
+                    tc.label << ": Initial DL dataReps must match per-subframe SINR");
+            }
+
+            // Verify corresponding user-data DL MPDCCH DCI repetitions (not poisoned to R=2).
+            std::optional<CapturedDlDci> firstDataDci;
+            for (const auto& dci : store.dlDcis)
+            {
+                if (!dci.isRar && !dci.isMsg4 && dci.rnti == assignedRnti)
+                {
+                    firstDataDci = dci;
+                    break;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(firstDataDci.has_value(),
+                                  true,
+                                  tc.label << ": User-data DL MPDCCH DCI transmitted");
+            if (firstDataDci.has_value())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    firstDataDci->mpdcchReps,
+                    expectedMpdcchReps,
+                    tc.label << ": Initial DL MPDCCH repetitions must match per-subframe SINR");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(firstDataDci->mcs),
+                                      static_cast<uint32_t>(expectedMcs),
+                                      tc.label << ": Initial DL DCI MCS must match");
+                NS_TEST_EXPECT_MSG_EQ(firstDataDci->dataReps,
+                                      expectedDataReps,
+                                      tc.label << ": Initial DL DCI dataReps must match");
+            }
+
+            // Verify reliable immediate DL delivery with zero TB drops (not 99.98-100% BLER).
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount,
+                                  3u,
+                                  tc.label << ": All 3 immediate post-RACH DL packets must deliver");
+            NS_TEST_EXPECT_MSG_EQ(dlHarqStats.maxRetxDrops,
+                                  0u,
+                                  tc.label << ": Zero DL HARQ TB drops after RACH");
+            if (tc.ceLevel == EmtcCeLevel::CE_LEVEL_1)
+            {
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    dlHarqStats.retxCount,
+                    1u,
+                    tc.label << ": CE1 initial DL BLER must stay low (not 99.98% MCS 6 failure)");
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: Verify TS 36.213 Sec. 10.1.2.2.1 / TS 36.331 Sec. 6.3.2 PUCCH repetition
+     *        compliance for periodic CQI_REPORT across CE Mode B (CE2/CE3: >= 4 in {4, 8, 16, 32})
+     *        and CE Mode A (CE0: in {1, 2, 4, 8}), plus deep-coverage UL PUCCH decode and closed-
+     *        loop DL link adaptation recovery at -10 dB raw UL PUCCH SINR (-10.6 dB eff).
+     */
+    void VerifyModeBCqiPucchRepetitionsAndDeepCoverageSinrRecovery()
+    {
+        // 2a. Verify over-the-air UL_PUCCH CQI_REPORT repetition counts and full-bundle
+        //     transmission across CE Mode B (CE2 and CE3) and CE Mode A (CE0).
+        struct CqiRepComplianceCase
+        {
+            const char* label;
+            EmtcCeMode ceMode;
+            EmtcCeLevel ceLevel;
+            double rawDlSinrDb;
+            double rawUlPucchSinrDb;
+            int64_t seed;
+        };
+
+        const std::array<CqiRepComplianceCase, 3> repCases = {{
+            {"2a-i CE Mode B CE2 CQI PUCCH reps",
+             EmtcCeMode::CE_MODE_B,
+             EmtcCeLevel::CE_LEVEL_2,
+             -10.0,
+             -10.0,
+             8500},
+            {"2a-ii CE Mode B CE3 CQI PUCCH reps",
+             EmtcCeMode::CE_MODE_B,
+             EmtcCeLevel::CE_LEVEL_3,
+             -14.0,
+             -10.0,
+             8550},
+            {"2a-iii CE Mode A CE0 CQI PUCCH reps",
+             EmtcCeMode::CE_MODE_A,
+             EmtcCeLevel::CE_LEVEL_0,
+             10.0,
+             10.0,
+             8600},
+        }};
+
+        for (const auto& tc : repCases)
+        {
+            const double expectedEffDlSinrDb = ComputeExpectedEffectiveSinrDb(tc.rawDlSinrDb);
+            CaptureStore store;
+            uint16_t rnti = 0;
+
+            {
+                const double dlLossDb = ComputeDlLossDbForRawSinr(tc.rawDlSinrDb, kSystemPrbs);
+                const double ulLossDb = ComputeUlLossDbForRawSinr(tc.rawUlPucchSinrDb, 1);
+                DeterministicCellRig rig(dlLossDb,
+                                         ulLossDb,
+                                         EmtcDuplexMode::HD_FDD,
+                                         tc.seed,
+                                         &store);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(53));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(40)));
+                rig.helper->Attach(rig.ueDevs, rig.enbDev, tc.ceMode, tc.ceLevel);
+                rnti = rig.ueDev->GetRrc()->GetRnti();
+
+                Simulator::Stop(MilliSeconds(260));
+                Simulator::Run();
+            }
+
+            // Group captured UL_PUCCH subframes by logicalSubframe to verify bundle completeness.
+            std::map<uint64_t, uint32_t> pucchSfCountByLogicalSf;
+            for (const auto& sf : store.ulPucchSfs)
+            {
+                if (sf.rnti == rnti)
+                {
+                    ++pucchSfCountByLogicalSf[sf.logicalSubframe];
+                }
+            }
+
+            uint32_t cqiBundles = 0;
+            for (const auto& sf : store.ulPucchSfs)
+            {
+                if (sf.rnti != rnti || !sf.hasCqi)
+                {
+                    continue;
+                }
+                ++cqiBundles;
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(sf.ceMode),
+                                      static_cast<uint32_t>(tc.ceMode),
+                                      tc.label << ": UL_PUCCH CQI ceMode must match UE CE mode");
+                if (tc.ceMode == EmtcCeMode::CE_MODE_B)
+                {
+                    NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                        sf.totalRepetitions,
+                        4u,
+                        tc.label << ": TS 36.213 Sec. 10.1.2.2.1 / TS 36.331 "
+                                 << "pucch-NumRepetitionCE-ModeB-r13 minimum is 4 reps (not 1)");
+                    NS_TEST_EXPECT_MSG_EQ(
+                        IsValidModeBPucchReps(sf.totalRepetitions),
+                        true,
+                        tc.label << ": CE Mode B CQI PUCCH reps=" << sf.totalRepetitions
+                                 << " must be in {4, 8, 16, 32}");
+                }
+                else
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        IsValidModeAPucchReps(sf.totalRepetitions),
+                        true,
+                        tc.label << ": CE Mode A CQI PUCCH reps=" << sf.totalRepetitions
+                                 << " must be in {1, 2, 4, 8}");
+                }
+                NS_TEST_EXPECT_MSG_EQ(pucchSfCountByLogicalSf[sf.logicalSubframe],
+                                      static_cast<uint32_t>(sf.totalRepetitions),
+                                      tc.label << ": All R UL_PUCCH CQI repetitions must transmit");
+                NS_TEST_EXPECT_MSG_EQ_TOL(sf.cqiSinrDb,
+                                          expectedEffDlSinrDb,
+                                          0.5,
+                                          tc.label << ": CQI must report per-subframe DL SINR");
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(cqiBundles,
+                                        3u,
+                                        tc.label << ": UE must transmit >= 3 periodic CQI bundles");
+        }
+
+        // 2b. Deep-coverage UL PUCCH decode and closed-loop DL recovery at -10 dB raw 1-PRB UL
+        //     PUCCH SINR (-10.6 dB eff: R=1 BLER = 99.62%, R>=4 BLER <= 0.52%).
+        {
+            const double degradedEffDlSinrDb = ComputeExpectedEffectiveSinrDb(-10.0);
+            uint8_t expectedDegradedMcs = 0;
+            uint16_t expectedDegradedReps = 1;
+            EmtcCommon::SelectMcsAndRepetitions(degradedEffDlSinrDb,
+                                                EmtcUeCategory::CAT_M1,
+                                                EmtcCeMode::CE_MODE_B,
+                                                expectedDegradedMcs,
+                                                expectedDegradedReps,
+                                                EmtcDirection::DOWNLINK);
+
+            CaptureStore store;
+            uint16_t rnti = 0;
+            uint32_t warmupDlRx = 0;
+            uint32_t totalDlRx = 0;
+            EmtcHarqStats dlHarqStats;
+
+            {
+                const double goodDlLoss = ComputeDlLossDbForRawSinr(5.0, kSystemPrbs);
+                const double goodUlLoss = ComputeUlLossDbForRawSinr(5.0, 1);
+                const double badDlLoss = ComputeDlLossDbForRawSinr(-10.0, kSystemPrbs);
+                const double badUlPucchLoss = ComputeUlLossDbForRawSinr(-10.0, 1);
+
+                DeterministicCellRig rig(goodDlLoss,
+                                         goodUlLoss,
+                                         EmtcDuplexMode::HD_FDD,
+                                         8650,
+                                         &store);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(53));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(40)));
+                rig.helper->Attach(rig.ueDevs,
+                                   rig.enbDev,
+                                   EmtcCeMode::CE_MODE_B,
+                                   EmtcCeLevel::CE_LEVEL_2);
+                rnti = rig.ueDev->GetRrc()->GetRnti();
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &totalDlRx));
+
+                // Phase 1: after t=40 ms CQI updates eNB dlSinrDb to +5 dB (MCS 9, reps 4), send
+                // 1 warmup DL packet at t=70 ms to prove eNB initially operates at high MCS.
+                Simulator::Schedule(MilliSeconds(70), [enbDev = rig.enbDev, rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                });
+                Simulator::Schedule(MilliSeconds(135), [&]() { warmupDlRx = totalDlRx; });
+
+                // Phase 2 (t=140 ms): degrade DL to -10 dB and UL 1-PRB PUCCH to -10 dB.
+                // SIB1-BR at t=159 ms updates UE per-subframe DL SINR to -10.6 dB; periodic CQI
+                // reports at t=200..360 ms must decode over -10 dB UL PUCCH and correct dlSinrDb.
+                Simulator::Schedule(MilliSeconds(140), [&rig, badDlLoss, badUlPucchLoss]() {
+                    rig.SetDlLossDb(badDlLoss);
+                    rig.SetUlLossDb(badUlPucchLoss);
+                });
+
+                // Phase 3 (t=415, 535, 655 ms): send 3 DL packets under degraded -10 dB DL.
+                for (uint32_t p = 0; p < 3; ++p)
+                {
+                    Simulator::Schedule(MilliSeconds(415 + p * 120), [enbDev = rig.enbDev, rnti]() {
+                        enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                    });
+                }
+
+                Simulator::Stop(MilliSeconds(950));
+                Simulator::Run();
+
+                dlHarqStats = rig.enbDev->GetMac()->GetUeDlHarqStats(rnti);
+            }
+
+            // Confirm Phase 1 warmup ran at MCS 9, dataReps 4 (proving eNB had stale +5 dB SINR).
+            bool sawWarmupHighMcs = false;
+            std::vector<CapturedDlSchedGrant> phase3Grants;
+            for (const auto& g : store.dlGrants)
+            {
+                if (g.rnti != rnti)
+                {
+                    continue;
+                }
+                if (g.absSf < 140 && g.mcs == 9 && g.dataReps == 4)
+                {
+                    sawWarmupHighMcs = true;
+                }
+                else if (g.absSf >= 415)
+                {
+                    phase3Grants.push_back(g);
+                }
+            }
+
+            uint32_t degradedCqiCount = 0;
+            for (const auto& sf : store.ulPucchSfs)
+            {
+                if (sf.rnti == rnti && sf.hasCqi && sf.txTime >= MilliSeconds(165) &&
+                    sf.txTime <= MilliSeconds(415))
+                {
+                    ++degradedCqiCount;
+                    NS_TEST_EXPECT_MSG_EQ(
+                        IsValidModeBPucchReps(sf.totalRepetitions),
+                        true,
+                        "2b: CE Mode B CQI at -10 dB UL PUCCH SINR must use {4, 8, 16, 32} reps");
+                    NS_TEST_EXPECT_MSG_EQ_TOL(
+                        sf.cqiSinrDb,
+                        degradedEffDlSinrDb,
+                        0.5,
+                        "2b: Degraded-phase CQI must report -10.6 dB per-subframe DL SINR");
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(warmupDlRx,
+                                  1u,
+                                  "2b: Phase 1 warmup DL packet must deliver at +5 dB DL");
+            NS_TEST_EXPECT_MSG_EQ(sawWarmupHighMcs,
+                                  true,
+                                  "2b: Phase 1 eNB dlSinrDb must initially select MCS 9 / reps 4");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(degradedCqiCount,
+                                        2u,
+                                        "2b: UE must transmit CQI during degraded Phase 2");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(phase3Grants.size(),
+                                        3u,
+                                        "2b: eNB must schedule Phase 3 DL packets");
+            if (!phase3Grants.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(phase3Grants[0].mcs),
+                    static_cast<uint32_t>(expectedDegradedMcs),
+                    "2b: Multi-rep CE Mode B CQI must decode at -10 dB UL and adapt DL to MCS 0");
+                NS_TEST_EXPECT_MSG_EQ(
+                    phase3Grants[0].dataReps,
+                    expectedDegradedReps,
+                    "2b: Multi-rep CE Mode B CQI must decode at -10 dB UL and adapt dataReps to 8");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                totalDlRx,
+                4u,
+                "2b: All 3 Phase 3 DL packets (plus 1 warmup) must deliver after CQI recovery");
+            NS_TEST_EXPECT_MSG_EQ(dlHarqStats.maxRetxDrops,
+                                  0u,
+                                  "2b: Zero DL HARQ TB drops after CE Mode B CQI recovery");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Verify EmtcUeMac::SendPeriodicBsrAndCqi does NOT starve CQI_REPORT when
+     *        UL RLC buffer > 0 (both persistent UL backlog without PUSCH draining and live
+     *        bidirectional HD-FDD CE Mode B traffic), avoids UL_PUCCH BSR/CQI self-collision, and
+     *        adapts DL link quality cleanly across CE Mode B and CE Mode A.
+     */
+    void VerifyPeriodicCqiNotStarvedWhenUlBufferNonEmpty()
+    {
+        // 3a. Persistent UL RLC backlog (ulRlc->GetBufferBytes() == 500 > 0 across all periodic
+        //     ticks): verify both BSR and CQI_REPORT are sent without UL_PUCCH subframe overlap
+        //     and eNB adapts DL link quality cleanly in both CE Mode B (-10 dB UL PUCCH) and
+        //     CE Mode A (-3 dB UL PUCCH).
+        struct BacklogCqiCase
+        {
+            const char* label;
+            EmtcCeMode ceMode;
+            EmtcCeLevel ceLevel;
+            double degradedDlSinrDb;
+            double degradedUlPucchSinrDb;
+            uint8_t expectedWarmupMcs;
+            uint16_t expectedWarmupReps;
+            int64_t seed;
+        };
+
+        const std::array<BacklogCqiCase, 2> backlogCases = {{
+            {"3a-i CE Mode B persistent UL backlog",
+             EmtcCeMode::CE_MODE_B,
+             EmtcCeLevel::CE_LEVEL_2,
+             -10.0,
+             -10.0,
+             9,
+             4,
+             8700},
+            {"3a-ii CE Mode A persistent UL backlog",
+             EmtcCeMode::CE_MODE_A,
+             EmtcCeLevel::CE_LEVEL_1,
+             -3.0,
+             -3.0,
+             7,
+             1,
+             8750},
+        }};
+
+        for (const auto& tc : backlogCases)
+        {
+            const double expectedEffDlSinrDb = ComputeExpectedEffectiveSinrDb(tc.degradedDlSinrDb);
+            uint8_t expectedDegradedMcs = 0;
+            uint16_t expectedDegradedReps = 1;
+            EmtcCommon::SelectMcsAndRepetitions(expectedEffDlSinrDb,
+                                                EmtcUeCategory::CAT_M1,
+                                                tc.ceMode,
+                                                expectedDegradedMcs,
+                                                expectedDegradedReps,
+                                                EmtcDirection::DOWNLINK);
+
+            CaptureStore store;
+            uint16_t rnti = 0;
+            uint32_t warmupDlRx = 0;
+            uint32_t totalDlRx = 0;
+            uint32_t ulBufAt190 = 0;
+            uint32_t ulBufAt350 = 0;
+            uint32_t ulBufAt550 = 0;
+            EmtcHarqStats dlHarqStats;
+
+            {
+                const double goodDlLoss = ComputeDlLossDbForRawSinr(5.0, kSystemPrbs);
+                const double goodUlLoss = ComputeUlLossDbForRawSinr(5.0, 1);
+                const double badDlLoss = ComputeDlLossDbForRawSinr(tc.degradedDlSinrDb, kSystemPrbs);
+                const double badUlPucchLoss = ComputeUlLossDbForRawSinr(tc.degradedUlPucchSinrDb, 1);
+
+                DeterministicCellRig rig(goodDlLoss,
+                                         goodUlLoss,
+                                         EmtcDuplexMode::HD_FDD,
+                                         tc.seed,
+                                         &store);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(53));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(40)));
+                rig.helper->Attach(rig.ueDevs, rig.enbDev, tc.ceMode, tc.ceLevel);
+                rnti = rig.ueDev->GetRrc()->GetRnti();
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &totalDlRx));
+
+                // Phase 1: seed eNB dlSinrDb to +5 dB and verify warmup DL packet uses high MCS.
+                Simulator::Schedule(MilliSeconds(90), [enbDev = rig.enbDev, rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                });
+                Simulator::Schedule(MilliSeconds(128), [&]() { warmupDlRx = totalDlRx; });
+
+                // Phase 2 (t=130 ms): keep UL RLC buffer strictly > 0 across 9 periodic ticks
+                // [200..520 ms] while degrading DL and UL PUCCH at t=140 ms.
+                Simulator::Schedule(MilliSeconds(130), [enbDev = rig.enbDev, ueDev = rig.ueDev, rnti]() {
+                    enbDev->GetMac()->SetUeUlSyncStatus(rnti, false);
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(500));
+                });
+                Simulator::Schedule(MilliSeconds(140), [&rig, badDlLoss, badUlPucchLoss]() {
+                    rig.SetDlLossDb(badDlLoss);
+                    rig.SetUlLossDb(badUlPucchLoss);
+                });
+
+                Simulator::Schedule(MilliSeconds(190), [&]() {
+                    ulBufAt190 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+                Simulator::Schedule(MilliSeconds(350), [&]() {
+                    ulBufAt350 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+                Simulator::Schedule(MilliSeconds(550), [&]() {
+                    ulBufAt550 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                // Phase 3 (t=575, 695, 815 ms): send 3 DL packets while UL buffer is still > 0.
+                for (uint32_t p = 0; p < 3; ++p)
+                {
+                    Simulator::Schedule(MilliSeconds(575 + p * 120), [enbDev = rig.enbDev, rnti]() {
+                        enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                    });
+                }
+
+                Simulator::Stop(MilliSeconds(1100));
+                Simulator::Run();
+
+                dlHarqStats = rig.enbDev->GetMac()->GetUeDlHarqStats(rnti);
+            }
+
+            // Confirm UL RLC buffer stayed strictly > 0 throughout the entire Phase 2 window
+            // (EmtcRlc adds framing header bytes to the 500-byte queued SDU).
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulBufAt190, 500u, tc.label << ": UL buffer > 0 at t=190 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulBufAt350, 500u, tc.label << ": UL buffer > 0 at t=350 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulBufAt550, 500u, tc.label << ": UL buffer > 0 at t=550 ms");
+            NS_TEST_EXPECT_MSG_EQ(warmupDlRx, 1u, tc.label << ": Phase 1 warmup DL delivered");
+
+            // Count BSR and CQI bundles in [165, 555] ms and verify zero UL_PUCCH self-overlap.
+            uint32_t bsrInWindow = 0;
+            uint32_t cqiInWindow = 0;
+            std::map<uint64_t, uint32_t> pucchTxPerMs;
+            for (const auto& sf : store.ulPucchSfs)
+            {
+                if (sf.rnti != rnti || sf.txTime < MilliSeconds(165) ||
+                    sf.txTime > MilliSeconds(555))
+                {
+                    continue;
+                }
+                const uint64_t ms = static_cast<uint64_t>(sf.txTime.GetMilliSeconds());
+                ++pucchTxPerMs[ms];
+
+                if (sf.hasBsr)
+                {
+                    ++bsrInWindow;
+                    if (tc.ceMode == EmtcCeMode::CE_MODE_B)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            IsValidModeBPucchReps(sf.totalRepetitions),
+                            true,
+                            tc.label << ": CE Mode B BSR PUCCH reps must be in {4, 8, 16, 32}");
+                    }
+                }
+                if (sf.hasCqi)
+                {
+                    ++cqiInWindow;
+                    if (tc.ceMode == EmtcCeMode::CE_MODE_B)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            IsValidModeBPucchReps(sf.totalRepetitions),
+                            true,
+                            tc.label << ": CE Mode B CQI PUCCH reps must be in {4, 8, 16, 32}");
+                    }
+                    else
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            IsValidModeAPucchReps(sf.totalRepetitions),
+                            true,
+                            tc.label << ": CE Mode A CQI PUCCH reps must be in {1, 2, 4, 8}");
+                    }
+                    NS_TEST_EXPECT_MSG_EQ_TOL(
+                        sf.cqiSinrDb,
+                        expectedEffDlSinrDb,
+                        0.5,
+                        tc.label << ": CQI during UL backlog must report per-subframe DL SINR");
+                }
+            }
+
+            uint32_t overlappingPucchMs = 0;
+            for (const auto& kv : pucchTxPerMs)
+            {
+                if (kv.second > 1u)
+                {
+                    ++overlappingPucchMs;
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(bsrInWindow,
+                                        1u,
+                                        tc.label << ": Periodic BSR must transmit during UL backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                cqiInWindow,
+                1u,
+                tc.label << ": Periodic CQI_REPORT must NOT be starved while UL RLC buffer > 0");
+            NS_TEST_EXPECT_MSG_EQ(
+                overlappingPucchMs,
+                0u,
+                tc.label << ": BSR and CQI UL_PUCCH bundles must not collide in the same subframe");
+
+            bool sawWarmupGrant = false;
+            std::vector<CapturedDlSchedGrant> phase3Grants;
+            for (const auto& g : store.dlGrants)
+            {
+                if (g.rnti != rnti)
+                {
+                    continue;
+                }
+                if (g.absSf < 140 && g.mcs == tc.expectedWarmupMcs &&
+                    g.dataReps == tc.expectedWarmupReps)
+                {
+                    sawWarmupGrant = true;
+                }
+                else if (g.absSf >= 570)
+                {
+                    phase3Grants.push_back(g);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(sawWarmupGrant,
+                                  true,
+                                  tc.label << ": Phase 1 warmup used stale +5 dB high MCS");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(phase3Grants.size(),
+                                        3u,
+                                        tc.label << ": eNB scheduled Phase 3 DL packets");
+            if (!phase3Grants.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(phase3Grants[0].mcs),
+                    static_cast<uint32_t>(expectedDegradedMcs),
+                    tc.label << ": eNB DL MCS must adapt from CQI received during UL backlog");
+                NS_TEST_EXPECT_MSG_EQ(
+                    phase3Grants[0].dataReps,
+                    expectedDegradedReps,
+                    tc.label << ": eNB DL dataReps must adapt from CQI received during UL backlog");
+            }
+            NS_TEST_EXPECT_MSG_EQ(totalDlRx,
+                                  4u,
+                                  tc.label << ": All 3 Phase 3 DL packets must deliver cleanly");
+            NS_TEST_EXPECT_MSG_EQ(dlHarqStats.maxRetxDrops,
+                                  0u,
+                                  tc.label << ": Zero DL TB drops under persistent UL backlog");
+        }
+
+        // 3b. Live bidirectional HD-FDD CE Mode B cell with continuous UL PUSCH traffic keeping
+        //     UL RLC buffer > 0 while DL degrades from +5 dB to -10 dB.
+        {
+            const double degradedEffDlSinrDb = ComputeExpectedEffectiveSinrDb(-10.0);
+            uint8_t expectedDegradedMcs = 0;
+            uint16_t expectedDegradedReps = 1;
+            EmtcCommon::SelectMcsAndRepetitions(degradedEffDlSinrDb,
+                                                EmtcUeCategory::CAT_M1,
+                                                EmtcCeMode::CE_MODE_B,
+                                                expectedDegradedMcs,
+                                                expectedDegradedReps,
+                                                EmtcDirection::DOWNLINK);
+
+            CaptureStore store;
+            uint16_t rnti = 0;
+            uint32_t ulRxCount = 0;
+            uint32_t dlRxCount = 0;
+            uint32_t ulBufAt200 = 0;
+            uint32_t ulBufAt320 = 0;
+            uint32_t ulBufAt440 = 0;
+
+            {
+                const double goodDlLoss = ComputeDlLossDbForRawSinr(5.0, kSystemPrbs);
+                const double badDlLoss = ComputeDlLossDbForRawSinr(-10.0, kSystemPrbs);
+                // 6-PRB UL PUSCH at -10 dB raw SINR so active UL PUSCH transfers cleanly.
+                const double ulLoss = ComputeUlLossDbForRawSinr(-10.0, 6);
+
+                DeterministicCellRig rig(goodDlLoss,
+                                         ulLoss,
+                                         EmtcDuplexMode::HD_FDD,
+                                         8800,
+                                         &store);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(53));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(40)));
+                rig.helper->Attach(rig.ueDevs,
+                                   rig.enbDev,
+                                   EmtcCeMode::CE_MODE_B,
+                                   EmtcCeLevel::CE_LEVEL_2);
+                rnti = rig.ueDev->GetRrc()->GetRnti();
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                rig.enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rxRnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                // Warmup DL packet at +5 dB DL (after t=40 ms CQI sets dlSinrDb = +5 dB).
+                Simulator::Schedule(MilliSeconds(90), [enbDev = rig.enbDev, rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                });
+
+                // Continuous UL stream keeping UL RLC buffer > 0 from t=130 ms past t=450 ms.
+                for (uint32_t k = 0; k < 7; ++k)
+                {
+                    Simulator::Schedule(MilliSeconds(130 + k * 50), [ueDev = rig.ueDev]() {
+                        ueDev->GetRrc()->SendUlData(Create<Packet>(64));
+                    });
+                }
+
+                // Degrade DL to -10 dB at t=140 ms while UL PUSCH traffic is actively running.
+                Simulator::Schedule(MilliSeconds(140), [&rig, badDlLoss]() {
+                    rig.SetDlLossDb(badDlLoss);
+                });
+
+                Simulator::Schedule(MilliSeconds(200), [&]() {
+                    ulBufAt200 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+                Simulator::Schedule(MilliSeconds(320), [&]() {
+                    ulBufAt320 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+                Simulator::Schedule(MilliSeconds(440), [&]() {
+                    ulBufAt440 = rig.ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                // Send 3 DL packets after DL degradation + active UL window.
+                for (uint32_t p = 0; p < 3; ++p)
+                {
+                    Simulator::Schedule(MilliSeconds(520 + p * 140), [enbDev = rig.enbDev, rnti]() {
+                        enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(16));
+                    });
+                }
+
+                Simulator::Stop(MilliSeconds(1200));
+                Simulator::Run();
+            }
+
+            uint32_t cqiDuringActiveUl = 0;
+            for (const auto& ctrl : store.ulCtrlMsgs)
+            {
+                if (ctrl.rnti == rnti &&
+                    ctrl.msgType == EmtcControlMessage::MessageType::CQI_REPORT &&
+                    ctrl.txTime >= MilliSeconds(165) && ctrl.txTime <= MilliSeconds(515))
+                {
+                    ++cqiDuringActiveUl;
+                    if (ctrl.signalType == EmtcSignalType::UL_PUCCH)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(
+                            IsValidModeBPucchReps(ctrl.totalRepetitions),
+                            true,
+                            "3b: Active-UL CE Mode B CQI on UL_PUCCH must use {4, 8, 16, 32} reps");
+                    }
+                }
+            }
+
+            std::vector<CapturedDlSchedGrant> postDegradeGrants;
+            for (const auto& g : store.dlGrants)
+            {
+                if (g.rnti == rnti && g.absSf >= 520)
+                {
+                    postDegradeGrants.push_back(g);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_GT(ulBufAt200, 0u, "3b: UL backlog active at t=200 ms");
+            NS_TEST_EXPECT_MSG_GT(ulBufAt320, 0u, "3b: UL backlog active at t=320 ms");
+            NS_TEST_EXPECT_MSG_GT(ulBufAt440, 0u, "3b: UL backlog active at t=440 ms");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulRxCount,
+                                        2u,
+                                        "3b: Active UL PUSCH traffic must deliver to eNB RRC");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                cqiDuringActiveUl,
+                1u,
+                "3b: Bidirectional CE Mode B UE must emit CQI during continuous UL backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(postDegradeGrants.size(),
+                                        3u,
+                                        "3b: eNB must schedule all 3 post-degradation DL packets");
+            if (!postDegradeGrants.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    static_cast<uint32_t>(postDegradeGrants[0].mcs),
+                    static_cast<uint32_t>(expectedDegradedMcs),
+                    "3b: Bidirectional UE DL MCS must adapt to MCS 0 despite active UL backlog");
+                NS_TEST_EXPECT_MSG_EQ(
+                    postDegradeGrants[0].dataReps,
+                    expectedDegradedReps,
+                    "3b: Bidirectional UE DL reps must adapt to 8 despite active UL backlog");
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                dlRxCount,
+                4u,
+                "3b: Bidirectional CE Mode B UE must deliver warmup + all 3 degraded DL packets");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: End-to-end CE2 (-10 dB DL) and CE3 (-14 dB DL) 4-step RACH attachment
+     *        with periodic BSR/CQI active (and -10 dB post-RACH UL PUCCH SINR for CE2), verifying
+     *        sustained 100% DL delivery instead of permanent 0% DL stall.
+     */
+    void VerifyEndToEndModeBRachAttachedSustainedDlDelivery()
+    {
+        struct E2eModeBCase
+        {
+            const char* label;
+            EmtcCeLevel ceLevel;
+            double rawDlSinrDb;
+            double rachUl6PrbSinrDb;
+            bool stepToDeepUlPucchAfterRach;
+            uint64_t postRachStepMs;
+            uint64_t firstDlMs;
+            uint64_t dlSpacingMs;
+            uint64_t stopMs;
+            int64_t seed;
+        };
+
+        const std::array<E2eModeBCase, 2> e2eCases = {{
+            {"4a E2E CE2 RACH + periodic CQI + sustained DL",
+             EmtcCeLevel::CE_LEVEL_2,
+             -10.0,
+             -10.0,
+             true,
+             180,
+             240,
+             120,
+             1050,
+             8900},
+            {"4b E2E CE3 RACH + periodic CQI + sustained DL",
+             EmtcCeLevel::CE_LEVEL_3,
+             -14.0,
+             -14.0,
+             true,
+             370,
+             495,
+             240,
+             2000,
+             8950},
+        }};
+
+        for (const auto& tc : e2eCases)
+        {
+            const double expectedEffDlSinrDb = ComputeExpectedEffectiveSinrDb(tc.rawDlSinrDb);
+            uint8_t expectedMcs = 0;
+            uint16_t expectedDataReps = 1;
+            EmtcCommon::SelectMcsAndRepetitions(expectedEffDlSinrDb,
+                                                EmtcUeCategory::CAT_M1,
+                                                EmtcCeMode::CE_MODE_B,
+                                                expectedMcs,
+                                                expectedDataReps,
+                                                EmtcDirection::DOWNLINK);
+
+            CaptureStore store;
+            EmtcRrcState finalState = EmtcRrcState::RRC_IDLE;
+            uint16_t assignedRnti = 0;
+            uint32_t dlRxCount = 0;
+            EmtcHarqStats dlHarqStats;
+
+            {
+                const double dlLossDb = ComputeDlLossDbForRawSinr(tc.rawDlSinrDb, kSystemPrbs);
+                const double rachUlLossDb = ComputeUlLossDbForRawSinr(tc.rachUl6PrbSinrDb, 6);
+                const double deepPucchUlLossDb = ComputeUlLossDbForRawSinr(-10.0, 1);
+
+                DeterministicCellRig rig(dlLossDb,
+                                         rachUlLossDb,
+                                         EmtcDuplexMode::HD_FDD,
+                                         tc.seed,
+                                         &store);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(53));
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(60)));
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          rig.enbDev,
+                                          MilliSeconds(20),
+                                          Seconds(0.0),
+                                          tc.ceLevel);
+
+                if (tc.stepToDeepUlPucchAfterRach)
+                {
+                    Simulator::Schedule(MilliSeconds(tc.postRachStepMs),
+                                        [&rig, deepPucchUlLossDb]() {
+                                            rig.SetUlLossDb(deepPucchUlLossDb);
+                                        });
+                }
+
+                for (uint32_t p = 0; p < 5; ++p)
+                {
+                    Simulator::Schedule(MilliSeconds(tc.firstDlMs + p * tc.dlSpacingMs),
+                                        [enbDev = rig.enbDev, ueDev = rig.ueDev]() {
+                                            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                                            if (rnti != 0)
+                                            {
+                                                enbDev->GetRrc()->SendDlDataToRnti(
+                                                    rnti,
+                                                    Create<Packet>(16));
+                                            }
+                                        });
+                }
+
+                Simulator::Stop(MilliSeconds(tc.stopMs));
+                Simulator::Run();
+
+                finalState = rig.ueDev->GetRrc()->GetState();
+                assignedRnti = rig.ueDev->GetRrc()->GetRnti();
+                if (assignedRnti != 0)
+                {
+                    dlHarqStats = rig.enbDev->GetMac()->GetUeDlHarqStats(assignedRnti);
+                }
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(finalState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  tc.label << ": UE must connect via 4-step RACH");
+            NS_TEST_EXPECT_MSG_EQ(store.msg3s.size(), 1u, tc.label << ": 1 Msg3 transmitted");
+            if (!store.msg3s.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(store.msg3s[0].measuredSinrDb,
+                                          expectedEffDlSinrDb,
+                                          0.5,
+                                          tc.label << ": Msg3 SINR must be per-subframe");
+            }
+
+            uint32_t cqiCount = 0;
+            for (const auto& sf : store.ulPucchSfs)
+            {
+                if (sf.rnti == assignedRnti && sf.hasCqi)
+                {
+                    ++cqiCount;
+                    NS_TEST_EXPECT_MSG_EQ(
+                        IsValidModeBPucchReps(sf.totalRepetitions),
+                        true,
+                        tc.label << ": Every CE Mode B CQI must use {4, 8, 16, 32} PUCCH reps");
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(cqiCount,
+                                        1u,
+                                        tc.label << ": Periodic CQI transmitted after RACH");
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(store.dlGrants.size(),
+                                        5u,
+                                        tc.label << ": eNB scheduled all 5 DL packets");
+            for (const auto& g : store.dlGrants)
+            {
+                if (g.rnti == assignedRnti)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(g.mcs),
+                                          static_cast<uint32_t>(expectedMcs),
+                                          tc.label << ": Every DL grant must use MCS 0");
+                    NS_TEST_EXPECT_MSG_EQ(g.dataReps,
+                                          expectedDataReps,
+                                          tc.label << ": Every DL grant must use CE Mode B reps");
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                dlRxCount,
+                5u,
+                tc.label << ": All 5 DL packets must deliver (no permanent 0% DL stall)");
+            NS_TEST_EXPECT_MSG_EQ(dlHarqStats.maxRetxDrops,
+                                  0u,
+                                  tc.label << ": Zero DL HARQ TB drops across sustained delivery");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyMsg3PerSubframeSinrAndImmediateDlLinkAdaptation();
+        VerifyModeBCqiPucchRepetitionsAndDeepCoverageSinrRecovery();
+        VerifyPeriodicCqiNotStarvedWhenUlBufferNonEmpty();
+        VerifyEndToEndModeBRachAttachedSustainedDlDelivery();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -15490,6 +17113,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcCatM2SingleNarrowbandDlBlerTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcSimultaneousRachRarAndSchedulingTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcMsg3SinrAndModeBCqiPucchTestCase(), TestCase::Duration::QUICK);
     }
 };
 

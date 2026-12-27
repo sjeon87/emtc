@@ -13,6 +13,7 @@
 #include "ns3/simulator.h"
 
 #include <algorithm>
+#include <array>
 
 namespace ns3
 {
@@ -48,6 +49,72 @@ ComputeAverageRsrpDbm(const std::vector<double>& rsrpSamples, double fallbackDbm
         }
     }
     return EmtcCommon::WattsToDbm(sumRsrpWatts / static_cast<double>(rsrpSamples.size()));
+}
+
+/**
+ * @brief Compute linear-averaged per-subframe effective DL SINR (dB) across repetition subframes
+ *        per 3GPP TS 36.213 Sec. 7.2.
+ *
+ * @param subframeSinrsLinear Per-subframe effective SINR samples (linear ratio).
+ * @param fallbackDb Fallback SINR in dB when @p subframeSinrsLinear is empty or non-positive.
+ * @return Linear-averaged per-subframe effective SINR in dB.
+ */
+double
+ComputeAveragePerSubframeSinrDb(const std::vector<double>& subframeSinrsLinear, double fallbackDb)
+{
+    if (subframeSinrsLinear.empty())
+    {
+        return fallbackDb;
+    }
+    double sumLinear = 0.0;
+    for (double sampleLinear : subframeSinrsLinear)
+    {
+        if (sampleLinear > 0.0)
+        {
+            sumLinear += sampleLinear;
+        }
+    }
+    if (sumLinear <= 0.0)
+    {
+        return fallbackDb;
+    }
+    return EmtcCommon::LinearToDb(sumLinear / static_cast<double>(subframeSinrsLinear.size()));
+}
+
+/**
+ * @brief Quantize a requested UL PUCCH repetition count to the valid 3GPP TS 36.213
+ *        Sec. 10.1.2.2.1 / TS 36.331 Sec. 6.3.2 set ({1, 2, 4, 8} for CE Mode A;
+ *        {4, 8, 16, 32} for CE Mode B).
+ *
+ * @param requested Desired PUCCH repetition count.
+ * @param ceMode Active CE mode (CE Mode A or CE Mode B).
+ * @return Valid 3GPP PUCCH repetition count.
+ */
+uint16_t
+QuantizePucchRepetitions(uint16_t requested, EmtcCeMode ceMode)
+{
+    if (ceMode == EmtcCeMode::CE_MODE_B)
+    {
+        constexpr std::array<uint16_t, 4> kModeBPucchReps = {4, 8, 16, 32};
+        for (uint16_t r : kModeBPucchReps)
+        {
+            if (r >= requested)
+            {
+                return r;
+            }
+        }
+        return 32;
+    }
+
+    constexpr std::array<uint16_t, 4> kModeAPucchReps = {1, 2, 4, 8};
+    for (uint16_t r : kModeAPucchReps)
+    {
+        if (r >= requested)
+        {
+            return r;
+        }
+    }
+    return 8;
 }
 
 /**
@@ -168,6 +235,7 @@ EmtcUePhy::DoDispose()
     NS_LOG_FUNCTION(this);
     m_t317ExpiryEvent.Cancel();
     CancelPendingUlTransmissions();
+    m_ulPucchWindows.clear();
     m_closedLoopTaUs = 0.0;
     ClearDlAccumulatorsAndGrants();
     if (m_powerModel)
@@ -677,15 +745,35 @@ EmtcUePhy::OnScheduledUlTransmission(uint64_t seq, Ptr<EmtcSpectrumSignalParamet
 void
 EmtcUePhy::CancelPendingUlTransmissions()
 {
-    if (m_pendingUlTxEvents.empty())
+    if (!m_pendingUlTxEvents.empty())
     {
-        return;
+        std::map<uint64_t, EventId> pending;
+        pending.swap(m_pendingUlTxEvents);
+        for (auto& kv : pending)
+        {
+            kv.second.Cancel();
+        }
     }
-    std::map<uint64_t, EventId> pending;
-    pending.swap(m_pendingUlTxEvents);
-    for (auto& kv : pending)
+
+    Time now = Simulator::Now();
+    for (auto it = m_ulPucchWindows.begin(); it != m_ulPucchWindows.end();)
     {
-        kv.second.Cancel();
+        if (it->first > now)
+        {
+            it = m_ulPucchWindows.erase(it);
+        }
+        else
+        {
+            it->second = std::min(it->second, m_txBusyUntil);
+            if (it->second <= now)
+            {
+                it = m_ulPucchWindows.erase(it);
+            }
+            else
+            {
+                ++it;
+            }
+        }
     }
 }
 
@@ -1006,7 +1094,28 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
         ulDelaySlipUs = (txStartTime - desired).GetSeconds() * 1e6;
     }
 
-    uint16_t reps = std::max<uint16_t>(1, repetitions);
+    uint16_t reps = QuantizePucchRepetitions(repetitions, ceMode);
+    Time txEndTime = txStartTime + MilliSeconds(reps);
+
+    m_ulPucchWindows.erase(
+        std::remove_if(m_ulPucchWindows.begin(),
+                       m_ulPucchWindows.end(),
+                       [now](const std::pair<Time, Time>& w) { return w.second <= now; }),
+        m_ulPucchWindows.end());
+
+    if (targetEnbAbsSf == 0)
+    {
+        // Prevent unscheduled BSR/CQI PUCCH bundles from overlapping active or scheduled PUCCH.
+        for (const auto& w : m_ulPucchWindows)
+        {
+            if (txStartTime < w.second && txEndTime > w.first)
+            {
+                return false;
+            }
+        }
+    }
+    m_ulPucchWindows.emplace_back(txStartTime, txEndTime);
+
     std::vector<uint16_t> prbs = EmtcCommon::GetAllocatedPrbs(0, 1, 1, m_systemPrbs);
     const double baseResidualTimingUs =
         (m_ntnModel && m_sib31.ntnEnabled) ? precomp.residualTimingErrorUs : -m_closedLoopTaUs;
@@ -1260,6 +1369,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
             combinedSinr = m_errorModel->CombineRepetitionSinr(completed.subframeSinrs);
             avgRsrpDbm = ComputeAverageRsrpDbm(completed.rsrpDbmSamples, m_lastRsrpDbm);
             m_lastRsrpDbm = avgRsrpDbm;
+            m_lastSinrDb = ComputeAveragePerSubframeSinrDb(completed.subframeSinrs, m_lastSinrDb);
             ctrlMsgs = std::move(completed.ctrlMsgs);
         }
 
@@ -1336,6 +1446,8 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     // Linear-power average of per-RE RSRP across repetition subframes (3GPP TS 36.214 Sec. 5.1.1).
     double avgRsrpDbm = ComputeAverageRsrpDbm(completed.rsrpDbmSamples, m_lastRsrpDbm);
     m_lastRsrpDbm = avgRsrpDbm;
+    // Linear-averaged per-subframe effective DL SINR across repetitions (3GPP TS 36.213 Sec. 7.2).
+    m_lastSinrDb = ComputeAveragePerSubframeSinrDb(completed.subframeSinrs, m_lastSinrDb);
 
     if (params->signalType == EmtcSignalType::DL_MPDCCH)
     {
