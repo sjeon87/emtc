@@ -1610,6 +1610,30 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
             return;
         }
         const auto& grant = dci->grant;
+        if (!m_phy->IsUlSynchronized())
+        {
+            // 3GPP TS 36.321 Sec. 5.2 / Sec. 5.4.2.1 & TS 36.331 Sec. 5.2.2.25:
+            // suspend UL-SCH transmission while NTN UL synchronization (T317) is invalid
+            // without dequeuing UL RLC SDUs. Invalidate any pre-outage UL HARQ buffer
+            // superseded by a Mode B grant or a toggled NDI so 1-bit NDI wrap after
+            // OTA SIB31 recovery cannot retransmit a stale TB.
+            if (!grant.harqFeedbackEnabled)
+            {
+                m_ulHarqBuffers.erase(grant.harqProcessId);
+            }
+            else
+            {
+                auto bufIt = m_ulHarqBuffers.find(grant.harqProcessId);
+                if (bufIt != m_ulHarqBuffers.end() && bufIt->second.first != grant.ndi)
+                {
+                    m_ulHarqBuffers.erase(bufIt);
+                }
+            }
+            NS_LOG_LOGIC("UE RNTI=" << m_rnti << " suspending UL grant (harq="
+                                    << static_cast<uint32_t>(grant.harqProcessId)
+                                    << ") while UL synchronization (T317) is invalid");
+            return;
+        }
         Ptr<PacketBurst> burst;
 
         if (!grant.harqFeedbackEnabled)
