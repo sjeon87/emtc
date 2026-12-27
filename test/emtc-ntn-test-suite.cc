@@ -4437,6 +4437,998 @@ class EmtcNtnUlHarqFeedbackDisablingTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.321 Sec. 5.2 / Sec. 5.4.2.1 and TS 36.331 Sec. 5.2.2.25 UE MAC
+ *        behavior when NTN T317 UL synchronization validity expires while T318 is running:
+ *        EmtcUeMac must suspend UL-SCH grant processing without draining or destroying queued
+ *        UL RLC SDUs (including multi-segment SDUs) in both UL HARQ Mode B and UL HARQ Mode A.
+ */
+class EmtcNtnT317UlRlcPreservationTestCase : public TestCase
+{
+  public:
+    EmtcNtnT317UlRlcPreservationTestCase()
+        : TestCase("eMTC NTN T317 expiry preserves UL RLC SDUs across Mode B and Mode A grants")
+    {
+    }
+
+  private:
+    /**
+     * @brief Create a packet filled with a deterministic non-zero byte pattern keyed by tag.
+     *
+     * @param size Payload size in bytes.
+     * @param tag Unique SDU tag seed.
+     * @return Newly created packet with deterministic byte contents.
+     */
+    static Ptr<Packet> MakeTaggedSdu(uint32_t size, uint8_t tag)
+    {
+        std::vector<uint8_t> buf(size);
+        for (uint32_t i = 0; i < size; ++i)
+        {
+            buf[i] = static_cast<uint8_t>((tag * 37u + i * 13u + 1u) & 0xFFu);
+        }
+        return Create<Packet>(buf.data(), size);
+    }
+
+    /**
+     * @brief Copy a packet payload into a byte vector for exact byte-for-byte verification.
+     *
+     * @param pkt Packet to inspect.
+     * @return Byte vector containing packet payload.
+     */
+    static std::vector<uint8_t> ExtractBytes(Ptr<const Packet> pkt)
+    {
+        std::vector<uint8_t> out(pkt ? pkt->GetSize() : 0u);
+        if (pkt && !out.empty())
+        {
+            pkt->CopyData(out.data(), static_cast<uint32_t>(out.size()));
+        }
+        return out;
+    }
+
+    /**
+     * @brief Count UL PUSCH transmission timestamps within the half-open window [start, end).
+     *
+     * @param times Recorded UL PUSCH transmission timestamps.
+     * @param start Window start (inclusive).
+     * @param end Window end (exclusive).
+     * @return Number of UL PUSCH subframes transmitted in [start, end).
+     */
+    static uint32_t CountInWindow(const std::vector<Time>& times, Time start, Time end)
+    {
+        uint32_t count = 0;
+        for (const Time& t : times)
+        {
+            if (t >= start && t < end)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Part 1: Controlled MPDCCH_UL_DCI tests verifying UE MAC does not consume UL RLC
+     *        SDUs or break mid-SDU multi-segment reassembly during T317 expiry in Mode B and
+     *        does not drain UL RLC into m_ulHarqBuffers during T317 expiry in Mode A.
+     */
+    void VerifyDirectUlGrantsDuringT317PreserveRlcAndReassembly()
+    {
+        // 1A. Mode B (!harqFeedbackEnabled): mid-SDU split across T317 expiry plus single-TB SDUs.
+        {
+            std::vector<std::vector<uint8_t>> expectedSdus;
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(45, 1)));
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(9, 2)));
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(8, 3)));
+
+            std::vector<std::vector<uint8_t>> rxSdus;
+            std::vector<Time> ulPuschTxTimes;
+            uint32_t bufAfterPreT317Seg0 = 0;
+            uint32_t rxCountBeforeOutage = 999;
+            bool syncedDuringOutage = true;
+            EmtcRrcState stateDuringOutage = EmtcRrcState::RRC_IDLE;
+            uint64_t rlfDuringOutage = 999;
+            uint32_t bufAfterOutageGrants = 0;
+            bool syncedAtEnd = false;
+            EmtcRrcState stateAtEnd = EmtcRrcState::RRC_IDLE;
+            uint64_t rlfAtEnd = 999;
+            uint32_t bufAtEnd = 999;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                Ptr<EmtcNtnModel> ntn =
+                    ntnHelper->ConfigureNtnSystem(helper,
+                                                  EmtcNtnScenario::NTN_RURAL,
+                                                  EmtcNtnOrbitType::LEO_600,
+                                                  EmtcNtnPayloadType::REGENERATIVE,
+                                                  2.0e9,
+                                                  1.98e9,
+                                                  25,
+                                                  false);
+                ntn->SetUlSyncValidityDuration(MilliSeconds(200));
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+                helper->SetHarqConfiguration(8, 3, false);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 1010);
+                helper->AssignStreams(ueDevs, 1020);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                ConfigureUeT318(ueDev, MilliSeconds(500));
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                satDev->GetPhy()->Stop();
+
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+                satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](std::vector<std::vector<uint8_t>>* out,
+                        Ptr<Packet> p,
+                        uint16_t /*rxRnti*/) { out->push_back(ExtractBytes(p)); },
+                    &rxSdus));
+
+                helper->GetUlChannel()->TraceConnectWithoutContext(
+                    "TxSigParams",
+                    MakeBoundCallback(
+                        +[](std::vector<Time>* out, Ptr<SpectrumSignalParameters> p) {
+                            auto emtcSig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                            if (emtcSig && emtcSig->signalType == EmtcSignalType::UL_PUSCH)
+                            {
+                                out->push_back(Simulator::Now());
+                            }
+                        },
+                        &ulPuschTxTimes));
+
+                auto scheduleModeBGrant =
+                    [satDev, rnti](uint8_t harqId, bool ndi, uint64_t mpdcchSf) {
+                        EmtcSchedulingGrant g;
+                        g.rnti = rnti;
+                        g.direction = EmtcDirection::UPLINK;
+                        g.ceMode = EmtcCeMode::CE_MODE_A;
+                        g.harqProcessId = harqId;
+                        g.ndi = ndi;
+                        g.mcs = 0;
+                        g.tbsBytes = 19;
+                        g.startNarrowband = 0;
+                        g.mpdcchStartNarrowband = 0;
+                        g.numNarrowbands = 1;
+                        g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                        g.mpdcchRepetitions = 1;
+                        g.dataRepetitions = 1;
+                        g.mpdcchStartAbsSf = mpdcchSf;
+                        g.mpdcchEndAbsSf = mpdcchSf;
+                        g.dataStartAbsSf = mpdcchSf + 15;
+                        g.dataEndAbsSf = mpdcchSf + 15;
+                        g.harqFeedbackAbsSf = mpdcchSf + 17;
+                        g.kOffsetMs = 11;
+                        g.harqFeedbackEnabled = false;
+
+                        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::UPLINK);
+                        dci->grant = g;
+                        satDev->GetPhy()->SendMpdcchDci(dci);
+                    };
+
+                // Queue 45 B multi-segment SDU (5 x 9 B segments) + 9 B + 8 B SDUs at t=20 ms.
+                Simulator::Schedule(MilliSeconds(20), [ueDev]() {
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(45, 1));
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(9, 2));
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(8, 3));
+                });
+
+                // Grant #0 before T317 expiry: transmits segment 0 (9 B) of the 45 B SDU.
+                scheduleModeBGrant(0, false, 50);
+
+                Simulator::Schedule(MilliSeconds(100), [&]() {
+                    bufAfterPreT317Seg0 = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                    rxCountBeforeOutage = static_cast<uint32_t>(rxSdus.size());
+                });
+
+                // T317 expires at t=200 ms; send 6 Mode B UL grants during T318 [220..270] ms.
+                for (uint8_t i = 0; i < 6; ++i)
+                {
+                    scheduleModeBGrant(static_cast<uint8_t>(i % 8), (i % 2) == 0, 220 + i * 10);
+                }
+
+                Simulator::Schedule(MilliSeconds(290), [&]() {
+                    syncedDuringOutage = ueDev->GetPhy()->IsUlSynchronized();
+                    stateDuringOutage = ueDev->GetRrc()->GetState();
+                    rlfDuringOutage = ueDev->GetRrc()->GetNtnRlfCount();
+                    bufAfterOutageGrants = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                // Restore UL sync via real OTA SIB31 at t=300 ms (decoded ~303 ms, < T318=500 ms).
+                Simulator::Schedule(MilliSeconds(300),
+                                    &EmtcEnbPhy::BroadcastSystemInfo,
+                                    satDev->GetPhy());
+
+                // Send 6 causal Mode B UL grants after OTA SIB31 recovery to deliver remaining
+                // 4 segments of the 45 B SDU + 9 B SDU + 8 B SDU.
+                for (uint8_t i = 0; i < 6; ++i)
+                {
+                    scheduleModeBGrant(static_cast<uint8_t>(i % 8), (i % 2) == 1, 320 + i * 15);
+                }
+
+                Simulator::Schedule(MilliSeconds(440), [&]() {
+                    syncedAtEnd = ueDev->GetPhy()->IsUlSynchronized();
+                    stateAtEnd = ueDev->GetRrc()->GetState();
+                    rlfAtEnd = ueDev->GetRrc()->GetNtnRlfCount();
+                    bufAtEnd = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                Simulator::Stop(MilliSeconds(460));
+                Simulator::Run();
+            }
+
+            // Remaining buffer after segment 0 (9 B) of 45 B SDU: (36+9+8) + 3*10 = 83 bytes.
+            NS_TEST_EXPECT_MSG_EQ(bufAfterPreT317Seg0,
+                                  83u,
+                                  "Pre-T317 Grant #0 must transmit segment 0 leaving 83 bytes");
+            NS_TEST_EXPECT_MSG_EQ(rxCountBeforeOutage,
+                                  0u,
+                                  "Multi-segment 45 B SDU must await remaining segments");
+            NS_TEST_EXPECT_MSG_EQ(syncedDuringOutage,
+                                  false,
+                                  "T317 must be expired during T318 Mode B grant window");
+            NS_TEST_EXPECT_MSG_EQ(stateDuringOutage,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "UE must stay RRC_CONNECTED while T318 runs");
+            NS_TEST_EXPECT_MSG_EQ(rlfDuringOutage, 0u, "No RLF during T318 before expiry");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountInWindow(ulPuschTxTimes, MilliSeconds(200), MilliSeconds(300)),
+                0u,
+                "Zero UL PUSCH transmissions permitted while T317 is expired");
+            NS_TEST_EXPECT_MSG_EQ(
+                bufAfterOutageGrants,
+                bufAfterPreT317Seg0,
+                "Mode B UL grants during T317 expiry must not consume queued UL RLC segments");
+            NS_TEST_EXPECT_MSG_EQ(syncedAtEnd, true, "OTA SIB31 must restore UL sync");
+            NS_TEST_EXPECT_MSG_EQ(stateAtEnd,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "UE must remain RRC_CONNECTED after OTA SIB31 recovery");
+            NS_TEST_EXPECT_MSG_EQ(rlfAtEnd, 0u, "Zero RLF after timely OTA SIB31 recovery");
+            NS_TEST_EXPECT_MSG_EQ(bufAtEnd,
+                                  0u,
+                                  "Post-SIB31 Mode B grants must drain all preserved RLC bytes");
+            NS_TEST_EXPECT_MSG_EQ(
+                rxSdus.size(),
+                expectedSdus.size(),
+                "All SDUs including split 45 B multi-segment SDU must reassemble after SIB31");
+            if (rxSdus.size() == expectedSdus.size())
+            {
+                for (std::size_t i = 0; i < expectedSdus.size(); ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        rxSdus[i] == expectedSdus[i],
+                        true,
+                        "Mode B recovered SDU #" << i
+                                                 << " must match original payload byte-for-byte");
+                }
+            }
+        }
+
+        // 1B. Mode A (harqFeedbackEnabled=true): incoming UL grants during T317 expiry must not
+        //     drain m_ulRlc into m_ulHarqBuffers before eNB resets HARQ processes on maxRetxDrops.
+        {
+            std::vector<std::vector<uint8_t>> expectedSdus;
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(9, 11)));
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(8, 12)));
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(7, 13)));
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(27, 14)));
+
+            std::vector<std::vector<uint8_t>> rxSdus;
+            std::vector<Time> ulPuschTxTimes;
+            uint32_t initialBufBytes = 0;
+            bool syncedDuringOutage = true;
+            EmtcRrcState stateDuringOutage = EmtcRrcState::RRC_IDLE;
+            uint64_t rlfDuringOutage = 999;
+            uint32_t bufAfterOutageGrants = 0;
+            bool syncedAtEnd = false;
+            EmtcRrcState stateAtEnd = EmtcRrcState::RRC_IDLE;
+            uint64_t rlfAtEnd = 999;
+            uint32_t bufAtEnd = 999;
+
+            {
+                EmtcNtnSimDestroyGuard simGuard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                Ptr<EmtcNtnModel> ntn =
+                    ntnHelper->ConfigureNtnSystem(helper,
+                                                  EmtcNtnScenario::NTN_RURAL,
+                                                  EmtcNtnOrbitType::LEO_600,
+                                                  EmtcNtnPayloadType::REGENERATIVE,
+                                                  2.0e9,
+                                                  1.98e9,
+                                                  25,
+                                                  false);
+                ntn->SetUlSyncValidityDuration(MilliSeconds(200));
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+                helper->SetHarqConfiguration(8, 3, true);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 1030);
+                helper->AssignStreams(ueDevs, 1040);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                ConfigureUeT318(ueDev, MilliSeconds(500));
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                satDev->GetPhy()->Stop();
+
+                uint16_t rnti = ueDev->GetRrc()->GetRnti();
+
+                satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](std::vector<std::vector<uint8_t>>* out,
+                        Ptr<Packet> p,
+                        uint16_t /*rxRnti*/) { out->push_back(ExtractBytes(p)); },
+                    &rxSdus));
+
+                helper->GetUlChannel()->TraceConnectWithoutContext(
+                    "TxSigParams",
+                    MakeBoundCallback(
+                        +[](std::vector<Time>* out, Ptr<SpectrumSignalParameters> p) {
+                            auto emtcSig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                            if (emtcSig && emtcSig->signalType == EmtcSignalType::UL_PUSCH)
+                            {
+                                out->push_back(Simulator::Now());
+                            }
+                        },
+                        &ulPuschTxTimes));
+
+                auto scheduleModeAGrant =
+                    [satDev, rnti](uint8_t harqId, bool ndi, uint64_t mpdcchSf) {
+                        EmtcSchedulingGrant g;
+                        g.rnti = rnti;
+                        g.direction = EmtcDirection::UPLINK;
+                        g.ceMode = EmtcCeMode::CE_MODE_A;
+                        g.harqProcessId = harqId;
+                        g.ndi = ndi;
+                        g.mcs = 0;
+                        g.tbsBytes = 19;
+                        g.startNarrowband = 0;
+                        g.mpdcchStartNarrowband = 0;
+                        g.numNarrowbands = 1;
+                        g.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                        g.mpdcchRepetitions = 1;
+                        g.dataRepetitions = 1;
+                        g.mpdcchStartAbsSf = mpdcchSf;
+                        g.mpdcchEndAbsSf = mpdcchSf;
+                        g.dataStartAbsSf = mpdcchSf + 15;
+                        g.dataEndAbsSf = mpdcchSf + 15;
+                        g.harqFeedbackAbsSf = mpdcchSf + 17;
+                        g.kOffsetMs = 11;
+                        g.harqFeedbackEnabled = true;
+
+                        auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::UPLINK);
+                        dci->grant = g;
+                        satDev->GetPhy()->SendMpdcchDci(dci);
+                    };
+
+                // Queue 3 single-TB SDUs + 27 B (3-segment) SDU = 6 TBs at t=210 ms (T317 expired).
+                Simulator::Schedule(MilliSeconds(210), [&]() {
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(9, 11));
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(8, 12));
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(7, 13));
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(27, 14));
+                    initialBufBytes = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                // Deliver 6 Mode A UL grants (harq=0..5, ndi=false) while T317 is expired.
+                for (uint8_t i = 0; i < 6; ++i)
+                {
+                    scheduleModeAGrant(i, false, 220 + i * 10);
+                }
+
+                Simulator::Schedule(MilliSeconds(290), [&]() {
+                    syncedDuringOutage = ueDev->GetPhy()->IsUlSynchronized();
+                    stateDuringOutage = ueDev->GetRrc()->GetState();
+                    rlfDuringOutage = ueDev->GetRrc()->GetNtnRlfCount();
+                    bufAfterOutageGrants = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                // Restore UL sync via real OTA SIB31 at t=300 ms.
+                Simulator::Schedule(MilliSeconds(300),
+                                    &EmtcEnbPhy::BroadcastSystemInfo,
+                                    satDev->GetPhy());
+
+                // Deliver 6 fresh Mode A UL grants (toggled ndi=true, as after eNB maxRetxDrops).
+                for (uint8_t i = 0; i < 6; ++i)
+                {
+                    scheduleModeAGrant(i, true, 320 + i * 15);
+                }
+
+                Simulator::Schedule(MilliSeconds(440), [&]() {
+                    syncedAtEnd = ueDev->GetPhy()->IsUlSynchronized();
+                    stateAtEnd = ueDev->GetRrc()->GetState();
+                    rlfAtEnd = ueDev->GetRrc()->GetNtnRlfCount();
+                    bufAtEnd = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                });
+
+                Simulator::Stop(MilliSeconds(460));
+                Simulator::Run();
+            }
+
+            // (9+8+7+27) + 4*10 = 91 bytes.
+            NS_TEST_EXPECT_MSG_EQ(initialBufBytes, 91u, "Expected 91 queued UL RLC bytes");
+            NS_TEST_EXPECT_MSG_EQ(syncedDuringOutage,
+                                  false,
+                                  "T317 must be expired during Mode A grant window");
+            NS_TEST_EXPECT_MSG_EQ(stateDuringOutage,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "UE must remain RRC_CONNECTED while T318 runs");
+            NS_TEST_EXPECT_MSG_EQ(rlfDuringOutage, 0u, "No RLF before T318 expiry");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountInWindow(ulPuschTxTimes, MilliSeconds(200), MilliSeconds(300)),
+                0u,
+                "Zero UL PUSCH transmissions permitted while T317 is expired");
+            NS_TEST_EXPECT_MSG_EQ(
+                bufAfterOutageGrants,
+                initialBufBytes,
+                "Mode A UL grants during T317 expiry must not drain m_ulRlc into m_ulHarqBuffers");
+            NS_TEST_EXPECT_MSG_EQ(syncedAtEnd, true, "OTA SIB31 must restore UL sync");
+            NS_TEST_EXPECT_MSG_EQ(stateAtEnd,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "UE must remain RRC_CONNECTED after OTA SIB31 recovery");
+            NS_TEST_EXPECT_MSG_EQ(rlfAtEnd, 0u, "Zero RLF after timely OTA SIB31 recovery");
+            NS_TEST_EXPECT_MSG_EQ(bufAtEnd,
+                                  0u,
+                                  "Post-SIB31 Mode A grants must drain all preserved RLC bytes");
+            NS_TEST_EXPECT_MSG_EQ(
+                rxSdus.size(),
+                expectedSdus.size(),
+                "All Mode A SDUs must be delivered after OTA SIB31 and toggled-NDI grants");
+            if (rxSdus.size() == expectedSdus.size())
+            {
+                for (std::size_t i = 0; i < expectedSdus.size(); ++i)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        rxSdus[i] == expectedSdus[i],
+                        true,
+                        "Mode A recovered SDU #" << i
+                                                 << " must match original payload byte-for-byte");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Part 2: Full-stack live-scheduler GEO Transparent Rel-17 NTN UL HARQ Mode B test
+     *        where in-flight Mode B UL grants arrive while T317 is expired during T318, then
+     *        fresh OTA SIB31 restores UL sync and periodic BSR delivers 100% of queued single-TB
+     *        and multi-segment SDUs.
+     */
+    void VerifyFullStackGeoModeBUlGrantsDuringT317AndSib31Recovery()
+    {
+        std::vector<std::vector<uint8_t>> expectedSdus;
+        for (uint8_t i = 0; i < 4; ++i)
+        {
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(9, static_cast<uint8_t>(21 + i))));
+        }
+        expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(36, 25)));
+
+        std::vector<std::vector<uint8_t>> rxSdus;
+        std::vector<Time> ulPuschTxTimes;
+        uint32_t ulGrantsScheduledBeforeSib31 = 0;
+        uint32_t initialBufBytes = 0;
+        bool syncedAt720 = true;
+        EmtcRrcState stateAt720 = EmtcRrcState::RRC_IDLE;
+        uint64_t rlfAt720 = 999;
+        uint32_t ulBufAt720 = 0;
+        bool syncedAtEnd = false;
+        EmtcRrcState stateAtEnd = EmtcRrcState::RRC_IDLE;
+        uint64_t rlfAtEnd = 999;
+        uint32_t ulBufAtEnd = 999;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            EmtcNtnHelper::InstallGeoSatelliteMobility(satNodes.Get(0), 0.0, 0.0, 35786.0);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::GEO,
+                                                                  EmtcNtnPayloadType::TRANSPARENT,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetUlSyncValidityDuration(MilliSeconds(500));
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(2, 3, false);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 1050);
+            helper->AssignStreams(ueDevs, 1060);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            ConfigureUeT318(ueDev, MilliSeconds(1500));
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_B, EmtcCeLevel::CE_LEVEL_2);
+            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+            satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, 0, 4);
+
+            satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                +[](std::vector<std::vector<uint8_t>>* out, Ptr<Packet> p, uint16_t /*rxRnti*/) {
+                    out->push_back(ExtractBytes(p));
+                },
+                &rxSdus));
+
+            uint32_t totalUlGrants = 0;
+            satDev->GetMac()->TraceConnectWithoutContext(
+                "Scheduling",
+                MakeBoundCallback(
+                    +[](uint32_t* count,
+                        uint64_t /*absSf*/,
+                        uint16_t /*rxRnti*/,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (isUl)
+                        {
+                            ++(*count);
+                        }
+                    },
+                    &totalUlGrants));
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<Time>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto emtcSig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (emtcSig && emtcSig->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            out->push_back(Simulator::Now());
+                        }
+                    },
+                    &ulPuschTxTimes));
+
+            // Enqueue 4 x 9 B + 1 x 36 B (8 TBs total) at t=100 ms while T317 is valid.
+            // BSR arrives at GEO eNB ~345 ms; eNB pipelines Mode B UL grants ~346..410 ms;
+            // those grants arrive at UE ~590..660 ms while T317 is expired (expired at t=500 ms).
+            Simulator::Schedule(MilliSeconds(100), [&]() {
+                for (uint8_t i = 0; i < 4; ++i)
+                {
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(
+                        MakeTaggedSdu(9, static_cast<uint8_t>(21 + i)));
+                }
+                ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(36, 25));
+                initialBufBytes = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                ueDev->GetMac()->NotifyUlDataQueued();
+            });
+
+            Simulator::Schedule(MilliSeconds(720), [&]() {
+                ulGrantsScheduledBeforeSib31 = totalUlGrants;
+                syncedAt720 = ueDev->GetPhy()->IsUlSynchronized();
+                stateAt720 = ueDev->GetRrc()->GetState();
+                rlfAt720 = ueDev->GetRrc()->GetNtnRlfCount();
+                ulBufAt720 = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+            });
+
+            // Restore periodic OTA SIB31 starting at t=750 ms (first decode at UE ~995 ms,
+            // well before T318=1500 ms expires at t=2000 ms; 200 ms interval keeps T317 valid).
+            Simulator::Schedule(MilliSeconds(750), [satDev]() {
+                satDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(200));
+            });
+
+            Simulator::Schedule(MilliSeconds(3150), [&]() {
+                syncedAtEnd = ueDev->GetPhy()->IsUlSynchronized();
+                stateAtEnd = ueDev->GetRrc()->GetState();
+                rlfAtEnd = ueDev->GetRrc()->GetNtnRlfCount();
+                ulBufAtEnd = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+            });
+
+            Simulator::Stop(MilliSeconds(3200));
+            Simulator::Run();
+        }
+
+        // (4*9 + 36) + 5*10 = 122 bytes.
+        NS_TEST_EXPECT_MSG_EQ(initialBufBytes, 122u, "Expected 122 queued UL RLC bytes");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            ulGrantsScheduledBeforeSib31,
+            6u,
+            "GEO eNB must have dispatched Mode B UL grants arriving during T317 expiry");
+        NS_TEST_EXPECT_MSG_EQ(syncedAt720, false, "T317 must be expired at t=720 ms");
+        NS_TEST_EXPECT_MSG_EQ(stateAt720,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "UE must remain RRC_CONNECTED during T318 at t=720 ms");
+        NS_TEST_EXPECT_MSG_EQ(rlfAt720, 0u, "Zero RLF while T318 is running");
+        NS_TEST_EXPECT_MSG_EQ(
+            CountInWindow(ulPuschTxTimes, MilliSeconds(500), MilliSeconds(950)),
+            0u,
+            "Zero UL PUSCH transmissions permitted while T317 is expired");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulBufAt720,
+            initialBufBytes,
+            "In-flight GEO Mode B UL grants during T317 expiry must not drain UL RLC buffer");
+        NS_TEST_EXPECT_MSG_EQ(syncedAtEnd, true, "Periodic OTA SIB31 must maintain UL sync");
+        NS_TEST_EXPECT_MSG_EQ(stateAtEnd,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "UE must stay RRC_CONNECTED after GEO OTA SIB31 recovery");
+        NS_TEST_EXPECT_MSG_EQ(rlfAtEnd, 0u, "Zero RLF after GEO OTA SIB31 recovery");
+        NS_TEST_EXPECT_MSG_EQ(ulBufAtEnd,
+                              0u,
+                              "All preserved GEO UL RLC bytes must drain after SIB31");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxSdus.size(),
+            expectedSdus.size(),
+            "All GEO Mode B SDUs (including 36 B multi-segment SDU) must arrive after SIB31");
+        if (rxSdus.size() == expectedSdus.size())
+        {
+            for (std::size_t i = 0; i < expectedSdus.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rxSdus[i] == expectedSdus[i],
+                    true,
+                    "GEO Mode B recovered SDU #" << i
+                                                 << " must match original payload byte-for-byte");
+            }
+        }
+    }
+
+    /**
+     * @brief Part 3: Full-stack live-scheduler LEO-600 UL HARQ Mode A test where eNB grants
+     *        all 8 HARQ processes and exhausts maxRetxDrops within the 80 ms SIB31 interval
+     *        while UE T317 is expired during T318; UE must preserve m_ulRlc intact and deliver
+     *        100% of queued SDUs once OTA SIB31 restores UL sync.
+     */
+    void VerifyFullStackLeoModeAUlGrantsExhaustMaxRetxBeforeSib31()
+    {
+        std::vector<std::vector<uint8_t>> expectedSdus;
+        for (uint8_t i = 0; i < 6; ++i)
+        {
+            expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(9, static_cast<uint8_t>(31 + i))));
+        }
+        expectedSdus.push_back(ExtractBytes(MakeTaggedSdu(18, 37)));
+
+        std::vector<std::vector<uint8_t>> rxSdus;
+        std::vector<Time> ulPuschTxTimes;
+        uint32_t initialBufBytes = 0;
+        bool syncedBeforeSib31 = true;
+        EmtcRrcState stateBeforeSib31 = EmtcRrcState::RRC_IDLE;
+        uint64_t rlfBeforeSib31 = 999;
+        uint32_t ulBufBeforeSib31 = 0;
+        EmtcHarqStats ulHarqBeforeSib31;
+        bool syncedAtEnd = false;
+        EmtcRrcState stateAtEnd = EmtcRrcState::RRC_IDLE;
+        uint64_t rlfAtEnd = 999;
+        uint32_t ulBufAtEnd = 999;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::REGENERATIVE,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetUlSyncValidityDuration(MilliSeconds(150));
+            ntn->SetKOffsetMarginMs(0);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(8, 3, true);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 1070);
+            helper->AssignStreams(ueDevs, 1080);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            ConfigureUeT318(ueDev, MilliSeconds(400));
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+            satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, 0, 1);
+
+            satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                +[](std::vector<std::vector<uint8_t>>* out, Ptr<Packet> p, uint16_t /*rxRnti*/) {
+                    out->push_back(ExtractBytes(p));
+                },
+                &rxSdus));
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<Time>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto emtcSig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (emtcSig && emtcSig->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            out->push_back(Simulator::Now());
+                        }
+                    },
+                    &ulPuschTxTimes));
+
+            // Queue 6 x 9 B + 1 x 18 B (8 TBs total) at t=149 ms (1 ms before T317 expiry).
+            // BSR arrives at LEO-600 eNB ~152 ms; eNB allocates all 8 UL HARQ processes at
+            // sf=153..167 and exhausts all 4 attempts (1 + 3 retx = 64 ms < 80 ms) by sf=231.
+            Simulator::Schedule(MilliSeconds(149), [&]() {
+                for (uint8_t i = 0; i < 6; ++i)
+                {
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(
+                        MakeTaggedSdu(9, static_cast<uint8_t>(31 + i)));
+                }
+                ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(MakeTaggedSdu(18, 37));
+                initialBufBytes = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                ueDev->GetMac()->NotifyUlDataQueued();
+            });
+
+            // Restore 80 ms OTA SIB31 broadcast periodicity at t=230 ms (80 ms after T317 expiry;
+            // first OTA SIB31 finishes decoding at UE ~233 ms, well before T318=400 ms expires).
+            Simulator::Schedule(MilliSeconds(230), [satDev]() {
+                satDev->GetPhy()->SetSibBroadcastInterval(MilliSeconds(80));
+            });
+
+            // Snapshot at t=232.5 ms: after eNB exhausted maxRetxDrops on all 8 HARQ processes,
+            // immediately before OTA SIB31 finishes decoding at UE (~233.0 ms).
+            Simulator::Schedule(MilliSeconds(232) + MicroSeconds(500), [&]() {
+                syncedBeforeSib31 = ueDev->GetPhy()->IsUlSynchronized();
+                stateBeforeSib31 = ueDev->GetRrc()->GetState();
+                rlfBeforeSib31 = ueDev->GetRrc()->GetNtnRlfCount();
+                ulBufBeforeSib31 = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                ulHarqBeforeSib31 = satDev->GetMac()->GetUeUlHarqStats(rnti);
+            });
+
+            Simulator::Schedule(MilliSeconds(590), [&]() {
+                syncedAtEnd = ueDev->GetPhy()->IsUlSynchronized();
+                stateAtEnd = ueDev->GetRrc()->GetState();
+                rlfAtEnd = ueDev->GetRrc()->GetNtnRlfCount();
+                ulBufAtEnd = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+            });
+
+            Simulator::Stop(MilliSeconds(600));
+            Simulator::Run();
+        }
+
+        // (6*9 + 18) + 7*10 = 142 bytes.
+        NS_TEST_EXPECT_MSG_EQ(initialBufBytes, 142u, "Expected 142 queued UL RLC bytes");
+        NS_TEST_EXPECT_MSG_EQ(syncedBeforeSib31,
+                              false,
+                              "T317 must remain expired until OTA SIB31 decode completes");
+        NS_TEST_EXPECT_MSG_EQ(stateBeforeSib31,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "UE must remain RRC_CONNECTED while T318 runs");
+        NS_TEST_EXPECT_MSG_EQ(rlfBeforeSib31, 0u, "Zero RLF before T318 expiry");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulHarqBeforeSib31.maxRetxDrops,
+            8u,
+            "LEO-600 eNB must have exhausted maxRetxDrops on all 8 Mode A HARQ processes");
+        NS_TEST_EXPECT_MSG_EQ(
+            CountInWindow(ulPuschTxTimes, MilliSeconds(150), MilliSeconds(233)),
+            0u,
+            "Zero UL PUSCH transmissions permitted while T317 is expired");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulBufBeforeSib31,
+            initialBufBytes,
+            "LEO-600 Mode A grants during T317 expiry must not drain UL RLC buffer");
+        NS_TEST_EXPECT_MSG_EQ(syncedAtEnd, true, "Periodic 80 ms OTA SIB31 must sustain UL sync");
+        NS_TEST_EXPECT_MSG_EQ(stateAtEnd,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "UE must remain RRC_CONNECTED after LEO-600 OTA SIB31 recovery");
+        NS_TEST_EXPECT_MSG_EQ(rlfAtEnd, 0u, "Zero RLF after LEO-600 OTA SIB31 recovery");
+        NS_TEST_EXPECT_MSG_EQ(ulBufAtEnd,
+                              0u,
+                              "All preserved LEO-600 Mode A RLC bytes must drain after SIB31");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxSdus.size(),
+            expectedSdus.size(),
+            "All 7 LEO-600 Mode A SDUs must be delivered after OTA SIB31 without packet loss");
+        if (rxSdus.size() == expectedSdus.size())
+        {
+            for (std::size_t i = 0; i < expectedSdus.size(); ++i)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    rxSdus[i] == expectedSdus[i],
+                    true,
+                    "LEO-600 Mode A recovered SDU #" << i << " must match payload byte-for-byte");
+            }
+        }
+    }
+
+    /**
+     * @brief Part 4: Verify that if OTA SIB31 never arrives and T318 expires into NTN RLF,
+     *        UL grants received during T318 did not drain queued MO SDUs out of m_ulRlc.
+     */
+    void VerifyT318ExpiryAfterUnsyncedUlGrantsStillPreservesRlcQueue()
+    {
+        std::vector<Time> ulPuschTxTimes;
+        uint32_t ulGrantsScheduled = 0;
+        uint32_t initialBufBytes = 0;
+        uint32_t ulBufAfterRlf = 0;
+        uint64_t rlfCount = 0;
+        EmtcRrcState stateAfterRlf = EmtcRrcState::RRC_CONNECTED;
+
+        {
+            EmtcNtnSimDestroyGuard simGuard;
+
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            Ptr<EmtcNtnModel> ntn = ntnHelper->ConfigureNtnSystem(helper,
+                                                                  EmtcNtnScenario::NTN_RURAL,
+                                                                  EmtcNtnOrbitType::LEO_600,
+                                                                  EmtcNtnPayloadType::REGENERATIVE,
+                                                                  2.0e9,
+                                                                  1.98e9,
+                                                                  25,
+                                                                  false);
+            ntn->SetUlSyncValidityDuration(MilliSeconds(150));
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+            helper->SetHarqConfiguration(8, 3, false);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 1090);
+            helper->AssignStreams(ueDevs, 1100);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            ConfigureUeT318(ueDev, MilliSeconds(200));
+            ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+            satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+            satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, 0, 1);
+
+            satDev->GetMac()->TraceConnectWithoutContext(
+                "Scheduling",
+                MakeBoundCallback(
+                    +[](uint32_t* count,
+                        uint64_t /*absSf*/,
+                        uint16_t /*rxRnti*/,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (isUl)
+                        {
+                            ++(*count);
+                        }
+                    },
+                    &ulGrantsScheduled));
+
+            helper->GetUlChannel()->TraceConnectWithoutContext(
+                "TxSigParams",
+                MakeBoundCallback(
+                    +[](std::vector<Time>* out, Ptr<SpectrumSignalParameters> p) {
+                        auto emtcSig = DynamicCast<EmtcSpectrumSignalParameters>(p);
+                        if (emtcSig && emtcSig->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            out->push_back(Simulator::Now());
+                        }
+                    },
+                    &ulPuschTxTimes));
+
+            Simulator::Schedule(MilliSeconds(149), [&]() {
+                for (uint8_t i = 0; i < 4; ++i)
+                {
+                    ueDev->GetRrc()->GetUlRlc()->EnqueueSdu(
+                        MakeTaggedSdu(9, static_cast<uint8_t>(41 + i)));
+                }
+                initialBufBytes = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                ueDev->GetMac()->NotifyUlDataQueued();
+            });
+
+            Simulator::Schedule(MilliSeconds(400), [&]() {
+                ulBufAfterRlf = ueDev->GetRrc()->GetUlRlc()->GetBufferBytes();
+                rlfCount = ueDev->GetRrc()->GetNtnRlfCount();
+                stateAfterRlf = ueDev->GetRrc()->GetState();
+            });
+
+            Simulator::Stop(MilliSeconds(420));
+            Simulator::Run();
+        }
+
+        // 4 * (9 + 10) = 76 bytes.
+        NS_TEST_EXPECT_MSG_EQ(initialBufBytes, 76u, "Expected 76 queued UL RLC bytes");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(ulGrantsScheduled,
+                                    4u,
+                                    "eNB must have issued UL grants while T318 was running");
+        NS_TEST_EXPECT_MSG_EQ(ulPuschTxTimes.size(),
+                              0u,
+                              "Zero UL PUSCH transmissions permitted after T317 expiry");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(rlfCount, 1u, "T318 expiry without OTA SIB31 must declare RLF");
+        NS_TEST_EXPECT_MSG_EQ(stateAfterRlf,
+                              EmtcRrcState::RRC_OUT_OF_COVERAGE,
+                              "T318 RLF must transition UE to RRC_OUT_OF_COVERAGE");
+        NS_TEST_EXPECT_MSG_EQ(
+            ulBufAfterRlf,
+            initialBufBytes,
+            "Queued MO UL RLC SDUs must survive unsynced T318 UL grants and T318 RLF intact");
+    }
+
+    void DoRun() override
+    {
+        VerifyDirectUlGrantsDuringT317PreserveRlcAndReassembly();
+        VerifyFullStackGeoModeBUlGrantsDuringT317AndSib31Recovery();
+        VerifyFullStackLeoModeAUlGrantsExhaustMaxRetxBeforeSib31();
+        VerifyT318ExpiryAfterUnsyncedUlGrantsStillPreservesRlcQueue();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Dedicated test suite for 3GPP Rel-17 eMTC NTN (IoT-NTN).
  */
 class EmtcNtnTestSuite : public TestSuite
@@ -4456,6 +5448,7 @@ class EmtcNtnTestSuite : public TestSuite
         AddTestCase(new EmtcNtnKOffsetClosedLoopTaAndEphemerisTestCase(),
                     TestCase::Duration::QUICK);
         AddTestCase(new EmtcNtnUlHarqFeedbackDisablingTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcNtnT317UlRlcPreservationTestCase(), TestCase::Duration::QUICK);
     }
 };
 
