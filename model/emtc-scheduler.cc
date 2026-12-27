@@ -596,8 +596,8 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         mpdcchReps = 1;
     }
 
-    uint8_t allocNbs =
-        (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+    uint8_t allocNbs = std::min<uint8_t>(EmtcCommon::GetMaxNarrowbands(ue.ueCategory, ue.ceMode),
+                                         m_numNarrowbands);
     uint8_t allocPrbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
     uint16_t tbsBytes =
         EmtcCommon::GetTbsBytes(mcs, allocPrbs, ue.ueCategory, ue.ceMode, EmtcDirection::DOWNLINK);
@@ -818,8 +818,8 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         mpdcchReps = 1;
     }
 
-    uint8_t allocNbs =
-        (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+    uint8_t allocNbs = std::min<uint8_t>(EmtcCommon::GetMaxNarrowbands(ue.ueCategory, ue.ceMode),
+                                         m_numNarrowbands);
     uint8_t allocPrbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
     uint16_t tbsBytes =
         EmtcCommon::GetTbsBytes(mcs, allocPrbs, ue.ueCategory, ue.ceMode, EmtcDirection::UPLINK);
@@ -1035,7 +1035,8 @@ EmtcPfScheduler::RankUes(EmtcDirection dir, const std::map<uint16_t, EmtcSchedul
         uint16_t reps = 1;
         EmtcCommon::SelectMcsAndRepetitions(sinrDb, ue.ueCategory, ue.ceMode, mcs, reps, dir);
         uint8_t allocNbs =
-            (ue.ueCategory == EmtcUeCategory::CAT_M2) ? std::min<uint8_t>(4, m_numNarrowbands) : 1;
+            std::min<uint8_t>(EmtcCommon::GetMaxNarrowbands(ue.ueCategory, ue.ceMode),
+                              m_numNarrowbands);
         uint8_t prbs = static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND);
         uint16_t tbsBytes = EmtcCommon::GetTbsBytes(mcs, prbs, ue.ueCategory, ue.ceMode, dir);
         double instRate = (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(reps) * 1e-3);

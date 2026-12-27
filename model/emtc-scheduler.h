@@ -88,7 +88,8 @@ struct EmtcPairedDlAllocation
  *   - UL: MPDCCH ends at n -> PUSCH starts at n + 4 + K_offset (plus Rel-17 256 ms UL re-sync gaps)
  * - Decoupled DL/UL UE local timeline conflict avoidance (allowing simultaneous DL+UL in FD-FDD
  *   while enforcing same-direction exclusion and HD-FDD Type B 1-subframe TX/RX switching guards)
- * - Cat-M1 (1 narrowband / 6 PRBs) and Cat-M2 (up to 4 narrowbands / 24 PRBs) allocation
+ * - Cat-M1 / CE Mode B (1 narrowband / 6 PRBs) and Cat-M2 CE Mode A (up to 4 narrowbands /
+ *   24 PRBs) allocation
  * - LTE eMTC HARQ (CE Mode A: up to 10 DL HD-FDD / 8 DL FD-FDD and UL, CE Mode B: 2) and Rel-17 feedback disabling
  */
 class EmtcScheduler : public Object

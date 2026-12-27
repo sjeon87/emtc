@@ -929,9 +929,10 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
 
     uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
     uint8_t numSystemNbs = GetNumNarrowbands();
-    uint8_t maxAllowedNbs = (m_ueCategory == EmtcUeCategory::CAT_M2) ? 4 : 1;
-    uint8_t allocNbs = std::min<uint8_t>(grant.numNarrowbands, maxAllowedNbs);
-    uint8_t allocPrbs = std::min<uint8_t>(grant.numPrbs, allocNbs * EMTC_PRBS_PER_NARROWBAND);
+    uint8_t maxAllowedNbs = EmtcCommon::GetMaxNarrowbands(m_ueCategory, grant.ceMode);
+    uint8_t allocNbs = std::clamp<uint8_t>(grant.numNarrowbands, 1, maxAllowedNbs);
+    uint8_t allocPrbs =
+        std::min<uint8_t>(grant.numPrbs, static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND));
 
     uint16_t maxContMs = (m_sib31.ntnEnabled && m_sib31.maxUlContTxDurationMs > 0)
                              ? m_sib31.maxUlContTxDurationMs

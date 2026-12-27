@@ -82,7 +82,7 @@ constexpr double EMTC_THERMAL_NOISE_DBM_PER_HZ = -174.0;
 enum class EmtcUeCategory : uint8_t
 {
     CAT_M1 = 0, ///< Rel-13 Cat-M1: 1.4 MHz (6 PRB / 1 narrowband), max TBS 1000 bits
-    CAT_M2 = 1  ///< Rel-14 Cat-M2: 5 MHz (24 PRB / 4 narrowbands), max DL TBS 4008 / UL 6968 bits
+    CAT_M2 = 1  ///< Rel-14 Cat-M2: 5 MHz (24 PRB / 4 NBs) in CE Mode A, 1.4 MHz (6 PRB / 1 NB) in CE Mode B
 };
 
 /**
@@ -287,8 +287,8 @@ struct EmtcSchedulingGrant
     uint16_t tbsBytes{0};                          ///< Transport block size in bytes
     uint8_t startNarrowband{0};                    ///< Starting narrowband index for PDSCH/PUSCH
     std::optional<uint8_t> mpdcchStartNarrowband;  ///< Reserved DL narrowband index for MPDCCH
-    uint8_t numNarrowbands{1};                     ///< 1 for Cat-M1, 1..4 for Cat-M2
-    uint8_t numPrbs{6};                            ///< Allocated PRBs (1..6 for Cat-M1, 1..24 for Cat-M2)
+    uint8_t numNarrowbands{1};                     ///< 1 for Cat-M1 or CE Mode B, 1..4 for Cat-M2 CE Mode A
+    uint8_t numPrbs{6};                            ///< Allocated PRBs (1..6 for Cat-M1 or CE Mode B, 1..24 for Cat-M2 CE Mode A)
     uint16_t mpdcchRepetitions{1};                 ///< MPDCCH repetitions (1..256)
     uint16_t dataRepetitions{1};                   ///< PDSCH/PUSCH repetitions (1..2048)
     uint16_t pucchRepetitions{1};                  ///< PUCCH HARQ-ACK repetitions
@@ -460,6 +460,25 @@ class EmtcCommon
     static uint8_t GetMaxMcs(EmtcUeCategory cat,
                              EmtcCeMode ceMode,
                              EmtcDirection dir = EmtcDirection::DOWNLINK);
+
+    /**
+     * @brief Get maximum narrowbands per PDSCH/PUSCH allocation for a UE category and CE mode
+     *        per 3GPP TS 36.212 Sec. 5.3.3.1.11 / 5.3.3.1.13 (DCI 6-0B / 6-1B), TS 36.306
+     *        (ce-PDSCH-PUSCH-MaxBandwidth-r14), and TS 36.331 (ce-PDSCH-MaxBandwidth-r14 /
+     *        ce-PUSCH-MaxBandwidth-r14).
+     * @param cat UE category (Cat-M1 or Cat-M2).
+     * @param ceMode CE Mode A or B.
+     * @return Maximum narrowbands (4 for Cat-M2 in CE Mode A; 1 for Cat-M1 or CE Mode B).
+     */
+    static uint8_t GetMaxNarrowbands(EmtcUeCategory cat, EmtcCeMode ceMode);
+
+    /**
+     * @brief Get maximum PRBs per PDSCH/PUSCH allocation for a UE category and CE mode.
+     * @param cat UE category (Cat-M1 or Cat-M2).
+     * @param ceMode CE Mode A or B.
+     * @return Maximum PRBs (24 for Cat-M2 in CE Mode A; 6 for Cat-M1 or CE Mode B).
+     */
+    static uint8_t GetMaxPrbs(EmtcUeCategory cat, EmtcCeMode ceMode);
 
     /**
      * @brief Get maximum supported HARQ process count for an eMTC CE mode, duplex mode, and link
