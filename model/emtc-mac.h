@@ -406,6 +406,14 @@ class EmtcUeMac : public Object
     void OnContentionResolutionTimeout();
     void SendPeriodicBsrAndCqi();
     /**
+     * @brief Get UL PUCCH repetition count for BSR/CQI control transmissions per 3GPP TS 36.213
+     *        Sec. 10.1.2.2.1 and TS 36.331 Sec. 6.3.2 (pucch-NumRepetitionCE-ModeA-r13 in
+     *        {1, 2, 4, 8}; pucch-NumRepetitionCE-ModeB-r13 in {4, 8, 16, 32}).
+     *
+     * @return Compliant PUCCH repetition count for the active CE mode and level.
+     */
+    uint16_t GetPucchControlRepetitions() const;
+    /**
      * @brief Apply a deferred closed-loop TA command if the UE remains connected on expectedRnti.
      *
      * @param seq Monotonic event sequence ID in m_pendingTaEvents.
@@ -450,6 +458,7 @@ class EmtcUeMac : public Object
     // Periodic BSR / CQI reporting
     Time m_bsrPeriod{MilliSeconds(20)};
     EventId m_bsrEvent;
+    bool m_sendCqiOnNextPeriodicTick{false}; ///< Alternate periodic BSR and CQI under UL backlog
     uint64_t m_nextTaEventSeq{0};                  ///< Monotonic key for pending deferred TA events
     std::map<uint64_t, EventId> m_pendingTaEvents; ///< Tracked deferred TA command events
     uint64_t m_appliedTaCommands{0};
