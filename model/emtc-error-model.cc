@@ -216,7 +216,7 @@ EmtcErrorModel::ComputeDataBler(double combinedSinrLinear,
 
     uint8_t clampedMcs = std::min(mcs, EmtcCommon::GetMaxMcs(cat, ceMode, dir));
     uint8_t requestedItbs = EmtcCommon::GetItbs(clampedMcs, cat, ceMode, dir);
-    uint8_t maxPrbs = (cat == EmtcUeCategory::CAT_M1) ? 6 : 24;
+    uint8_t maxPrbs = EmtcCommon::GetMaxPrbs(cat, ceMode);
     uint8_t refPrbs = (numPrbs > 0) ? std::clamp<uint8_t>(numPrbs, 1, maxPrbs) : maxPrbs;
 
     // Align BLER evaluation with the actual transmitted TBS when category/CE-mode capping

@@ -17087,6 +17087,2062 @@ class EmtcMsg3SinrAndModeBCqiPucchTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.212 Sec. 5.3.3.1.11 (DCI 6-0B) & Sec. 5.3.3.1.13 (DCI 6-1B),
+ *        TS 36.213 Sec. 7.1.6 & Sec. 8.1, TS 36.306 (ce-PDSCH-PUSCH-MaxBandwidth-r14), and
+ *        TS 36.331 (ce-PDSCH-MaxBandwidth-r14 / ce-PUSCH-MaxBandwidth-r14): Cat-M2 UEs operating
+ *        in CE Mode B are restricted to a single 1.4 MHz narrowband (1 NB / max 6 PRBs) across
+ *        EmtcCommon, EmtcErrorModel, EmtcScheduler (DL, UL, PF), and EmtcUePhy::SendUlData.
+ */
+class EmtcCatM2CeModeBSingleNarrowbandTestCase : public TestCase
+{
+  public:
+    EmtcCatM2CeModeBSingleNarrowbandTestCase()
+        : TestCase("eMTC Cat-M2 CE Mode B single narrowband (1 NB, 6 PRB) enforcement")
+    {
+    }
+
+  private:
+    static constexpr double kDlFreqHz = 1.8e9;        ///< DL carrier frequency (Hz)
+    static constexpr double kUlFreqHz = 1.71e9;       ///< UL carrier frequency (Hz)
+    static constexpr double kEnbTxPowerDbm = 43.0;    ///< eNB rated carrier TX power (dBm)
+    static constexpr double kUeTxPowerDbm = 23.0;     ///< UE Power Class 3 TX power (dBm)
+    static constexpr double kEnbNoiseFigureDb = 5.0;  ///< eNB receiver noise figure (dB)
+    static constexpr double kUeNoiseFigureDb = 7.0;   ///< UE receiver noise figure (dB)
+    static constexpr uint16_t kCellId = 1;            ///< Serving cell ID
+    static constexpr uint16_t kRnti = 11;             ///< Test UE C-RNTI
+    static constexpr uint16_t kFiveMhzPrbs = 25;      ///< 5 MHz carrier (4 narrowbands)
+
+    /**
+     * @brief Compute deterministic DL propagation loss (dB) producing @p targetRawSinrDb
+     *        at a 0 dBi UE receiver in a @p systemPrbs carrier.
+     *
+     * @param targetRawSinrDb Desired per-subframe raw DL SINR (dB).
+     * @param systemPrbs System carrier bandwidth in PRBs.
+     * @return Required DL propagation loss (dB).
+     */
+    static double ComputeDlLossDbForRawSinr(double targetRawSinrDb, uint16_t systemPrbs)
+    {
+        const double txPsdDbmPerHz =
+            kEnbTxPowerDbm - 10.0 * std::log10(static_cast<double>(systemPrbs) * EMTC_PRB_BANDWIDTH_HZ);
+        const double noisePsdDbmPerHz = EMTC_THERMAL_NOISE_DBM_PER_HZ + kUeNoiseFigureDb;
+        return txPsdDbmPerHz - noisePsdDbmPerHz - targetRawSinrDb;
+    }
+
+    /**
+     * @brief Compute deterministic UL propagation loss (dB) producing @p targetRawSinrDb
+     *        at a 0 dBi eNB receiver for a @p activePrbs UL allocation at 23 dBm UE TX power.
+     *
+     * @param targetRawSinrDb Desired per-subframe raw UL SINR (dB).
+     * @param activePrbs Number of UL PRBs across which UE TX power is distributed.
+     * @return Required UL propagation loss (dB).
+     */
+    static double ComputeUlLossDbForRawSinr(double targetRawSinrDb, uint8_t activePrbs)
+    {
+        const double txPsdDbmPerHz =
+            kUeTxPowerDbm - 10.0 * std::log10(static_cast<double>(activePrbs) * EMTC_PRB_BANDWIDTH_HZ);
+        const double noisePsdDbmPerHz = EMTC_THERMAL_NOISE_DBM_PER_HZ + kEnbNoiseFigureDb;
+        return txPsdDbmPerHz - noisePsdDbmPerHz - targetRawSinrDb;
+    }
+
+    /**
+     * @brief RAII guard for direct scheduler and HARQ unit tests.
+     */
+    struct SchedulerTestGuard
+    {
+        Ptr<EmtcScheduler> scheduler;                 ///< Scheduler under test
+        std::map<uint16_t, EmtcSchedulerUeInfo> ues;  ///< Active UE map
+
+        /**
+         * @brief Construct guard wrapping a configured scheduler.
+         *
+         * @param sched Scheduler instance.
+         * @param systemPrbs LTE carrier bandwidth in PRBs.
+         */
+        SchedulerTestGuard(Ptr<EmtcScheduler> sched, uint16_t systemPrbs)
+            : scheduler(sched)
+        {
+            scheduler->ConfigureCell(systemPrbs);
+        }
+
+        /**
+         * @brief Register a UE with configured category, duplex mode, CE mode, and link SINR.
+         *
+         * @param rnti UE C-RNTI.
+         * @param cat UE category.
+         * @param duplex Duplex mode.
+         * @param ceMode CE mode.
+         * @param dlSinrDb DL SINR (dB).
+         * @param ulSinrDb UL SINR (dB).
+         * @param avgDlBps Historical average DL throughput (bps).
+         * @param avgUlBps Historical average UL throughput (bps).
+         * @param hopping Whether narrowband frequency hopping is enabled.
+         */
+        void AddUe(uint16_t rnti,
+                   EmtcUeCategory cat,
+                   EmtcDuplexMode duplex,
+                   EmtcCeMode ceMode,
+                   double dlSinrDb,
+                   double ulSinrDb,
+                   double avgDlBps = 1000.0,
+                   double avgUlBps = 1000.0,
+                   bool hopping = false)
+        {
+            EmtcSchedulerUeInfo info;
+            info.rnti = rnti;
+            info.ueCategory = cat;
+            info.duplexMode = duplex;
+            info.ceMode = ceMode;
+            info.ceLevel =
+                (ceMode == EmtcCeMode::CE_MODE_B) ? EmtcCeLevel::CE_LEVEL_2 : EmtcCeLevel::CE_LEVEL_0;
+            info.dlSinrDb = dlSinrDb;
+            info.ulSinrDb = ulSinrDb;
+            info.avgDlThroughputBps = avgDlBps;
+            info.avgUlThroughputBps = avgUlBps;
+            info.freqHoppingEnabled = hopping;
+
+            const uint8_t maxDlHarq =
+                EmtcCommon::GetMaxHarqProcesses(ceMode, duplex, EmtcDirection::DOWNLINK);
+            const uint8_t maxUlHarq =
+                EmtcCommon::GetMaxHarqProcesses(ceMode, duplex, EmtcDirection::UPLINK);
+            info.dlHarq = CreateObject<EmtcHarqEntity>();
+            info.dlHarq->Configure(maxDlHarq, 3, true);
+            info.ulHarq = CreateObject<EmtcHarqEntity>();
+            info.ulHarq->Configure(maxUlHarq, 3, true);
+            ues[rnti] = std::move(info);
+        }
+
+        ~SchedulerTestGuard()
+        {
+            for (auto& kv : ues)
+            {
+                if (kv.second.dlHarq)
+                {
+                    kv.second.dlHarq->Dispose();
+                    kv.second.dlHarq = nullptr;
+                }
+                if (kv.second.ulHarq)
+                {
+                    kv.second.ulHarq->Dispose();
+                    kv.second.ulHarq = nullptr;
+                }
+            }
+            ues.clear();
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        SchedulerTestGuard(const SchedulerTestGuard&) = delete;
+        SchedulerTestGuard& operator=(const SchedulerTestGuard&) = delete;
+    };
+
+    /**
+     * @brief Sub-test 1: Verify EmtcCommon::GetEffectiveItbs, GetTbsBits, and GetTbsBytes
+     *        clamp Cat-M2 CE Mode B PRB allocations to 6 PRBs (1 narrowband), preventing
+     *        the 24-PRB 936-bit cap step-down from I_TBS=9 (936 bits) to I_TBS=1 (872 bits).
+     */
+    void VerifyCommonTbsAndEffectiveItbsModeBPrbCap()
+    {
+        for (EmtcDirection dir : {EmtcDirection::DOWNLINK, EmtcDirection::UPLINK})
+        {
+            const char* dirLabel = (dir == EmtcDirection::DOWNLINK) ? "DL" : "UL";
+
+            // Explicit audit cases: MCS 9 at 24 PRBs and 12 PRBs must clamp to 6 PRBs -> I_TBS=9, 936 bits.
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(EmtcCommon::GetEffectiveItbs(9,
+                                                                   24,
+                                                                   EmtcUeCategory::CAT_M2,
+                                                                   EmtcCeMode::CE_MODE_B,
+                                                                   dir)),
+                9u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B MCS 9 at 24 PRBs must clamp to 6 PRBs (I_TBS=9, not 1)");
+            NS_TEST_EXPECT_MSG_EQ(
+                EmtcCommon::GetTbsBits(9, 24, EmtcUeCategory::CAT_M2, EmtcCeMode::CE_MODE_B, dir),
+                936u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B MCS 9 at 24 PRBs must yield 936 bits (not 872)");
+            NS_TEST_EXPECT_MSG_EQ(
+                EmtcCommon::GetTbsBytes(9, 24, EmtcUeCategory::CAT_M2, EmtcCeMode::CE_MODE_B, dir),
+                117u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B MCS 9 at 24 PRBs must yield 117 bytes (not 109)");
+
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(EmtcCommon::GetEffectiveItbs(9,
+                                                                   12,
+                                                                   EmtcUeCategory::CAT_M2,
+                                                                   EmtcCeMode::CE_MODE_B,
+                                                                   dir)),
+                9u,
+                "1[" << dirLabel << "]: Cat-M2 CE Mode B MCS 9 at 12 PRBs must keep I_TBS=9");
+            NS_TEST_EXPECT_MSG_EQ(
+                EmtcCommon::GetTbsBits(9, 12, EmtcUeCategory::CAT_M2, EmtcCeMode::CE_MODE_B, dir),
+                936u,
+                "1[" << dirLabel << "]: Cat-M2 CE Mode B MCS 9 at 12 PRBs must yield 936 bits");
+
+            // MCS 0 and MCS 5 at 24 PRBs must also clamp to 6 PRBs (152 and 504 bits).
+            NS_TEST_EXPECT_MSG_EQ(
+                EmtcCommon::GetTbsBits(0, 24, EmtcUeCategory::CAT_M2, EmtcCeMode::CE_MODE_B, dir),
+                152u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B MCS 0 at 24 PRBs must yield 152 bits (not 648)");
+            NS_TEST_EXPECT_MSG_EQ(
+                static_cast<uint32_t>(EmtcCommon::GetEffectiveItbs(5,
+                                                                   24,
+                                                                   EmtcUeCategory::CAT_M2,
+                                                                   EmtcCeMode::CE_MODE_B,
+                                                                   dir)),
+                5u,
+                "1[" << dirLabel << "]: Cat-M2 CE Mode B MCS 5 at 24 PRBs must keep I_TBS=5");
+            NS_TEST_EXPECT_MSG_EQ(
+                EmtcCommon::GetTbsBits(5, 24, EmtcUeCategory::CAT_M2, EmtcCeMode::CE_MODE_B, dir),
+                504u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B MCS 5 at 24 PRBs must yield 504 bits (not 872)");
+
+            // Exhaustive parity: in CE Mode B, Cat-M2 and Cat-M1 must match for all MCS 0..24
+            // and all N_PRB 1..24, with N_PRB > 6 clamped strictly to 6 PRBs.
+            uint32_t itbsMismatches = 0;
+            uint32_t tbsMismatches = 0;
+            for (uint8_t mcs = 0; mcs <= 24; ++mcs)
+            {
+                const uint8_t expectedItbs = std::min<uint8_t>(mcs, 9);
+                for (uint8_t prbs = 1; prbs <= 24; ++prbs)
+                {
+                    const uint8_t clampedPrbs = std::min<uint8_t>(prbs, EMTC_PRBS_PER_NARROWBAND);
+                    const uint16_t expectedBits =
+                        EmtcCommon::GetRawTbsBits(expectedItbs, clampedPrbs);
+
+                    const uint8_t m2Itbs = EmtcCommon::GetEffectiveItbs(mcs,
+                                                                        prbs,
+                                                                        EmtcUeCategory::CAT_M2,
+                                                                        EmtcCeMode::CE_MODE_B,
+                                                                        dir);
+                    const uint8_t m1Itbs = EmtcCommon::GetEffectiveItbs(mcs,
+                                                                        prbs,
+                                                                        EmtcUeCategory::CAT_M1,
+                                                                        EmtcCeMode::CE_MODE_B,
+                                                                        dir);
+                    const uint16_t m2Bits = EmtcCommon::GetTbsBits(mcs,
+                                                                   prbs,
+                                                                   EmtcUeCategory::CAT_M2,
+                                                                   EmtcCeMode::CE_MODE_B,
+                                                                   dir);
+                    const uint16_t m1Bits = EmtcCommon::GetTbsBits(mcs,
+                                                                   prbs,
+                                                                   EmtcUeCategory::CAT_M1,
+                                                                   EmtcCeMode::CE_MODE_B,
+                                                                   dir);
+                    if (m2Itbs != expectedItbs || m2Itbs != m1Itbs)
+                    {
+                        ++itbsMismatches;
+                    }
+                    if (m2Bits != expectedBits || m2Bits != m1Bits)
+                    {
+                        ++tbsMismatches;
+                    }
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(
+                itbsMismatches,
+                0u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B effective I_TBS must match Cat-M1 across all MCS 0..24 and N_PRB 1..24");
+            NS_TEST_EXPECT_MSG_EQ(
+                tbsMismatches,
+                0u,
+                "1[" << dirLabel
+                     << "]: Cat-M2 CE Mode B TBS must match Cat-M1 across all MCS 0..24 and N_PRB 1..24");
+        }
+
+        // CE Mode A regression: Cat-M2 wideband 24-PRB TBS support must remain intact.
+        NS_TEST_EXPECT_MSG_EQ(
+            static_cast<uint32_t>(EmtcCommon::GetEffectiveItbs(11,
+                                                               23,
+                                                               EmtcUeCategory::CAT_M2,
+                                                               EmtcCeMode::CE_MODE_A,
+                                                               EmtcDirection::DOWNLINK)),
+            10u,
+            "1[ModeA-reg]: Cat-M2 CE Mode A DL MCS 11 N_PRB=23 retains I_TBS=10");
+        NS_TEST_EXPECT_MSG_EQ(
+            EmtcCommon::GetTbsBits(11,
+                                   23,
+                                   EmtcUeCategory::CAT_M2,
+                                   EmtcCeMode::CE_MODE_A,
+                                   EmtcDirection::DOWNLINK),
+            4008u,
+            "1[ModeA-reg]: Cat-M2 CE Mode A DL retains 4008-bit max TBS");
+        NS_TEST_EXPECT_MSG_EQ(
+            EmtcCommon::GetTbsBits(9,
+                                   24,
+                                   EmtcUeCategory::CAT_M2,
+                                   EmtcCeMode::CE_MODE_A,
+                                   EmtcDirection::DOWNLINK),
+            3752u,
+            "1[ModeA-reg]: Cat-M2 CE Mode A DL MCS 9 N_PRB=24 retains 3752 bits");
+        NS_TEST_EXPECT_MSG_EQ(
+            EmtcCommon::GetTbsBits(15,
+                                   24,
+                                   EmtcUeCategory::CAT_M2,
+                                   EmtcCeMode::CE_MODE_A,
+                                   EmtcDirection::UPLINK),
+            6968u,
+            "1[ModeA-reg]: Cat-M2 CE Mode A UL MCS 15 N_PRB=24 retains 6968 bits");
+    }
+
+    /**
+     * @brief Sub-test 2: Verify EmtcErrorModel::ComputeDataBler clamps Cat-M2 CE Mode B
+     *        maxPrbs to 6 (both default numPrbs=0 and explicit numPrbs > 6), preventing the
+     *        10.0 dB 50%-BLER threshold collapse (+4.5 dB down to -5.5 dB) at MCS 9.
+     */
+    void VerifyErrorModelModeB50PctThresholdNo10DbShift()
+    {
+        struct ErrorModelGuard
+        {
+            Ptr<EmtcErrorModel> model; ///< Managed error model
+
+            ~ErrorModelGuard()
+            {
+                if (model)
+                {
+                    model->Dispose();
+                    model = nullptr;
+                }
+                Simulator::Destroy();
+            }
+        };
+
+        ErrorModelGuard guard{CreateObject<EmtcErrorModel>()};
+        Ptr<EmtcErrorModel> em = guard.model;
+
+        // Normative 50%-BLER thresholds (dB) for QPSK MCS 0..9 in EmtcErrorModel.
+        constexpr std::array<double, 10> kQpskBler50Db = {
+            -6.8, -5.5, -4.2, -2.8, -1.5, -0.2, 1.0, 2.2, 3.4, 4.5};
+
+        for (EmtcDirection dir : {EmtcDirection::DOWNLINK, EmtcDirection::UPLINK})
+        {
+            const char* dirLabel = (dir == EmtcDirection::DOWNLINK) ? "DL" : "UL";
+
+            // MCS 9, 936 bits (117 bytes): default numPrbs=0 and oversized numPrbs (12, 24)
+            // must all evaluate at +4.5 dB 50%-BLER threshold (never shifted by -10.0 dB to -5.5 dB).
+            for (uint8_t numPrbs : {uint8_t{0}, uint8_t{6}, uint8_t{12}, uint8_t{24}})
+            {
+                const double blerAtPlus4p5 = em->ComputeDataBler(EmtcCommon::DbToLinear(4.5),
+                                                                 9,
+                                                                 117,
+                                                                 EmtcCeMode::CE_MODE_B,
+                                                                 EmtcUeCategory::CAT_M2,
+                                                                 dir,
+                                                                 numPrbs);
+                const double blerAtZero = em->ComputeDataBler(EmtcCommon::DbToLinear(0.0),
+                                                              9,
+                                                              117,
+                                                              EmtcCeMode::CE_MODE_B,
+                                                              EmtcUeCategory::CAT_M2,
+                                                              dir,
+                                                              numPrbs);
+                const double blerAtMinus5p5 = em->ComputeDataBler(EmtcCommon::DbToLinear(-5.5),
+                                                                  9,
+                                                                  117,
+                                                                  EmtcCeMode::CE_MODE_B,
+                                                                  EmtcUeCategory::CAT_M2,
+                                                                  dir,
+                                                                  numPrbs);
+                const double blerAtPlus7 = em->ComputeDataBler(EmtcCommon::DbToLinear(7.0),
+                                                               9,
+                                                               117,
+                                                               EmtcCeMode::CE_MODE_B,
+                                                               EmtcUeCategory::CAT_M2,
+                                                               dir,
+                                                               numPrbs);
+
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    blerAtPlus4p5,
+                    0.5,
+                    1e-9,
+                    "2[" << dirLabel << " numPrbs=" << static_cast<uint32_t>(numPrbs)
+                         << "]: Cat-M2 CE Mode B MCS 9 50%-BLER threshold must stay at +4.5 dB");
+                NS_TEST_EXPECT_MSG_GT(
+                    blerAtZero,
+                    0.999,
+                    "2[" << dirLabel << " numPrbs=" << static_cast<uint32_t>(numPrbs)
+                         << "]: Cat-M2 CE Mode B MCS 9 at 0.0 dB must fail (BLER > 0.999)");
+                NS_TEST_EXPECT_MSG_GT(
+                    blerAtMinus5p5,
+                    0.9999,
+                    "2[" << dirLabel << " numPrbs=" << static_cast<uint32_t>(numPrbs)
+                         << "]: Cat-M2 CE Mode B MCS 9 must not have 50% threshold shifted to -5.5 dB");
+                NS_TEST_EXPECT_MSG_LT(
+                    blerAtPlus7,
+                    0.01,
+                    "2[" << dirLabel << " numPrbs=" << static_cast<uint32_t>(numPrbs)
+                         << "]: Cat-M2 CE Mode B MCS 9 at +7.0 dB must decode reliably");
+            }
+
+            // Parity sweep across MCS {0, 3, 6, 9, 15, 24} and numPrbs {0, 3, 6, 12, 24}.
+            for (uint8_t mcs : {uint8_t{0}, uint8_t{3}, uint8_t{6}, uint8_t{9}, uint8_t{15}, uint8_t{24}})
+            {
+                const uint8_t clampedMcs = std::min<uint8_t>(mcs, 9);
+                const double threshSinr = EmtcCommon::DbToLinear(kQpskBler50Db[clampedMcs]);
+                for (uint8_t numPrbs : {uint8_t{0}, uint8_t{3}, uint8_t{6}, uint8_t{12}, uint8_t{24}})
+                {
+                    const uint8_t effPrbs =
+                        (numPrbs == 0) ? EMTC_PRBS_PER_NARROWBAND
+                                       : std::min<uint8_t>(numPrbs, EMTC_PRBS_PER_NARROWBAND);
+                    const uint16_t tbsBytes = EmtcCommon::GetTbsBytes(mcs,
+                                                                      effPrbs,
+                                                                      EmtcUeCategory::CAT_M1,
+                                                                      EmtcCeMode::CE_MODE_B,
+                                                                      dir);
+                    const double m2Bler = em->ComputeDataBler(threshSinr,
+                                                              mcs,
+                                                              tbsBytes,
+                                                              EmtcCeMode::CE_MODE_B,
+                                                              EmtcUeCategory::CAT_M2,
+                                                              dir,
+                                                              numPrbs);
+                    const double m1Bler = em->ComputeDataBler(threshSinr,
+                                                              mcs,
+                                                              tbsBytes,
+                                                              EmtcCeMode::CE_MODE_B,
+                                                              EmtcUeCategory::CAT_M1,
+                                                              dir,
+                                                              numPrbs);
+                    NS_TEST_EXPECT_MSG_EQ_TOL(
+                        m2Bler,
+                        0.5,
+                        1e-9,
+                        "2[" << dirLabel << " mcs=" << static_cast<uint32_t>(mcs)
+                             << " prbs=" << static_cast<uint32_t>(numPrbs)
+                             << "]: Cat-M2 CE Mode B BLER at MCS threshold must be 0.5");
+                    NS_TEST_EXPECT_MSG_EQ_TOL(
+                        m2Bler,
+                        m1Bler,
+                        1e-12,
+                        "2[" << dirLabel << " mcs=" << static_cast<uint32_t>(mcs)
+                             << " prbs=" << static_cast<uint32_t>(numPrbs)
+                             << "]: Cat-M2 CE Mode B BLER must match Cat-M1 CE Mode B");
+                }
+            }
+        }
+
+        // CE Mode A regression: Cat-M2 default numPrbs=0 still resolves wideband 24-PRB cap.
+        const double modeAM2At4p5 = em->ComputeDataBler(EmtcCommon::DbToLinear(4.5),
+                                                        24,
+                                                        469,
+                                                        EmtcCeMode::CE_MODE_A,
+                                                        EmtcUeCategory::CAT_M2,
+                                                        EmtcDirection::DOWNLINK,
+                                                        0);
+        const double modeAM2At10 = em->ComputeDataBler(EmtcCommon::DbToLinear(10.0),
+                                                       24,
+                                                       469,
+                                                       EmtcCeMode::CE_MODE_A,
+                                                       EmtcUeCategory::CAT_M2,
+                                                       EmtcDirection::DOWNLINK,
+                                                       0);
+        NS_TEST_EXPECT_MSG_EQ_TOL(
+            modeAM2At4p5,
+            0.5,
+            1e-9,
+            "2[ModeA-reg]: Cat-M2 CE Mode A 469-byte DL cap retains 24-PRB effective I_TBS=9 (+4.5 dB)");
+        NS_TEST_EXPECT_MSG_LT(modeAM2At10,
+                              0.01,
+                              "2[ModeA-reg]: Cat-M2 CE Mode A 469-byte DL decodes at 10.0 dB");
+    }
+
+    /**
+     * @brief Sub-test 3: Verify EmtcScheduler::TryScheduleDlUe, EmtcScheduler::TryScheduleUlUe,
+     *        and EmtcPfScheduler::RankUes enforce 1 NB / 6 PRBs for Cat-M2 in CE Mode B across
+     *        all scheduler subclasses, carrier bandwidths, duplex modes, HARQ retransmissions,
+     *        5 MHz narrowband multiplexing, and PF metric ranking.
+     */
+    void VerifySchedulersDlUlSingleNbAndPfRanking()
+    {
+        // 3a. Single-NB / 6-PRB allocation across RR, PF, CE-Aware, bandwidths {15, 25, 50},
+        //     duplex modes {HD_FDD, FD_FDD}, high/low SINR, hopping, and HARQ retransmissions.
+        const std::array<const char*, 3> schedTypes = {
+            "ns3::EmtcRrScheduler",
+            "ns3::EmtcPfScheduler",
+            "ns3::EmtcCeAwareScheduler",
+        };
+
+        for (const char* schedType : schedTypes)
+        {
+            for (uint16_t sysPrbs : {uint16_t{15}, uint16_t{25}, uint16_t{50}})
+            {
+                for (EmtcDuplexMode duplex : {EmtcDuplexMode::FD_FDD, EmtcDuplexMode::HD_FDD})
+                {
+                    ObjectFactory factory;
+                    factory.SetTypeId(schedType);
+                    SchedulerTestGuard g(factory.Create<EmtcScheduler>(), sysPrbs);
+
+                    // High-SINR CE Mode B (+2.0 dB -> combinedAt4Db=8.02 -> MCS 9, R=4).
+                    // Schedule UL at sf=0 (MPDCCH [0..1], PUSCH [5..8]), then DL at sf=2 (FD-FDD,
+                    // simultaneous with UL PUSCH [5..8]) or sf=20 (HD-FDD, after UL + guard).
+                    g.AddUe(1,
+                            EmtcUeCategory::CAT_M2,
+                            duplex,
+                            EmtcCeMode::CE_MODE_B,
+                            2.0,
+                            2.0,
+                            1000.0,
+                            1000.0,
+                            true);
+                    g.ues[1].dlBufferBytes = 0;
+                    g.ues[1].ulBufferBytes = 2000;
+
+                    std::vector<EmtcSchedulingGrant> dlGrants;
+                    std::vector<EmtcSchedulingGrant> ulGrants;
+                    g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+
+                    NS_TEST_EXPECT_MSG_EQ(ulGrants.size(),
+                                          1u,
+                                          "3a[" << schedType << " prbs=" << sysPrbs
+                                                << "]: Cat-M2 CE Mode B UL must schedule at sf=0");
+                    if (ulGrants.size() == 1u)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numNarrowbands),
+                                              1u,
+                                              "3a[" << schedType << " prbs=" << sysPrbs
+                                                    << "]: Cat-M2 CE Mode B UL must allocate 1 NB");
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numPrbs),
+                                              6u,
+                                              "3a[" << schedType << " prbs=" << sysPrbs
+                                                    << "]: Cat-M2 CE Mode B UL must allocate 6 PRBs");
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].mcs),
+                                              9u,
+                                              "3a: High-SINR CE Mode B UL selects MCS 9");
+                        NS_TEST_EXPECT_MSG_EQ(ulGrants[0].tbsBytes,
+                                              117u,
+                                              "3a: Cat-M2 CE Mode B UL MCS 9 TBS must be 117 B (936 b)");
+                        NS_TEST_EXPECT_MSG_EQ(
+                            ulGrants[0].freqHoppingEnabled,
+                            true,
+                            "3a[" << schedType << " prbs=" << sysPrbs
+                                  << "]: 1-NB Cat-M2 CE Mode B must keep UL hopping enabled in >=3 MHz");
+                    }
+
+                    const uint64_t dlSchedSf = (duplex == EmtcDuplexMode::FD_FDD) ? 2 : 20;
+                    g.ues[1].dlBufferBytes = 2000;
+                    g.ues[1].ulBufferBytes = 0;
+                    std::vector<EmtcSchedulingGrant> unusedUl;
+                    g.scheduler->ScheduleSubframe(dlSchedSf, g.ues, dlGrants, unusedUl);
+
+                    NS_TEST_EXPECT_MSG_EQ(dlGrants.size(),
+                                          1u,
+                                          "3a[" << schedType << " prbs=" << sysPrbs
+                                                << "]: Cat-M2 CE Mode B DL must schedule");
+                    if (dlGrants.size() == 1u)
+                    {
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numNarrowbands),
+                                              1u,
+                                              "3a[" << schedType << " prbs=" << sysPrbs
+                                                    << "]: Cat-M2 CE Mode B DL must allocate 1 NB");
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numPrbs),
+                                              6u,
+                                              "3a[" << schedType << " prbs=" << sysPrbs
+                                                    << "]: Cat-M2 CE Mode B DL must allocate 6 PRBs");
+                        NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].mcs),
+                                              9u,
+                                              "3a: High-SINR CE Mode B DL selects MCS 9");
+                        NS_TEST_EXPECT_MSG_EQ(dlGrants[0].tbsBytes,
+                                              117u,
+                                              "3a: Cat-M2 CE Mode B DL MCS 9 TBS must be 117 B (936 b)");
+                        NS_TEST_EXPECT_MSG_EQ(
+                            dlGrants[0].freqHoppingEnabled,
+                            true,
+                            "3a[" << schedType << " prbs=" << sysPrbs
+                                  << "]: 1-NB Cat-M2 CE Mode B must keep DL hopping enabled in >=3 MHz");
+                    }
+
+                    // Verify HARQ retransmissions (UL at sf=40, DL at sf=42) also stay 1 NB / 6 PRBs.
+                    if (duplex == EmtcDuplexMode::FD_FDD && sysPrbs == 25 &&
+                        dlGrants.size() == 1u && ulGrants.size() == 1u)
+                    {
+                        auto dummyBurst = CreateObject<PacketBurst>();
+                        dummyBurst->AddPacket(Create<Packet>(117));
+                        g.ues[1].ulHarq->StartNewTransmission(ulGrants[0].harqProcessId,
+                                                              ulGrants[0],
+                                                              dummyBurst);
+                        g.ues[1].ulHarq->ReceiveFeedback(ulGrants[0].harqProcessId, false);
+                        g.ues[1].dlBufferBytes = 0;
+                        g.ues[1].ulBufferBytes = 0;
+
+                        std::vector<EmtcSchedulingGrant> retxDl;
+                        std::vector<EmtcSchedulingGrant> retxUl;
+                        g.scheduler->ScheduleSubframe(40, g.ues, retxDl, retxUl);
+                        NS_TEST_EXPECT_MSG_EQ(retxUl.size(), 1u, "3a: UL HARQ retx scheduled");
+                        if (retxUl.size() == 1u)
+                        {
+                            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxUl[0].numNarrowbands),
+                                                  1u,
+                                                  "3a: UL HARQ retx stays 1 NB");
+                            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxUl[0].numPrbs),
+                                                  6u,
+                                                  "3a: UL HARQ retx stays 6 PRBs");
+                            NS_TEST_EXPECT_MSG_EQ(retxUl[0].tbsBytes, 117u, "3a: UL retx TBS 117 B");
+                        }
+
+                        g.ues[1].dlHarq->StartNewTransmission(dlGrants[0].harqProcessId,
+                                                              dlGrants[0],
+                                                              dummyBurst);
+                        g.ues[1].dlHarq->ReceiveFeedback(dlGrants[0].harqProcessId, false);
+                        std::vector<EmtcSchedulingGrant> unusedUlRetx;
+                        g.scheduler->ScheduleSubframe(42, g.ues, retxDl, unusedUlRetx);
+                        NS_TEST_EXPECT_MSG_EQ(retxDl.size(), 1u, "3a: DL HARQ retx scheduled");
+                        if (retxDl.size() == 1u)
+                        {
+                            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDl[0].numNarrowbands),
+                                                  1u,
+                                                  "3a: DL HARQ retx stays 1 NB");
+                            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(retxDl[0].numPrbs),
+                                                  6u,
+                                                  "3a: DL HARQ retx stays 6 PRBs");
+                            NS_TEST_EXPECT_MSG_EQ(retxDl[0].tbsBytes, 117u, "3a: DL retx TBS 117 B");
+                        }
+                    }
+                }
+            }
+        }
+
+        // Low-SINR CE Mode B (-10.0 dB -> MCS 0, R=8) DL & UL TBS must be 19 B (not 81 B),
+        // while Cat-M2 CE Mode A in a 5 MHz (25-PRB) cell still allocates 4 NBs / 24 PRBs.
+        {
+            SchedulerTestGuard g(CreateObject<EmtcRrScheduler>(), 25);
+            g.AddUe(1,
+                    EmtcUeCategory::CAT_M2,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_B,
+                    -10.0,
+                    -10.0);
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            g.ues[1].dlBufferBytes = 500;
+            g.ues[1].ulBufferBytes = 0;
+            g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+            g.ues[1].dlBufferBytes = 0;
+            g.ues[1].ulBufferBytes = 500;
+            std::vector<EmtcSchedulingGrant> unusedDl;
+            g.scheduler->ScheduleSubframe(30, g.ues, unusedDl, ulGrants);
+
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "3a[low-SINR]: DL grant issued");
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "3a[low-SINR]: UL grant issued");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numNarrowbands),
+                                      1u,
+                                      "3a[low-SINR]: DL 1 NB");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numPrbs),
+                                      6u,
+                                      "3a[low-SINR]: DL 6 PRBs");
+                NS_TEST_EXPECT_MSG_EQ(dlGrants[0].tbsBytes,
+                                      19u,
+                                      "3a[low-SINR]: DL MCS 0 TBS 19 B (not 81 B)");
+            }
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numNarrowbands),
+                                      1u,
+                                      "3a[low-SINR]: UL 1 NB");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numPrbs),
+                                      6u,
+                                      "3a[low-SINR]: UL 6 PRBs");
+                NS_TEST_EXPECT_MSG_EQ(ulGrants[0].tbsBytes,
+                                      19u,
+                                      "3a[low-SINR]: UL MCS 0 TBS 19 B (not 81 B)");
+            }
+        }
+        {
+            SchedulerTestGuard g(CreateObject<EmtcRrScheduler>(), 25);
+            g.AddUe(1,
+                    EmtcUeCategory::CAT_M2,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    15.0,
+                    15.0);
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            g.ues[1].dlBufferBytes = 5000;
+            g.ues[1].ulBufferBytes = 0;
+            g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+            g.ues[1].dlBufferBytes = 0;
+            g.ues[1].ulBufferBytes = 5000;
+            std::vector<EmtcSchedulingGrant> unusedDl;
+            g.scheduler->ScheduleSubframe(20, g.ues, unusedDl, ulGrants);
+
+            NS_TEST_EXPECT_MSG_EQ(dlGrants.size(), 1u, "3a[ModeA-reg]: DL grant issued");
+            NS_TEST_EXPECT_MSG_EQ(ulGrants.size(), 1u, "3a[ModeA-reg]: UL grant issued");
+            if (dlGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numNarrowbands),
+                                      4u,
+                                      "3a[ModeA-reg]: Cat-M2 CE Mode A DL still allocates 4 NBs");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(dlGrants[0].numPrbs),
+                                      24u,
+                                      "3a[ModeA-reg]: Cat-M2 CE Mode A DL still allocates 24 PRBs");
+            }
+            if (ulGrants.size() == 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numNarrowbands),
+                                      4u,
+                                      "3a[ModeA-reg]: Cat-M2 CE Mode A UL still allocates 4 NBs");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(ulGrants[0].numPrbs),
+                                      24u,
+                                      "3a[ModeA-reg]: Cat-M2 CE Mode A UL still allocates 24 PRBs");
+            }
+        }
+
+        // 3b. 5 MHz (25-PRB, 4-NB) cell multiplexing: 4 Cat-M2 CE Mode B UEs must ALL schedule
+        //     simultaneously across NBs 0..3 on DL and UL (zero 100% narrowband exhaustion).
+        for (EmtcDirection dir : {EmtcDirection::DOWNLINK, EmtcDirection::UPLINK})
+        {
+            const char* dirLabel = (dir == EmtcDirection::DOWNLINK) ? "DL" : "UL";
+            SchedulerTestGuard g(CreateObject<EmtcRrScheduler>(), 25);
+            for (uint16_t rnti = 1; rnti <= 4; ++rnti)
+            {
+                g.AddUe(rnti,
+                        EmtcUeCategory::CAT_M2,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        -10.0,
+                        -10.0,
+                        1000.0,
+                        1000.0,
+                        false);
+                if (dir == EmtcDirection::DOWNLINK)
+                {
+                    g.ues[rnti].dlBufferBytes = 1000;
+                }
+                else
+                {
+                    g.ues[rnti].ulBufferBytes = 1000;
+                }
+            }
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+            g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+            const auto& grants = (dir == EmtcDirection::DOWNLINK) ? dlGrants : ulGrants;
+
+            NS_TEST_EXPECT_MSG_EQ(
+                grants.size(),
+                4u,
+                "3b[" << dirLabel
+                      << "]: All 4 Cat-M2 CE Mode B UEs must multiplex across 4 NBs in 5 MHz cell");
+            std::set<uint8_t> usedNbs;
+            for (const auto& grant : grants)
+            {
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(grant.numNarrowbands),
+                                      1u,
+                                      "3b[" << dirLabel << "]: Multiplexed grant uses 1 NB");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(grant.numPrbs),
+                                      6u,
+                                      "3b[" << dirLabel << "]: Multiplexed grant uses 6 PRBs");
+                usedNbs.insert(grant.startNarrowband);
+            }
+            NS_TEST_EXPECT_MSG_EQ(usedNbs.size(),
+                                  4u,
+                                  "3b[" << dirLabel << "]: 4 distinct narrowbands occupied");
+        }
+
+        // 3c. EmtcPfScheduler::RankUes metric accuracy in both low-SINR (MCS 0 inflation)
+        //     and high-SINR (MCS 9 cap-stepdown deflation) regimes on DL and UL.
+        for (EmtcDirection dir : {EmtcDirection::DOWNLINK, EmtcDirection::UPLINK})
+        {
+            const char* dirLabel = (dir == EmtcDirection::DOWNLINK) ? "DL" : "UL";
+            auto setBuf = [dir](EmtcSchedulerUeInfo& ue, uint32_t bytes) {
+                if (dir == EmtcDirection::DOWNLINK)
+                {
+                    ue.dlBufferBytes = bytes;
+                    ue.ulBufferBytes = 0;
+                }
+                else
+                {
+                    ue.dlBufferBytes = 0;
+                    ue.ulBufferBytes = bytes;
+                }
+            };
+
+            // Low-SINR (-10 dB, MCS 0, R=8) in 50-PRB cell: both UEs have true 6-PRB TBS=19 B.
+            // UE 1 (Cat-M1, avg=1000) metric = 19.0 > UE 2 (Cat-M2, avg=2000) metric = 9.5.
+            // Buggy RankUes gives UE 2 24-PRB TBS=81 B -> metric = 40.5, falsely ranking UE 2 first.
+            {
+                SchedulerTestGuard g(CreateObject<EmtcPfScheduler>(), 50);
+                g.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        -10.0,
+                        -10.0,
+                        1000.0,
+                        1000.0,
+                        false);
+                g.AddUe(2,
+                        EmtcUeCategory::CAT_M2,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        -10.0,
+                        -10.0,
+                        2000.0,
+                        2000.0,
+                        false);
+                setBuf(g.ues[1], 1000);
+                setBuf(g.ues[2], 1000);
+
+                std::vector<EmtcSchedulingGrant> dlGrants;
+                std::vector<EmtcSchedulingGrant> ulGrants;
+                g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+                const auto& grants = (dir == EmtcDirection::DOWNLINK) ? dlGrants : ulGrants;
+
+                NS_TEST_EXPECT_MSG_EQ(grants.size(), 2u, "3c[low-SINR " << dirLabel << "]: Both UEs");
+                if (!grants.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        grants[0].rnti,
+                        1u,
+                        "3c[low-SINR " << dirLabel
+                                       << "]: PF must rank Cat-M1 (avg=1000) ahead of Cat-M2 CE Mode B (avg=2000)");
+                }
+            }
+
+            // High-SINR (+2 dB, MCS 9, R=4) in 50-PRB cell: both UEs have true 6-PRB TBS=117 B.
+            // UE 2 (Cat-M2, avg=950) metric = 246.3 > UE 1 (Cat-M1, avg=1000) metric = 234.0.
+            // Buggy RankUes gives UE 2 24-PRB capped TBS=109 B -> metric = 229.5, falsely ranking UE 1 first.
+            {
+                SchedulerTestGuard g(CreateObject<EmtcPfScheduler>(), 50);
+                g.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        2.0,
+                        2.0,
+                        1000.0,
+                        1000.0,
+                        false);
+                g.AddUe(2,
+                        EmtcUeCategory::CAT_M2,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        2.0,
+                        2.0,
+                        950.0,
+                        950.0,
+                        false);
+                setBuf(g.ues[1], 1000);
+                setBuf(g.ues[2], 1000);
+
+                std::vector<EmtcSchedulingGrant> dlGrants;
+                std::vector<EmtcSchedulingGrant> ulGrants;
+                g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+                const auto& grants = (dir == EmtcDirection::DOWNLINK) ? dlGrants : ulGrants;
+
+                NS_TEST_EXPECT_MSG_EQ(grants.size(), 2u, "3c[high-SINR " << dirLabel << "]: Both UEs");
+                if (!grants.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        grants[0].rnti,
+                        2u,
+                        "3c[high-SINR " << dirLabel
+                                        << "]: PF must rank Cat-M2 CE Mode B (avg=950) ahead of Cat-M1 (avg=1000)");
+                }
+            }
+
+            // 5 MHz (25-PRB) cell with NBs 1..3 reserved (only NB 0 free): Cat-M2 CE Mode B
+            // (avg=950) must win the single free narrowband.
+            {
+                SchedulerTestGuard g(CreateObject<EmtcPfScheduler>(), 25);
+                g.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        2.0,
+                        2.0,
+                        1000.0,
+                        1000.0,
+                        false);
+                g.AddUe(2,
+                        EmtcUeCategory::CAT_M2,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_B,
+                        2.0,
+                        2.0,
+                        950.0,
+                        950.0,
+                        false);
+                setBuf(g.ues[1], 1000);
+                setBuf(g.ues[2], 1000);
+
+                g.scheduler->ReserveNarrowbands(dir, 1, 3, 0, 20);
+
+                std::vector<EmtcSchedulingGrant> dlGrants;
+                std::vector<EmtcSchedulingGrant> ulGrants;
+                g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+                const auto& grants = (dir == EmtcDirection::DOWNLINK) ? dlGrants : ulGrants;
+
+                NS_TEST_EXPECT_MSG_EQ(grants.size(),
+                                      1u,
+                                      "3c[1-NB-left " << dirLabel << "]: Exactly 1 UE fits");
+                if (!grants.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        grants[0].rnti,
+                        2u,
+                        "3c[1-NB-left " << dirLabel
+                                        << "]: Cat-M2 CE Mode B (higher PF metric) wins single free NB");
+                }
+            }
+
+            // CE Mode A PF regression in 50-PRB cell: Cat-M2 (wideband 4-NB rate ~4x Cat-M1)
+            // with avg=2000 still outranks Cat-M1 with avg=1000.
+            {
+                SchedulerTestGuard g(CreateObject<EmtcPfScheduler>(), 50);
+                g.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_A,
+                        15.0,
+                        15.0,
+                        1000.0,
+                        1000.0,
+                        false);
+                g.AddUe(2,
+                        EmtcUeCategory::CAT_M2,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_A,
+                        15.0,
+                        15.0,
+                        2000.0,
+                        2000.0,
+                        false);
+                setBuf(g.ues[1], 5000);
+                setBuf(g.ues[2], 5000);
+
+                std::vector<EmtcSchedulingGrant> dlGrants;
+                std::vector<EmtcSchedulingGrant> ulGrants;
+                g.scheduler->ScheduleSubframe(0, g.ues, dlGrants, ulGrants);
+                const auto& grants = (dir == EmtcDirection::DOWNLINK) ? dlGrants : ulGrants;
+
+                NS_TEST_EXPECT_MSG_EQ(grants.size(), 2u, "3c[ModeA-reg " << dirLabel << "]: Both UEs");
+                if (!grants.empty())
+                {
+                    NS_TEST_EXPECT_MSG_EQ(
+                        grants[0].rnti,
+                        2u,
+                        "3c[ModeA-reg " << dirLabel
+                                        << "]: Cat-M2 CE Mode A wideband outranks Cat-M1");
+                    NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(grants[0].numNarrowbands),
+                                          4u,
+                                          "3c[ModeA-reg " << dirLabel
+                                                          << "]: Cat-M2 CE Mode A allocates 4 NBs");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Verify EmtcUePhy::SendUlData defense-in-depth clamps malformed wideband
+     *        (4 NB / 24 PRB) CE Mode B grants on a Cat-M2 UE to 1 NB / 6 PRBs, preserving full
+     *        23 dBm / 6-PRB PSD (+6.02 dB higher UL SNR than 24-PRB spread), while allowing
+     *        4-NB / 24-PRB UL transmission in CE Mode A.
+     */
+    void VerifyUePhySendUlDataClampsModeBToSingleNbAndPreservesSnr()
+    {
+        struct CapturedUlPusch
+        {
+            uint64_t logicalSubframe{0};      ///< Grant start subframe
+            uint16_t repetitionIndex{0};      ///< Repetition index
+            EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A}; ///< Signal CE mode
+            std::vector<uint16_t> activePrbs; ///< Emitted PRB indices
+            double rxPsdPerActivePrb{0.0};    ///< Received PSD on first active PRB at probe (W/Hz)
+            double rawSinrDb{0.0};            ///< Observed raw UL SNR at eNB probe (dB)
+        };
+
+        struct UlPhyClampRig
+        {
+            Ptr<Node> enbNode;                    ///< eNB node
+            Ptr<Node> ueNode;                     ///< UE node
+            Ptr<MultiModelSpectrumChannel> dlCh;  ///< DL channel
+            Ptr<MultiModelSpectrumChannel> ulCh;  ///< UL channel
+            Ptr<MatrixPropagationLossModel> ulLoss; ///< Deterministic UL pathloss
+            Ptr<EmtcSpectrumPhy> ulProbeSpec;     ///< Passive UL probe at eNB
+            Ptr<EmtcSpectrumPhy> ueDlSpec;        ///< UE DL SpectrumPhy
+            Ptr<EmtcSpectrumPhy> ueUlSpec;        ///< UE UL SpectrumPhy
+            Ptr<EmtcUePhy> uePhy;                 ///< Cat-M2 UE PHY under test
+
+            UlPhyClampRig(double ulLossDb, std::vector<CapturedUlPusch>* capturedOut)
+            {
+                enbNode = CreateObject<Node>();
+                ueNode = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(500.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNode);
+                mob.Install(ueNode);
+
+                Ptr<MobilityModel> enbMob = enbNode->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = ueNode->GetObject<MobilityModel>();
+
+                dlCh = CreateObject<MultiModelSpectrumChannel>();
+                ulCh = CreateObject<MultiModelSpectrumChannel>();
+                ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(ulLossDb);
+                ulLoss->SetLoss(enbMob, ueMob, ulLossDb, true);
+                ulCh->AddPropagationLossModel(ulLoss);
+
+                auto makeSpec = [](Ptr<MobilityModel> m, Ptr<MultiModelSpectrumChannel> ch) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    return spec;
+                };
+
+                ulProbeSpec = makeSpec(enbMob, ulCh);
+                ulProbeSpec->ConfigureSpectrum(kUlFreqHz, kFiveMhzPrbs, kEnbNoiseFigureDb);
+                ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedUlPusch>* out,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double rawSinrLinear,
+                        double /*rxPowerDbm*/) {
+                        if (!out || !params || params->signalType != EmtcSignalType::UL_PUSCH)
+                        {
+                            return;
+                        }
+                        double psdVal = 0.0;
+                        if (params->psd && !params->activePrbs.empty() &&
+                            params->activePrbs[0] < params->psd->GetValuesN())
+                        {
+                            psdVal = (*params->psd)[params->activePrbs[0]];
+                        }
+                        out->push_back(CapturedUlPusch{params->logicalSubframe,
+                                                       params->repetitionIndex,
+                                                       params->ceMode,
+                                                       params->activePrbs,
+                                                       psdVal,
+                                                       EmtcCommon::LinearToDb(rawSinrLinear)});
+                    },
+                    capturedOut));
+
+                ueDlSpec = makeSpec(ueMob, dlCh);
+                ueUlSpec = makeSpec(ueMob, ulCh);
+
+                uePhy = CreateObject<EmtcUePhy>();
+                uePhy->SetSpectrumPhys(ueDlSpec, ueUlSpec);
+                uePhy->SetCellId(kCellId);
+                uePhy->SetImsi(1);
+                uePhy->SetRnti(kRnti);
+                uePhy->SetUeCategory(EmtcUeCategory::CAT_M2);
+                uePhy->SetDuplexMode(EmtcDuplexMode::FD_FDD);
+                uePhy->SetTxPowerDbm(kUeTxPowerDbm);
+                uePhy->SetNoiseFigureDb(kUeNoiseFigureDb);
+                uePhy->ConfigureCarrier(kDlFreqHz, kUlFreqHz, kFiveMhzPrbs);
+                uePhy->SetServingEnbMobility(enbMob);
+                uePhy->GetErrorModel()->AssignStreams(9100);
+
+                ulCh->AddRx(ulProbeSpec);
+                dlCh->AddRx(ueDlSpec);
+                uePhy->Initialize();
+            }
+
+            ~UlPhyClampRig()
+            {
+                if (ulProbeSpec)
+                {
+                    ulProbeSpec->SetRxEndCallback(
+                        MakeNullCallback<void,
+                                         Ptr<const EmtcSpectrumSignalParameters>,
+                                         double,
+                                         double>());
+                }
+                if (uePhy)
+                {
+                    uePhy->Dispose();
+                    uePhy = nullptr;
+                }
+                if (ulProbeSpec)
+                {
+                    ulProbeSpec->Dispose();
+                    ulProbeSpec = nullptr;
+                }
+                if (ueDlSpec)
+                {
+                    ueDlSpec->Dispose();
+                    ueDlSpec = nullptr;
+                }
+                if (ueUlSpec)
+                {
+                    ueUlSpec->Dispose();
+                    ueUlSpec = nullptr;
+                }
+                if (dlCh)
+                {
+                    dlCh->Dispose();
+                    dlCh = nullptr;
+                }
+                if (ulCh)
+                {
+                    ulCh->Dispose();
+                    ulCh = nullptr;
+                }
+                ulLoss = nullptr;
+                enbNode = nullptr;
+                ueNode = nullptr;
+                Simulator::Destroy();
+            }
+
+            UlPhyClampRig(const UlPhyClampRig&) = delete;
+            UlPhyClampRig& operator=(const UlPhyClampRig&) = delete;
+        };
+
+        constexpr double kTarget6PrbSnrDb = -8.0;
+        const double ulLossDb = ComputeUlLossDbForRawSinr(kTarget6PrbSnrDb, 6);
+        std::vector<CapturedUlPusch> captured;
+
+        {
+            UlPhyClampRig rig(ulLossDb, &captured);
+
+            // Grant A (t=10 ms): Malformed wideband 4-NB / 24-PRB CE Mode B grant on NB 2.
+            // EmtcUePhy::SendUlData must clamp to 1 NB / 6 PRBs on NB 2 (PRBs 13..18).
+            Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_B;
+                g.ueCategory = EmtcUeCategory::CAT_M2;
+                g.harqProcessId = 0;
+                g.ndi = true;
+                g.mcs = 0;
+                g.tbsBytes = 19;
+                g.startNarrowband = 2;
+                g.numNarrowbands = 4;
+                g.numPrbs = 24;
+                g.dataRepetitions = 4;
+                g.freqHoppingEnabled = false;
+                g.dataStartAbsSf = 10;
+                g.dataEndAbsSf = 13;
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(19));
+                phy->SendUlData(g, burst);
+            });
+
+            // Grant B (t=20 ms): Partial 3-PRB CE Mode B grant on NB 1 (PRBs 6..8).
+            Simulator::Schedule(MilliSeconds(20), [phy = rig.uePhy]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_B;
+                g.ueCategory = EmtcUeCategory::CAT_M2;
+                g.harqProcessId = 1;
+                g.ndi = true;
+                g.mcs = 0;
+                g.tbsBytes = 7;
+                g.startNarrowband = 1;
+                g.numNarrowbands = 1;
+                g.numPrbs = 3;
+                g.dataRepetitions = 1;
+                g.freqHoppingEnabled = false;
+                g.dataStartAbsSf = 20;
+                g.dataEndAbsSf = 20;
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(7));
+                phy->SendUlData(g, burst);
+            });
+
+            // Grant C (t=30 ms): Valid wideband 4-NB / 24-PRB CE Mode A control grant.
+            Simulator::Schedule(MilliSeconds(30), [phy = rig.uePhy]() {
+                EmtcSchedulingGrant g;
+                g.rnti = kRnti;
+                g.direction = EmtcDirection::UPLINK;
+                g.ceMode = EmtcCeMode::CE_MODE_A;
+                g.ueCategory = EmtcUeCategory::CAT_M2;
+                g.harqProcessId = 0;
+                g.ndi = true;
+                g.mcs = 0;
+                g.tbsBytes = 81;
+                g.startNarrowband = 0;
+                g.numNarrowbands = 4;
+                g.numPrbs = 24;
+                g.dataRepetitions = 1;
+                g.freqHoppingEnabled = false;
+                g.dataStartAbsSf = 30;
+                g.dataEndAbsSf = 30;
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(81));
+                phy->SendUlData(g, burst);
+            });
+
+            Simulator::Stop(MilliSeconds(40));
+            Simulator::Run();
+        }
+
+        const std::vector<uint16_t> expectedNb2Prbs = EmtcCommon::GetAllocatedPrbs(2, 1, 6, 25);
+        const std::vector<uint16_t> expectedNb1Partial = EmtcCommon::GetAllocatedPrbs(1, 1, 3, 25);
+        const double pathlossLinear = EmtcCommon::DbToLinear(ulLossDb);
+        const double expected6PrbRxPsdWPerHz =
+            EmtcCommon::DbmToWatts(kUeTxPowerDbm) / (6.0 * EMTC_PRB_BANDWIDTH_HZ * pathlossLinear);
+        const double expected24PrbRxPsdWPerHz =
+            EmtcCommon::DbmToWatts(kUeTxPowerDbm) / (24.0 * EMTC_PRB_BANDWIDTH_HZ * pathlossLinear);
+        const double expected24PrbSnrDb = kTarget6PrbSnrDb - 10.0 * std::log10(4.0);
+
+        std::vector<CapturedUlPusch> modeBWide;
+        std::vector<CapturedUlPusch> modeBPartial;
+        std::vector<CapturedUlPusch> modeAWide;
+        for (const auto& tx : captured)
+        {
+            if (tx.logicalSubframe == 10)
+            {
+                modeBWide.push_back(tx);
+            }
+            else if (tx.logicalSubframe == 20)
+            {
+                modeBPartial.push_back(tx);
+            }
+            else if (tx.logicalSubframe == 30)
+            {
+                modeAWide.push_back(tx);
+            }
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(modeBWide.size(), 4u, "4: All 4 CE Mode B PUSCH reps captured");
+        for (std::size_t r = 0; r < modeBWide.size(); ++r)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                modeBWide[r].activePrbs.size(),
+                6u,
+                "4[rep=" << r << "]: EmtcUePhy::SendUlData must clamp CE Mode B Cat-M2 to 6 PRBs");
+            NS_TEST_EXPECT_MSG_EQ(modeBWide[r].activePrbs == expectedNb2Prbs,
+                                  true,
+                                  "4[rep=" << r << "]: Clamped CE Mode B UL must stay on NB 2");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                modeBWide[r].rxPsdPerActivePrb,
+                expected6PrbRxPsdWPerHz,
+                expected6PrbRxPsdWPerHz * 1e-6,
+                "4[rep=" << r << "]: CE Mode B UL must concentrate 23 dBm into 6 PRBs");
+            NS_TEST_EXPECT_MSG_EQ_TOL(
+                modeBWide[r].rawSinrDb,
+                kTarget6PrbSnrDb,
+                0.05,
+                "4[rep=" << r << "]: Clamped CE Mode B UL SNR must remain -8.0 dB (no -6.02 dB drop)");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(modeBPartial.size(), 1u, "4: Partial 3-PRB CE Mode B captured");
+        if (!modeBPartial.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(modeBPartial[0].activePrbs == expectedNb1Partial,
+                                  true,
+                                  "4: Partial 3-PRB CE Mode B allocation preserved on NB 1");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(modeAWide.size(), 1u, "4: CE Mode A wideband control captured");
+        if (!modeAWide.empty())
+        {
+            NS_TEST_EXPECT_MSG_EQ(modeAWide[0].activePrbs.size(),
+                                  24u,
+                                  "4[ModeA-reg]: Cat-M2 CE Mode A retains 24-PRB UL transmission");
+            NS_TEST_EXPECT_MSG_EQ_TOL(modeAWide[0].rxPsdPerActivePrb,
+                                      expected24PrbRxPsdWPerHz,
+                                      expected24PrbRxPsdWPerHz * 1e-6,
+                                      "4[ModeA-reg]: Cat-M2 CE Mode A spreads 23 dBm across 24 PRBs");
+            NS_TEST_EXPECT_MSG_EQ_TOL(modeAWide[0].rawSinrDb,
+                                      expected24PrbSnrDb,
+                                      0.05,
+                                      "4[ModeA-reg]: 24-PRB CE Mode A SNR is 6.02 dB below 6-PRB Mode B");
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: End-to-end 5 MHz (25-PRB) Cat-M2 CE Mode B tests verifying:
+     *        (5a) RACH escalation from CE1 to CE2 (CE Mode B) preserves 1 NB / 6 PRBs,
+     *             prevents the -6.02 dB UL SNR collapse and 16x UL capacity waste (8 reps * 1 NB
+     *             vs 32 reps * 4 NBs), and yields 936-bit (117 B) DL TBS at MCS 9;
+     *        (5b) Direct RSRP-selected CE3 (CE Mode B) RACH uses 1 NB / 6 PRBs on DL & UL;
+     *        (5c) End-to-end DL MCS 9 BLER evaluates at +4.5 dB threshold (failing at +0.52 dB
+     *             combined SINR instead of falsely decoding via the buggy -5.5 dB shift, and
+     *             succeeding at +7.02 dB combined SINR).
+     */
+    void VerifyEndToEndCatM2ModeBRachAndBler()
+    {
+        struct CapturedPdsch
+        {
+            uint64_t logicalSubframe{0};      ///< PDSCH start subframe
+            uint16_t rnti{0};                 ///< Target RNTI
+            uint8_t mcs{0};                   ///< MCS index
+            uint16_t tbsBytes{0};             ///< TBS (bytes)
+            std::size_t numActivePrbs{0};     ///< Emitted PRB count
+            EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A}; ///< CE mode
+            EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1}; ///< UE category tag
+        };
+
+        struct CapturedPusch
+        {
+            uint64_t logicalSubframe{0};      ///< PUSCH start subframe
+            uint16_t rnti{0};                 ///< UE RNTI
+            uint8_t mcs{0};                   ///< MCS index
+            uint16_t tbsBytes{0};             ///< TBS (bytes)
+            uint16_t totalRepetitions{0};     ///< Repetition bundle size
+            std::size_t numActivePrbs{0};     ///< Emitted PRB count
+            double rawSinrDb{0.0};            ///< Observed raw UL SNR at eNB (dB)
+            EmtcCeMode ceMode{EmtcCeMode::CE_MODE_A}; ///< CE mode
+            EmtcUeCategory ueCategory{EmtcUeCategory::CAT_M1}; ///< UE category tag
+        };
+
+        struct CapturedSchedGrant
+        {
+            uint64_t absSf{0};    ///< Scheduling subframe
+            uint16_t rnti{0};     ///< Target UE RNTI
+            bool isUl{false};     ///< True for UL grant
+            uint8_t mcs{0};       ///< MCS index
+            uint16_t tbsBytes{0}; ///< TBS (bytes)
+            uint16_t reps{0};     ///< Data repetitions
+        };
+
+        struct CapturedDlPhyRx
+        {
+            uint8_t mcs{0};            ///< MCS index
+            uint16_t reps{0};          ///< Data repetitions
+            double combinedSinrDb{0.0}; ///< Combined SINR (dB)
+            double bler{0.0};          ///< Evaluated BLER
+            bool decodedOk{false};     ///< Decode outcome
+        };
+
+        struct E2eCellRig
+        {
+            NodeContainer enbNodes;                             ///< Single eNB node
+            NodeContainer ueNodes;                              ///< Single UE node
+            Ptr<MultiModelSpectrumChannel> dlCh;                ///< DL channel
+            Ptr<MultiModelSpectrumChannel> ulCh;                ///< UL channel
+            Ptr<MatrixPropagationLossModel> dlLoss;             ///< Controllable DL loss
+            Ptr<MatrixPropagationLossModel> ulLoss;             ///< Controllable UL loss
+            Ptr<EmtcSpectrumPhy> dlProbeSpec;                   ///< Passive DL probe at UE
+            Ptr<EmtcSpectrumPhy> ulProbeSpec;                   ///< Passive UL probe at eNB
+            Ptr<EmtcHelper> helper;                             ///< eMTC helper
+            NetDeviceContainer enbDevs;                         ///< eNB net device
+            NetDeviceContainer ueDevs;                          ///< UE net device
+            Ptr<EmtcEnbNetDevice> enbDev;                       ///< Typed eNB device
+            Ptr<EmtcUeNetDevice> ueDev;                         ///< Typed UE device
+            Ptr<MobilityModel> enbMob;                          ///< eNB mobility
+            Ptr<MobilityModel> ueMob;                           ///< UE mobility
+            Callback<void, uint64_t, uint16_t, bool, uint8_t, uint16_t, uint16_t, uint8_t>
+                schedCb;                                        ///< eNB Scheduling callback
+            Callback<void, uint16_t, uint16_t, uint8_t, uint16_t, double, double, bool>
+                dlPhyRxCb;                                      ///< UE DlPhyRx callback
+
+            E2eCellRig(double initialDlLossDb,
+                       double initialUlLossDb,
+                       EmtcDuplexMode duplex,
+                       uint8_t maxHarqRetx,
+                       int64_t seed)
+            {
+                enbNodes.Create(1);
+                ueNodes.Create(1);
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(500.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNodes);
+                mob.Install(ueNodes);
+
+                enbMob = enbNodes.Get(0)->GetObject<MobilityModel>();
+                ueMob = ueNodes.Get(0)->GetObject<MobilityModel>();
+
+                dlCh = CreateObject<MultiModelSpectrumChannel>();
+                ulCh = CreateObject<MultiModelSpectrumChannel>();
+                dlLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(initialDlLossDb);
+                ulLoss->SetDefaultLoss(initialUlLossDb);
+                dlLoss->SetLoss(enbMob, ueMob, initialDlLossDb, true);
+                ulLoss->SetLoss(enbMob, ueMob, initialUlLossDb, true);
+                dlCh->AddPropagationLossModel(dlLoss);
+                ulCh->AddPropagationLossModel(ulLoss);
+
+                helper = CreateObject<EmtcHelper>();
+                helper->SetCarrierConfiguration(kDlFreqHz, kUlFreqHz, kFiveMhzPrbs);
+                helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                helper->SetChannels(dlCh, ulCh);
+                helper->SetEnbAntennaGainDbi(0.0);
+                helper->SetUeAntennaGainDbi(0.0);
+                helper->SetEnbRadioParameters(kEnbTxPowerDbm, kEnbNoiseFigureDb);
+                helper->SetUeRadioParameters(kUeTxPowerDbm, kUeNoiseFigureDb);
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M2, duplex);
+                helper->SetHarqConfiguration(8, maxHarqRetx, true);
+
+                enbDevs = helper->InstallEnbDevice(enbNodes);
+                ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(enbDevs, seed);
+                helper->AssignStreams(ueDevs, seed + 50);
+
+                enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+                ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                ueDev->GetRrc()->GetPowerSavingModel()->SetInactivityTimer(Seconds(10.0));
+
+                auto makeProbe = [](Ptr<MobilityModel> m,
+                                    Ptr<MultiModelSpectrumChannel> ch,
+                                    double freqHz,
+                                    double nfDb) {
+                    auto spec = CreateObject<EmtcSpectrumPhy>();
+                    auto ant = CreateObject<IsotropicAntennaModel>();
+                    ant->SetAttribute("Gain", DoubleValue(0.0));
+                    spec->SetMobility(m);
+                    spec->SetChannel(ch);
+                    spec->SetAntenna(ant);
+                    spec->ConfigureSpectrum(freqHz, kFiveMhzPrbs, nfDb);
+                    ch->AddRx(spec);
+                    return spec;
+                };
+                dlProbeSpec = makeProbe(ueMob, dlCh, kDlFreqHz, kUeNoiseFigureDb);
+                ulProbeSpec = makeProbe(enbMob, ulCh, kUlFreqHz, kEnbNoiseFigureDb);
+            }
+
+            void SetDlLossDb(double newLossDb)
+            {
+                dlLoss->SetDefaultLoss(newLossDb);
+                dlLoss->SetLoss(enbMob, ueMob, newLossDb, true);
+            }
+
+            void SetUlLossDb(double newLossDb)
+            {
+                ulLoss->SetDefaultLoss(newLossDb);
+                ulLoss->SetLoss(enbMob, ueMob, newLossDb, true);
+            }
+
+            ~E2eCellRig()
+            {
+                if (dlProbeSpec)
+                {
+                    dlProbeSpec->SetRxEndCallback(
+                        MakeNullCallback<void,
+                                         Ptr<const EmtcSpectrumSignalParameters>,
+                                         double,
+                                         double>());
+                }
+                if (ulProbeSpec)
+                {
+                    ulProbeSpec->SetRxEndCallback(
+                        MakeNullCallback<void,
+                                         Ptr<const EmtcSpectrumSignalParameters>,
+                                         double,
+                                         double>());
+                }
+                if (enbDev && enbDev->GetMac() && !schedCb.IsNull())
+                {
+                    enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                }
+                if (ueDev && ueDev->GetPhy() && !dlPhyRxCb.IsNull())
+                {
+                    ueDev->GetPhy()->TraceDisconnectWithoutContext("DlPhyRx", dlPhyRxCb);
+                }
+                if (ueDev && ueDev->GetRrc())
+                {
+                    ueDev->GetRrc()->SetDlPacketRxCallback(MakeNullCallback<void, Ptr<Packet>>());
+                }
+                if (enbDev && enbDev->GetRrc())
+                {
+                    enbDev->GetRrc()->SetUlPacketRxCallback(
+                        MakeNullCallback<void, Ptr<Packet>, uint16_t>());
+                }
+                if (dlProbeSpec)
+                {
+                    dlProbeSpec->Dispose();
+                    dlProbeSpec = nullptr;
+                }
+                if (ulProbeSpec)
+                {
+                    ulProbeSpec->Dispose();
+                    ulProbeSpec = nullptr;
+                }
+                if (ueDev)
+                {
+                    ueDev->Dispose();
+                    ueDev = nullptr;
+                }
+                if (enbDev)
+                {
+                    enbDev->Dispose();
+                    enbDev = nullptr;
+                }
+                if (helper)
+                {
+                    helper->Dispose();
+                    helper = nullptr;
+                }
+                if (dlCh)
+                {
+                    dlCh->Dispose();
+                    dlCh = nullptr;
+                }
+                if (ulCh)
+                {
+                    ulCh->Dispose();
+                    ulCh = nullptr;
+                }
+                dlLoss = nullptr;
+                ulLoss = nullptr;
+                enbMob = nullptr;
+                ueMob = nullptr;
+                Simulator::Destroy();
+            }
+
+            E2eCellRig(const E2eCellRig&) = delete;
+            E2eCellRig& operator=(const E2eCellRig&) = delete;
+        };
+
+        // 5a. End-to-end Cat-M2 RACH escalation CE1 (Mode A) -> CE2 (Mode B) in 5 MHz cell.
+        {
+            constexpr double kRawDlSinrDb = 8.0;       // RSRP ~ -117.24 dBm -> starts at CE1
+            constexpr double kRawUl6PrbSinrDb = -10.0; // 6-PRB UL SNR = -10.0 dB (24-PRB = -16.02 dB)
+            const double dlLossDb = ComputeDlLossDbForRawSinr(kRawDlSinrDb, 25);
+            const double deepBlockUlLossDb = 175.0;
+            const double activeUlLossDb = ComputeUlLossDbForRawSinr(kRawUl6PrbSinrDb, 6);
+
+            std::vector<EmtcCeLevel> prachCeLevels;
+            std::vector<CapturedPdsch> pdschSignals;
+            std::vector<CapturedPusch> puschSignals;
+            std::vector<CapturedSchedGrant> schedGrants;
+            uint32_t dlRxCount = 0;
+            uint32_t ulRxCount = 0;
+            EmtcRrcState finalState = EmtcRrcState::RRC_IDLE;
+            EmtcCeLevel finalCeLevel = EmtcCeLevel::CE_LEVEL_0;
+            EmtcCeMode finalCeMode = EmtcCeMode::CE_MODE_A;
+            uint16_t assignedRnti = 0;
+
+            {
+                E2eCellRig rig(dlLossDb, deepBlockUlLossDb, EmtcDuplexMode::HD_FDD, 3, 9200);
+                auto rachCfgs = EmtcCommon::GetDefaultRachCeConfigs(false);
+                rachCfgs[1].maxPreambleAttempts = 2; // Deterministic escalation CE1 -> CE2
+                rig.enbDev->GetMac()->SetRachCeConfigs(rachCfgs);
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(60)));
+
+                uint32_t ce1PreambleCompletions = 0;
+                rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<EmtcCeLevel>* ceOut,
+                        std::vector<CapturedPusch>* puschOut,
+                        uint32_t* ce1Done,
+                        E2eCellRig* cellRig,
+                        double targetUlLossDb,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double rawSinrLinear,
+                        double /*rxPowerDbm*/) {
+                        if (!params)
+                        {
+                            return;
+                        }
+                        if (params->signalType == EmtcSignalType::UL_PRACH &&
+                            params->repetitionIndex + 1 == params->totalRepetitions)
+                        {
+                            for (const auto& m : params->ctrlMsgList)
+                            {
+                                auto prach = DynamicCast<EmtcRachPreambleMessage>(m);
+                                if (prach)
+                                {
+                                    ceOut->push_back(prach->ceLevel);
+                                    if (prach->ceLevel == EmtcCeLevel::CE_LEVEL_1)
+                                    {
+                                        ++(*ce1Done);
+                                        if (*ce1Done == 2)
+                                        {
+                                            cellRig->SetUlLossDb(targetUlLossDb);
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        else if (params->signalType == EmtcSignalType::UL_PUSCH)
+                        {
+                            // Skip RACH Msg3 (carries RRC_CONN_REQUEST); capture connected UL data.
+                            bool isMsg3 = false;
+                            for (const auto& m : params->ctrlMsgList)
+                            {
+                                if (m && m->GetMessageType() ==
+                                             EmtcControlMessage::MessageType::RRC_CONN_REQUEST)
+                                {
+                                    isMsg3 = true;
+                                    break;
+                                }
+                            }
+                            if (!isMsg3 && params->logicalSubframe >= 400)
+                            {
+                                puschOut->push_back(
+                                    CapturedPusch{params->logicalSubframe,
+                                                  params->rnti,
+                                                  params->mcs,
+                                                  params->tbsBytes,
+                                                  params->totalRepetitions,
+                                                  params->activePrbs.size(),
+                                                  EmtcCommon::LinearToDb(rawSinrLinear),
+                                                  params->ceMode,
+                                                  params->ueCategory});
+                            }
+                        }
+                    },
+                    &prachCeLevels,
+                    &puschSignals,
+                    &ce1PreambleCompletions,
+                    &rig,
+                    activeUlLossDb));
+
+                rig.dlProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedPdsch>* pdschOut,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double /*rawSinrLinear*/,
+                        double /*rxPowerDbm*/) {
+                        if (params && params->signalType == EmtcSignalType::DL_PDSCH &&
+                            !params->isRar && params->logicalSubframe >= 400 &&
+                            params->repetitionIndex == 0)
+                        {
+                            pdschOut->push_back(CapturedPdsch{params->logicalSubframe,
+                                                              params->rnti,
+                                                              params->mcs,
+                                                              params->tbsBytes,
+                                                              params->activePrbs.size(),
+                                                              params->ceMode,
+                                                              params->ueCategory});
+                        }
+                    },
+                    &pdschSignals));
+
+                rig.schedCb = MakeBoundCallback(
+                    +[](std::vector<CapturedSchedGrant>* out,
+                        uint64_t absSf,
+                        uint16_t rnti,
+                        bool isUl,
+                        uint8_t mcs,
+                        uint16_t tbsBytes,
+                        uint16_t reps,
+                        uint8_t /*harqId*/) {
+                        out->push_back(CapturedSchedGrant{absSf, rnti, isUl, mcs, tbsBytes, reps});
+                    },
+                    &schedGrants);
+                rig.enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", rig.schedCb);
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                rig.enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rxRnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                // Automatic RSRP-based RACH at t=20 ms (selects CE1, escalates to CE2 / Mode B).
+                rig.helper->AttachViaRach(rig.ueDevs,
+                                          rig.enbDev,
+                                          MilliSeconds(20),
+                                          Seconds(0.0));
+
+                // Send 2 DL packets (64 B) after CE2 connection establishes.
+                for (uint32_t d = 0; d < 2; ++d)
+                {
+                    Simulator::Schedule(MilliSeconds(450 + d * 100),
+                                        [enbDev = rig.enbDev, ueDev = rig.ueDev]() {
+                                            uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                                            if (rnti != 0)
+                                            {
+                                                enbDev->GetRrc()->SendDlDataToRnti(
+                                                    rnti,
+                                                    Create<Packet>(64));
+                                            }
+                                        });
+                }
+
+                // Send 8 UL packets (8 B each, fits in 19 B MCS 0 TB) spaced 90 ms for UL LA.
+                for (uint32_t u = 0; u < 8; ++u)
+                {
+                    Simulator::Schedule(MilliSeconds(650 + u * 90), [ueDev = rig.ueDev]() {
+                        ueDev->GetRrc()->SendUlData(Create<Packet>(8));
+                    });
+                }
+
+                Simulator::Stop(MilliSeconds(1700));
+                Simulator::Run();
+
+                finalState = rig.ueDev->GetRrc()->GetState();
+                finalCeLevel = rig.ueDev->GetMac()->GetCurrentCeLevel();
+                finalCeMode = rig.ueDev->GetMac()->GetCurrentCeMode();
+                assignedRnti = rig.ueDev->GetRrc()->GetRnti();
+            }
+
+            // Verify genuine RACH escalation CE1 -> CE2 (CE Mode B).
+            uint32_t ce1Preambles = 0;
+            uint32_t ce2Preambles = 0;
+            for (EmtcCeLevel lvl : prachCeLevels)
+            {
+                if (lvl == EmtcCeLevel::CE_LEVEL_1)
+                {
+                    ++ce1Preambles;
+                }
+                else if (lvl == EmtcCeLevel::CE_LEVEL_2)
+                {
+                    ++ce2Preambles;
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(ce1Preambles, 2u, "5a: UE attempted 2 CE1 preambles before escalating");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ce2Preambles, 1u, "5a: UE escalated to CE2 preamble");
+            NS_TEST_EXPECT_MSG_EQ(finalState,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "5a: Cat-M2 UE connected after CE1->CE2 RACH escalation");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(finalCeLevel),
+                                  static_cast<uint32_t>(EmtcCeLevel::CE_LEVEL_2),
+                                  "5a: UE operating at CE2");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(finalCeMode),
+                                  static_cast<uint32_t>(EmtcCeMode::CE_MODE_B),
+                                  "5a: UE operating in CE Mode B");
+
+            // Verify post-RACH DL PDSCH (at +8 dB DL -> MCS 9, 1 NB / 6 PRBs, 117 B TBS).
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(pdschSignals.size(),
+                                        2u,
+                                        "5a: Captured >= 2 post-RACH Cat-M2 CE Mode B DL PDSCHs");
+            for (const auto& sig : pdschSignals)
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    sig.numActivePrbs,
+                    6u,
+                    "5a: Post-escalation Cat-M2 CE Mode B DL PDSCH must use 6 PRBs (1 NB)");
+                NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(sig.mcs),
+                                      9u,
+                                      "5a: Post-escalation DL at +8 dB selects MCS 9");
+                NS_TEST_EXPECT_MSG_EQ(
+                    sig.tbsBytes,
+                    117u,
+                    "5a: Post-escalation DL MCS 9 TBS must be 117 B (936 b), not 109 B (872 b)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount, 2u, "5a: Both DL packets delivered");
+
+            // Verify post-RACH UL PUSCH: strictly 6 PRBs, raw UL SNR = -10.0 dB (no -6.02 dB
+            // collapse), converged reps = 8 on 1 NB (8 NB-subframes, not 32 * 4 = 128).
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(puschSignals.size(),
+                                        8u,
+                                        "5a: Captured post-RACH Cat-M2 CE Mode B UL PUSCH subframes");
+            uint32_t wrongUlPrbSfs = 0;
+            uint32_t wrongUlSnrSfs = 0;
+            for (const auto& sig : puschSignals)
+            {
+                if (sig.numActivePrbs != 6u)
+                {
+                    ++wrongUlPrbSfs;
+                }
+                if (std::abs(sig.rawSinrDb - kRawUl6PrbSinrDb) > 0.1)
+                {
+                    ++wrongUlSnrSfs;
+                }
+            }
+            if (!puschSignals.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(
+                    puschSignals[0].numActivePrbs,
+                    6u,
+                    "5a: Post-escalation Cat-M2 CE Mode B UL PUSCH must use 6 PRBs (1 NB)");
+                NS_TEST_EXPECT_MSG_EQ_TOL(
+                    puschSignals[0].rawSinrDb,
+                    kRawUl6PrbSinrDb,
+                    0.1,
+                    "5a: Post-escalation Cat-M2 CE Mode B UL SNR must stay -10.0 dB (no -6.02 dB drop)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(wrongUlPrbSfs,
+                                  0u,
+                                  "5a: Every post-escalation UL PUSCH subframe must use 6 PRBs");
+            NS_TEST_EXPECT_MSG_EQ(wrongUlSnrSfs,
+                                  0u,
+                                  "5a: Every post-escalation UL PUSCH subframe must keep -10.0 dB SNR");
+
+            std::vector<CapturedSchedGrant> ulGrants;
+            for (const auto& g : schedGrants)
+            {
+                if (g.rnti == assignedRnti && g.isUl && g.absSf >= 650)
+                {
+                    ulGrants.push_back(g);
+                }
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulGrants.size(), 8u, "5a: >= 8 UL grants issued");
+            if (!ulGrants.empty())
+            {
+                const CapturedSchedGrant& lastUlGrant = ulGrants.back();
+                NS_TEST_EXPECT_MSG_EQ(
+                    lastUlGrant.reps,
+                    8u,
+                    "5a: Converged UL grant at -10 dB must use 8 reps on 1 NB (not 32 reps on 4 NBs)");
+                NS_TEST_EXPECT_MSG_EQ(
+                    lastUlGrant.tbsBytes,
+                    19u,
+                    "5a: Converged UL grant MCS 0 TBS must be 19 B (not 81 B)");
+            }
+            NS_TEST_EXPECT_MSG_EQ(ulRxCount, 8u, "5a: All 8 UL packets delivered cleanly");
+        }
+
+        // 5b. Direct RSRP-selected CE3 (CE Mode B) RACH for Cat-M2 in 5 MHz cell.
+        {
+            constexpr double kRawDlSinrDb = -10.0; // RSRP ~ -135.24 dBm < -130 dBm -> CE3
+            constexpr double kRawUl6PrbSinrDb = -10.0;
+            const double dlLossDb = ComputeDlLossDbForRawSinr(kRawDlSinrDb, 25);
+            const double ulLossDb = ComputeUlLossDbForRawSinr(kRawUl6PrbSinrDb, 6);
+
+            std::vector<CapturedPdsch> pdschSignals;
+            std::vector<CapturedPusch> puschSignals;
+            uint32_t dlRxCount = 0;
+            uint32_t ulRxCount = 0;
+            EmtcRrcState finalState = EmtcRrcState::RRC_IDLE;
+            EmtcCeLevel finalCeLevel = EmtcCeLevel::CE_LEVEL_0;
+            EmtcCeMode finalCeMode = EmtcCeMode::CE_MODE_A;
+
+            {
+                E2eCellRig rig(dlLossDb, ulLossDb, EmtcDuplexMode::HD_FDD, 3, 9300);
+                rig.ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(60)));
+
+                rig.dlProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedPdsch>* pdschOut,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double /*rawSinrLinear*/,
+                        double /*rxPowerDbm*/) {
+                        if (params && params->signalType == EmtcSignalType::DL_PDSCH &&
+                            !params->isRar && params->logicalSubframe >= 450 &&
+                            params->repetitionIndex == 0)
+                        {
+                            pdschOut->push_back(CapturedPdsch{params->logicalSubframe,
+                                                              params->rnti,
+                                                              params->mcs,
+                                                              params->tbsBytes,
+                                                              params->activePrbs.size(),
+                                                              params->ceMode,
+                                                              params->ueCategory});
+                        }
+                    },
+                    &pdschSignals));
+
+                rig.ulProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedPusch>* puschOut,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double rawSinrLinear,
+                        double /*rxPowerDbm*/) {
+                        if (params && params->signalType == EmtcSignalType::UL_PUSCH &&
+                            params->logicalSubframe >= 450 && params->repetitionIndex == 0)
+                        {
+                            puschOut->push_back(CapturedPusch{params->logicalSubframe,
+                                                              params->rnti,
+                                                              params->mcs,
+                                                              params->tbsBytes,
+                                                              params->totalRepetitions,
+                                                              params->activePrbs.size(),
+                                                              EmtcCommon::LinearToDb(rawSinrLinear),
+                                                              params->ceMode,
+                                                              params->ueCategory});
+                        }
+                    },
+                    &puschSignals));
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                rig.enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rxRnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                // Automatic RSRP-based RACH at t=20 ms -> selects CE3 (CE Mode B).
+                rig.helper->AttachViaRach(rig.ueDevs, rig.enbDev, MilliSeconds(20), Seconds(0.0));
+
+                Simulator::Schedule(MilliSeconds(500), [enbDev = rig.enbDev, ueDev = rig.ueDev]() {
+                    uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                    if (rnti != 0)
+                    {
+                        enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(8));
+                    }
+                });
+                Simulator::Schedule(MilliSeconds(650), [ueDev = rig.ueDev]() {
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(8));
+                });
+
+                Simulator::Stop(MilliSeconds(1000));
+                Simulator::Run();
+
+                finalState = rig.ueDev->GetRrc()->GetState();
+                finalCeLevel = rig.ueDev->GetMac()->GetCurrentCeLevel();
+                finalCeMode = rig.ueDev->GetMac()->GetCurrentCeMode();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(finalState, EmtcRrcState::RRC_CONNECTED, "5b: CE3 RACH connected");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(finalCeLevel),
+                                  static_cast<uint32_t>(EmtcCeLevel::CE_LEVEL_3),
+                                  "5b: Cat-M2 UE selected CE3");
+            NS_TEST_EXPECT_MSG_EQ(static_cast<uint32_t>(finalCeMode),
+                                  static_cast<uint32_t>(EmtcCeMode::CE_MODE_B),
+                                  "5b: CE3 operates in CE Mode B");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(pdschSignals.size(), 1u, "5b: Captured CE3 DL PDSCH");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(puschSignals.size(), 1u, "5b: Captured CE3 UL PUSCH");
+            if (!pdschSignals.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(pdschSignals[0].numActivePrbs,
+                                      6u,
+                                      "5b: CE3 Cat-M2 DL PDSCH uses 6 PRBs (1 NB)");
+            }
+            if (!puschSignals.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(puschSignals[0].numActivePrbs,
+                                      6u,
+                                      "5b: CE3 Cat-M2 UL PUSCH uses 6 PRBs (1 NB)");
+                NS_TEST_EXPECT_MSG_EQ_TOL(puschSignals[0].rawSinrDb,
+                                          kRawUl6PrbSinrDb,
+                                          0.1,
+                                          "5b: CE3 Cat-M2 UL SNR preserved at -10.0 dB");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount, 1u, "5b: CE3 DL packet delivered");
+            NS_TEST_EXPECT_MSG_EQ(ulRxCount, 1u, "5b: CE3 UL packet delivered");
+        }
+
+        // 5c. End-to-end Cat-M2 CE Mode B DL MCS 9 BLER in 5 MHz cell:
+        //     Stage A (raw -5.5 dB, 4 reps -> +0.5206 dB combined) must FAIL with BLER > 0.999
+        //     at +4.5 dB threshold (not falsely decode via buggy 24-PRB I_TBS=1 -5.5 dB shift);
+        //     Stage B (raw +1.0 dB, 4 reps -> +7.0206 dB combined) must SUCCEED with BLER < 0.01.
+        {
+            const double stageADlLossDb = ComputeDlLossDbForRawSinr(-5.5, 25);
+            const double stageBDlLossDb = ComputeDlLossDbForRawSinr(1.0, 25);
+            const double ulLossDb = ComputeUlLossDbForRawSinr(5.0, 6);
+
+            std::vector<CapturedPdsch> pdschSignals;
+            std::vector<CapturedDlPhyRx> dlPhyRxEvents;
+            uint32_t dlRxCount = 0;
+            uint32_t dlRxAfterStageA = 0;
+
+            {
+                // maxHarqRetx = 0 so Stage A produces exactly 1 DL PDSCH TB without retx.
+                E2eCellRig rig(stageADlLossDb, ulLossDb, EmtcDuplexMode::FD_FDD, 0, 9400);
+                rig.enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+                rig.helper->Attach(rig.ueDevs,
+                                   rig.enbDev,
+                                   EmtcCeMode::CE_MODE_B,
+                                   EmtcCeLevel::CE_LEVEL_2);
+                const uint16_t rnti = rig.ueDev->GetRrc()->GetRnti();
+                rig.enbDev->GetMac()->SetUeLinkAdaptationOverride(rnti,
+                                                                  uint8_t{9},
+                                                                  uint16_t{4});
+                rig.enbDev->GetMac()->SetUeFrequencyHopping(rnti, false, 2, 1);
+
+                rig.dlProbeSpec->SetRxEndCallback(MakeBoundCallback(
+                    +[](std::vector<CapturedPdsch>* pdschOut,
+                        Ptr<const EmtcSpectrumSignalParameters> params,
+                        double /*rawSinrLinear*/,
+                        double /*rxPowerDbm*/) {
+                        if (params && params->signalType == EmtcSignalType::DL_PDSCH &&
+                            !params->isRar && params->repetitionIndex == 0)
+                        {
+                            pdschOut->push_back(CapturedPdsch{params->logicalSubframe,
+                                                              params->rnti,
+                                                              params->mcs,
+                                                              params->tbsBytes,
+                                                              params->activePrbs.size(),
+                                                              params->ceMode,
+                                                              params->ueCategory});
+                        }
+                    },
+                    &pdschSignals));
+
+                rig.dlPhyRxCb = MakeBoundCallback(
+                    +[](std::vector<CapturedDlPhyRx>* out,
+                        uint16_t /*cellId*/,
+                        uint16_t /*rxRnti*/,
+                        uint8_t mcs,
+                        uint16_t reps,
+                        double combinedSinrDb,
+                        double bler,
+                        bool decodedOk) {
+                        out->push_back(CapturedDlPhyRx{mcs, reps, combinedSinrDb, bler, decodedOk});
+                    },
+                    &dlPhyRxEvents);
+                rig.ueDev->GetPhy()->TraceConnectWithoutContext("DlPhyRx", rig.dlPhyRxCb);
+
+                rig.ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+
+                // Stage A: t=20 ms, raw DL SINR = -5.5 dB, 4 reps -> combined = +0.5206 dB.
+                Simulator::Schedule(MilliSeconds(20), [enbDev = rig.enbDev, rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(64));
+                });
+                Simulator::Schedule(MilliSeconds(70), [&]() { dlRxAfterStageA = dlRxCount; });
+
+                // Stage B: t=80 ms raise DL SINR to +1.0 dB; t=90 ms send 64 B -> combined = +7.0206 dB.
+                Simulator::Schedule(MilliSeconds(80),
+                                    [&rig, stageBDlLossDb]() { rig.SetDlLossDb(stageBDlLossDb); });
+                Simulator::Schedule(MilliSeconds(90), [enbDev = rig.enbDev, rnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(64));
+                });
+
+                Simulator::Stop(MilliSeconds(150));
+                Simulator::Run();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(pdschSignals.size(), 2u, "5c: Captured Stage A and Stage B PDSCH");
+            NS_TEST_EXPECT_MSG_EQ(dlPhyRxEvents.size(), 2u, "5c: Captured Stage A and Stage B DlPhyRx");
+
+            for (std::size_t idx = 0; idx < pdschSignals.size(); ++idx)
+            {
+                NS_TEST_EXPECT_MSG_EQ(pdschSignals[idx].numActivePrbs,
+                                      6u,
+                                      "5c[stage=" << idx
+                                                  << "]: Cat-M2 CE Mode B DL PDSCH uses 6 PRBs");
+                NS_TEST_EXPECT_MSG_EQ(pdschSignals[idx].tbsBytes,
+                                      117u,
+                                      "5c[stage=" << idx
+                                                  << "]: Cat-M2 CE Mode B MCS 9 TBS is 117 B (936 b)");
+            }
+
+            if (dlPhyRxEvents.size() >= 1u)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(dlPhyRxEvents[0].combinedSinrDb,
+                                          -5.5 + 10.0 * std::log10(4.0),
+                                          0.05,
+                                          "5c[Stage A]: Combined SINR over 4 reps is +0.5206 dB");
+                NS_TEST_EXPECT_MSG_GT(
+                    dlPhyRxEvents[0].bler,
+                    0.999,
+                    "5c[Stage A]: MCS 9 at +0.52 dB must have BLER > 0.999 (no -10 dB shift)");
+                NS_TEST_EXPECT_MSG_EQ(dlPhyRxEvents[0].decodedOk,
+                                      false,
+                                      "5c[Stage A]: MCS 9 at +0.52 dB must fail decoding");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlRxAfterStageA, 0u, "5c[Stage A]: 0 packets delivered");
+
+            if (dlPhyRxEvents.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ_TOL(dlPhyRxEvents[1].combinedSinrDb,
+                                          1.0 + 10.0 * std::log10(4.0),
+                                          0.05,
+                                          "5c[Stage B]: Combined SINR over 4 reps is +7.0206 dB");
+                NS_TEST_EXPECT_MSG_LT(dlPhyRxEvents[1].bler,
+                                      0.01,
+                                      "5c[Stage B]: MCS 9 at +7.02 dB must have BLER < 0.01");
+                NS_TEST_EXPECT_MSG_EQ(dlPhyRxEvents[1].decodedOk,
+                                      true,
+                                      "5c[Stage B]: MCS 9 at +7.02 dB must decode cleanly");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount, 1u, "5c[Stage B]: Stage B packet delivered");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyCommonTbsAndEffectiveItbsModeBPrbCap();
+        VerifyErrorModelModeB50PctThresholdNo10DbShift();
+        VerifySchedulersDlUlSingleNbAndPfRanking();
+        VerifyUePhySendUlDataClampsModeBToSingleNbAndPreservesSnr();
+        VerifyEndToEndCatM2ModeBRachAndBler();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -17114,6 +19170,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcSimultaneousRachRarAndSchedulingTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcMsg3SinrAndModeBCqiPucchTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcCatM2CeModeBSingleNarrowbandTestCase(), TestCase::Duration::QUICK);
     }
 };
 

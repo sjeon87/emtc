@@ -376,6 +376,11 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
 
     uint16_t reps = std::max<uint16_t>(1, grant.dataRepetitions);
     uint8_t numSystemNbs = GetNumNarrowbands();
+    const EmtcUeCategory grantCat = ResolveGrantUeCategory(grant);
+    const uint8_t maxAllowedNbs = EmtcCommon::GetMaxNarrowbands(grantCat, grant.ceMode);
+    const uint8_t allocNbs = std::clamp<uint8_t>(grant.numNarrowbands, 1, maxAllowedNbs);
+    const uint8_t allocPrbs =
+        std::min<uint8_t>(grant.numPrbs, static_cast<uint8_t>(allocNbs * EMTC_PRBS_PER_NARROWBAND));
     Time feederDelay = GetEffectiveFeederLinkDelay();
     uint8_t prevNb = grant.startNarrowband;
 
@@ -393,7 +398,7 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
         prevNb = nb;
 
         std::vector<uint16_t> prbs =
-            EmtcCommon::GetAllocatedPrbs(nb, grant.numNarrowbands, grant.numPrbs, m_systemPrbs);
+            EmtcCommon::GetAllocatedPrbs(nb, allocNbs, allocPrbs, m_systemPrbs);
 
         auto sig = Create<EmtcSpectrumSignalParameters>();
         sig->signalType = EmtcSignalType::DL_PDSCH;
@@ -410,7 +415,7 @@ EmtcEnbPhy::SendDlData(const EmtcSchedulingGrant& grant,
         sig->isHopSubframe = hopped;
         sig->isRar = grant.isRar;
         sig->ceMode = grant.ceMode;
-        sig->ueCategory = ResolveGrantUeCategory(grant);
+        sig->ueCategory = grantCat;
         sig->logicalSubframe = grant.dataStartAbsSf;
         sig->duration = MilliSeconds(EMTC_TTI_MS);
         sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,

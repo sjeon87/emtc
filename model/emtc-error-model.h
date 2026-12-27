@@ -77,8 +77,8 @@ class EmtcErrorModel : public Object
      * @param ceMode CE Mode A or B.
      * @param cat UE category.
      * @param dir Link direction (Downlink or Uplink).
-     * @param numPrbs Allocated PRB count (0 defaults to full category allocation: 6 for Cat-M1,
-     *                24 for Cat-M2).
+     * @param numPrbs Allocated PRB count (0 defaults to full category/CE-mode allocation: 6 for
+     *                Cat-M1 or CE Mode B, 24 for Cat-M2 in CE Mode A).
      * @return Block error probability in [0.0, 1.0].
      */
     double ComputeDataBler(double combinedSinrLinear,

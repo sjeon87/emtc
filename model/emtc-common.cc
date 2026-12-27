@@ -268,6 +268,26 @@ EmtcCommon::GetMaxMcs(EmtcUeCategory cat, EmtcCeMode ceMode, EmtcDirection dir)
 }
 
 uint8_t
+EmtcCommon::GetMaxNarrowbands(EmtcUeCategory cat, EmtcCeMode ceMode)
+{
+    // 3GPP TS 36.212 Sec. 5.3.3.1.11 / 5.3.3.1.13 (DCI 6-0B / 6-1B), TS 36.306
+    // (ce-PDSCH-PUSCH-MaxBandwidth-r14), and TS 36.331 (ce-PDSCH-MaxBandwidth-r14 /
+    // ce-PUSCH-MaxBandwidth-r14): wideband 5 MHz (4 NBs / 24 PRBs) allocation for Cat-M2 is
+    // restricted to CE Mode A; CE Mode B is limited to a single 1.4 MHz narrowband (1 NB / 6 PRBs).
+    if (cat == EmtcUeCategory::CAT_M2 && ceMode == EmtcCeMode::CE_MODE_A)
+    {
+        return 4;
+    }
+    return 1;
+}
+
+uint8_t
+EmtcCommon::GetMaxPrbs(EmtcUeCategory cat, EmtcCeMode ceMode)
+{
+    return static_cast<uint8_t>(GetMaxNarrowbands(cat, ceMode) * EMTC_PRBS_PER_NARROWBAND);
+}
+
+uint8_t
 EmtcCommon::GetModulationOrder(uint8_t mcs,
                                EmtcCeMode ceMode,
                                EmtcUeCategory cat,
@@ -313,7 +333,7 @@ EmtcCommon::GetEffectiveItbs(uint8_t mcs,
                              EmtcCeMode ceMode,
                              EmtcDirection dir)
 {
-    uint8_t maxPrbs = (cat == EmtcUeCategory::CAT_M1) ? 6 : 24;
+    uint8_t maxPrbs = GetMaxPrbs(cat, ceMode);
     uint8_t clampedPrbs = std::clamp<uint8_t>(numPrbs, 1, maxPrbs);
     uint8_t itbs = GetItbs(mcs, cat, ceMode, dir);
 
@@ -343,7 +363,7 @@ EmtcCommon::GetTbsBits(uint8_t mcs,
                        EmtcCeMode ceMode,
                        EmtcDirection dir)
 {
-    uint8_t maxPrbs = (cat == EmtcUeCategory::CAT_M1) ? 6 : 24;
+    uint8_t maxPrbs = GetMaxPrbs(cat, ceMode);
     uint8_t clampedPrbs = std::clamp<uint8_t>(numPrbs, 1, maxPrbs);
     uint8_t effectiveItbs = GetEffectiveItbs(mcs, clampedPrbs, cat, ceMode, dir);
     return kTbsTableBits[effectiveItbs][clampedPrbs - 1];
