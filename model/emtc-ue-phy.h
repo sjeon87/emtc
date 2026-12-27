@@ -229,17 +229,44 @@ class EmtcUePhy : public EmtcPhy
         Time expectedRxEnd{Seconds(0.0)};   ///< UE-local expected PDSCH reception end (S + R + d)
     };
 
+    /**
+     * @brief Tracked pending deferred UL RF subframe transmission event.
+     */
+    struct PendingUlTxEvent
+    {
+        EventId event;                  ///< Scheduled Simulator event
+        uint64_t bundleId{0};           ///< Owning UL bundle identifier
+        bool isUnscheduledPucch{false}; ///< True for unscheduled BSR/CQI PUCCH (preemptible)
+    };
+
+    /**
+     * @brief Active or scheduled UL RF transmission busy window [start, end).
+     */
+    struct UlTxWindow
+    {
+        uint64_t bundleId{0};           ///< Owning UL bundle identifier
+        Time start{Seconds(0.0)};       ///< Window start time (inclusive)
+        Time end{Seconds(0.0)};         ///< Window end time (exclusive)
+        bool isUnscheduledPucch{false}; ///< True for unscheduled BSR/CQI PUCCH (preemptible)
+    };
+
     void HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                double rawSinrLinear,
                                double rxPowerDbm);
     /**
      * @brief Schedule or immediately execute an UL RF subframe transmission while tracking its
-     *        pending EventId so T317 expiry or visibility loss can abort in-flight bundles.
+     *        pending EventId so T317 expiry, visibility loss, or higher-priority UL preemption
+     *        can abort in-flight bundles.
      *
      * @param delay Delay from Simulator::Now() until RF transmission start.
      * @param params UL spectrum signal parameters.
+     * @param bundleId Owning UL bundle identifier.
+     * @param isUnscheduledPucch True for preemptible unscheduled BSR/CQI PUCCH bundles.
      */
-    void ScheduleUlTransmission(Time delay, Ptr<EmtcSpectrumSignalParameters> params);
+    void ScheduleUlTransmission(Time delay,
+                                Ptr<EmtcSpectrumSignalParameters> params,
+                                uint64_t bundleId,
+                                bool isUnscheduledPucch);
     /**
      * @brief Trampoline invoked when a tracked deferred UL transmission event fires.
      *
@@ -306,10 +333,26 @@ class EmtcUePhy : public EmtcPhy
      *        single-carrier UL exclusion across PUSCH, PRACH, and PUCCH.
      *
      * @param now Current simulation time for pruning completed windows.
+     * @param bundleId Owning UL bundle identifier.
      * @param start UL transmission start time.
      * @param end UL transmission end time (exclusive).
+     * @param isUnscheduledPucch True for preemptible unscheduled BSR/CQI PUCCH bundles.
      */
-    void RecordUlTxWindow(Time now, Time start, Time end);
+    void RecordUlTxWindow(Time now,
+                          uint64_t bundleId,
+                          Time start,
+                          Time end,
+                          bool isUnscheduledPucch);
+
+    /**
+     * @brief Preempt and cancel pending subframes of any lower-priority unscheduled UL PUCCH
+     *        bundle whose window overlaps a higher-priority scheduled UL window [txStart, txEnd).
+     *
+     * @param now Current simulation time.
+     * @param txStart Higher-priority UL transmission start time.
+     * @param txEnd Higher-priority UL transmission end time (exclusive).
+     */
+    void PreemptOverlappingUnscheduledPucch(Time now, Time txStart, Time txEnd);
 
     /**
      * @brief Check whether a candidate UL transmission [txStart, txEnd) overlaps any active or
@@ -331,6 +374,14 @@ class EmtcUePhy : public EmtcPhy
      */
     bool HasAuthorizedDlConflict(Time txStart, Time txEnd) const;
 
+    /**
+     * @brief Check whether any valid DL signal destined for this UE is currently in flight on
+     *        m_dlSpectrumPhy with EndRx not yet executed (including at t == EndRx before EndRx).
+     *
+     * @return True if an active in-flight DL reception is in progress for this UE.
+     */
+    bool HasActiveInFlightDlRx() const;
+
     uint64_t m_imsi{0};
     uint16_t m_rnti{0};
     EmtcUeCategory m_ueCategory{EmtcUeCategory::CAT_M1};
@@ -348,10 +399,11 @@ class EmtcUePhy : public EmtcPhy
     EventId m_t317ExpiryEvent;            ///< Proactive T317 expiry event
     bool m_lastVisible{true};
     double m_closedLoopTaUs{0.0};         ///< Closed-loop TA command offset (us)
-    uint64_t m_nextUlTxEventSeq{0};       ///< Monotonic key generator for pending UL TX events
-    std::map<uint64_t, EventId> m_pendingUlTxEvents; ///< Tracked deferred UL RF TX events
+    uint64_t m_nextUlBundleId{0};   ///< Monotonic bundle ID for UL TX windows and events
+    uint64_t m_nextUlTxEventSeq{0}; ///< Monotonic key generator for pending UL TX events
+    std::map<uint64_t, PendingUlTxEvent> m_pendingUlTxEvents; ///< Tracked deferred UL RF TX events
     /// Active and scheduled UL TX windows [start, end) across PUSCH, PRACH, and PUCCH
-    std::vector<std::pair<Time, Time>> m_ulTxWindows;
+    std::vector<UlTxWindow> m_ulTxWindows;
 
     // HD-FDD active TX/RX window tracking
     Time m_txBusyUntil{Seconds(0.0)};

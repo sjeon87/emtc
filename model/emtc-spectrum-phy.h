@@ -18,6 +18,7 @@
 
 #include <cstdint>
 #include <map>
+#include <vector>
 
 namespace ns3
 {
@@ -39,6 +40,17 @@ class EmtcSpectrumPhy : public SpectrumPhy
      */
     using RxEndCallback =
         Callback<void, Ptr<const EmtcSpectrumSignalParameters>, double, double>;
+
+    /**
+     * @brief Read-only metadata snapshot of a currently in-flight RX signal whose EndRx has not
+     *        yet completed.
+     */
+    struct ActiveRxSignalInfo
+    {
+        Ptr<const EmtcSpectrumSignalParameters> params; ///< Received signal parameters
+        Time startTime{Seconds(0.0)};                   ///< Reception start time (StartRx)
+        Time endTime{Seconds(0.0)};                     ///< Scheduled reception end time (EndRx)
+    };
 
     /**
      * @brief Get the TypeId.
@@ -106,12 +118,22 @@ class EmtcSpectrumPhy : public SpectrumPhy
      */
     Ptr<SpectrumChannel> GetChannel() const;
 
+    /**
+     * @brief Get snapshots of all currently active in-flight RX signals whose EndRx has not yet
+     *        completed (including signals at t == endTime before EndRx executes).
+     *
+     * @return Vector of ActiveRxSignalInfo entries.
+     */
+    std::vector<ActiveRxSignalInfo> GetActiveRxSignals() const;
+
   private:
     struct ActiveRxSignal
     {
         uint64_t id{0};
         Ptr<EmtcSpectrumSignalParameters> params;
         Ptr<SpectrumValue> rxPsd;
+        Time startTime{Seconds(0.0)}; ///< Reception start time (StartRx)
+        Time endTime{Seconds(0.0)};   ///< Scheduled reception end time (EndRx)
         EventId endEvent;
     };
 

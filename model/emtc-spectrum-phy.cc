@@ -162,11 +162,14 @@ EmtcSpectrumPhy::StartRx(Ptr<SpectrumSignalParameters> params)
         *rxPsd /= linearAtten;
     }
 
+    const Time now = Simulator::Now();
     uint64_t sigId = m_nextSignalId++;
     ActiveRxSignal entry;
     entry.id = sigId;
     entry.params = emtcParams;
     entry.rxPsd = rxPsd;
+    entry.startTime = now;
+    entry.endTime = now + emtcParams->duration;
     entry.endEvent = Simulator::Schedule(emtcParams->duration, &EmtcSpectrumPhy::EndRx, this, sigId);
     m_activeRxSignals.emplace(sigId, std::move(entry));
 }
@@ -230,6 +233,18 @@ double
 EmtcSpectrumPhy::GetExtraRxLossDb() const
 {
     return m_extraRxLossDb;
+}
+
+std::vector<EmtcSpectrumPhy::ActiveRxSignalInfo>
+EmtcSpectrumPhy::GetActiveRxSignals() const
+{
+    std::vector<ActiveRxSignalInfo> result;
+    result.reserve(m_activeRxSignals.size());
+    for (const auto& kv : m_activeRxSignals)
+    {
+        result.push_back(ActiveRxSignalInfo{kv.second.params, kv.second.startTime, kv.second.endTime});
+    }
+    return result;
 }
 
 } // namespace ns3
