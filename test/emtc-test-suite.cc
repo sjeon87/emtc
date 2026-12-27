@@ -12243,12 +12243,12 @@ class EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase : public TestCase
                 bsrAfterComplete =
                     rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
             });
-            Simulator::Schedule(MilliSeconds(16) + MicroSeconds(500), [&]() {
+            Simulator::Schedule(MilliSeconds(21) + MicroSeconds(500), [&]() {
                 cqiAfterComplete =
                     rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
             });
 
-            Simulator::Stop(MilliSeconds(20));
+            Simulator::Stop(MilliSeconds(26));
             Simulator::Run();
 
             NS_TEST_EXPECT_MSG_EQ(mpdcchDecoded,
@@ -12630,14 +12630,14 @@ class EmtcDlAccumulatorLeakAndHdFddBsrCqiTestCase : public TestCase
                                      false,
                                      36);
 
-            Simulator::Schedule(MilliSeconds(36), [&]() {
+            Simulator::Schedule(MilliSeconds(42), [&]() {
                 bsrOk = rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
             });
-            Simulator::Schedule(MilliSeconds(40), [&]() {
+            Simulator::Schedule(MilliSeconds(46), [&]() {
                 cqiOk = rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
             });
 
-            Simulator::Stop(MilliSeconds(45));
+            Simulator::Stop(MilliSeconds(52));
             Simulator::Run();
 
             NS_TEST_EXPECT_MSG_EQ(rig.uePhy->GetHdFddConflictDropCount(),
@@ -19143,6 +19143,1914 @@ class EmtcCatM2CeModeBSingleNarrowbandTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Sec. 4.3 (HD-FDD Type B switching guard), TS 36.213 Sec. 10.1.1
+ *        (single-carrier SC-FDMA UL PUSCH/PUCCH exclusion), and TS 36.101 Sec. 6.2.2 (UE Power
+ *        Class 3 max 23 dBm): unscheduled UL PUCCH (targetEnbAbsSf == 0, periodic BSR/CQI and
+ *        NotifyUlDataQueued triggered BSR) must not clobber authorized HD-FDD DL PDSCH (including
+ *        at exact S + d and during in-flight rep-0 before EndRx) and must not overlap active or
+ *        scheduled UL PUSCH or UL PRACH bundles (nor extend m_txBusyUntil past uePuschEnd into the
+ *        next scheduler-valid DL MPDCCH/PDSCH).
+ */
+class EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase : public TestCase
+{
+  public:
+    EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase()
+        : TestCase("eMTC unscheduled UL PUCCH defers for authorized HD-FDD DL PDSCH and active "
+                   "UL PUSCH and PRACH")
+    {
+    }
+
+  private:
+    static constexpr uint16_t kRnti = EmtcPhyLoopbackRig::kRnti; ///< Default UE C-RNTI
+    static constexpr double kMaxClass3PowerDbm = 23.0;           ///< TS 36.101 Power Class 3 limit
+
+    /**
+     * @brief Captured UE UL transmission interval and unattenuated TX PSD power on UL channel.
+     */
+    struct CapturedUlTxWindow
+    {
+        Time startTime;                                      ///< UE TX start time on UL channel
+        Time endTime;                                        ///< UE TX end time on UL channel
+        EmtcSignalType signalType{EmtcSignalType::UL_PUCCH}; ///< UL channel type
+        uint16_t rnti{0};                                    ///< Source UE RNTI (0 for PRACH)
+        uint64_t imsi{0};                                    ///< Source UE IMSI
+        double txPowerWatts{0.0};                            ///< Integrated UE TX PSD power (W)
+    };
+
+    /**
+     * @brief Sweep-line summary of single-carrier UL concurrency and peak UE TX power.
+     */
+    struct UlOverlapSummary
+    {
+        uint32_t maxConcurrent{0};     ///< Peak number of simultaneous UL transmissions
+        double peakTxPowerWatts{0.0};  ///< Peak summed instantaneous UE TX power (W)
+        double peakTxPowerDbm{-200.0}; ///< Peak summed instantaneous UE TX power (dBm)
+        uint32_t pucchCount{0};        ///< Number of captured UL_PUCCH subframes
+        uint32_t puschCount{0};        ///< Number of captured UL_PUSCH subframes
+        uint32_t prachCount{0};        ///< Number of captured UL_PRACH subframes
+    };
+
+    /**
+     * @brief RAII guard connecting and disconnecting SpectrumChannel::TxSigParams on the UL
+     *        channel to record exact UE TX intervals and unattenuated Power Class 3 TX power.
+     */
+    struct UlTxTraceGuard
+    {
+        Ptr<SpectrumChannel> channel;
+        Callback<void, Ptr<SpectrumSignalParameters>> cb;
+
+        /**
+         * @brief Connect TxSigParams trace on @p ch into @p out.
+         *
+         * @param ch Uplink SpectrumChannel.
+         * @param out Destination vector (must outlive this guard).
+         */
+        UlTxTraceGuard(Ptr<SpectrumChannel> ch, std::vector<CapturedUlTxWindow>* out)
+            : channel(ch)
+        {
+            if (channel && out)
+            {
+                cb = MakeBoundCallback(&EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase::OnUlTx,
+                                       out);
+                channel->TraceConnectWithoutContext("TxSigParams", cb);
+            }
+        }
+
+        ~UlTxTraceGuard()
+        {
+            if (channel && !cb.IsNull())
+            {
+                channel->TraceDisconnectWithoutContext("TxSigParams", cb);
+            }
+            channel = nullptr;
+        }
+
+        UlTxTraceGuard(const UlTxTraceGuard&) = delete;
+        UlTxTraceGuard& operator=(const UlTxTraceGuard&) = delete;
+    };
+
+    /**
+     * @brief Trace sink recording unattenuated UE UL transmissions from SpectrumChannel::TxSigParams.
+     *
+     * @param dst Destination capture vector.
+     * @param baseParams Transmitted signal parameters at UE RF output.
+     */
+    static void OnUlTx(std::vector<CapturedUlTxWindow>* dst,
+                       Ptr<SpectrumSignalParameters> baseParams)
+    {
+        if (!dst || !baseParams)
+        {
+            return;
+        }
+        auto params = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!params)
+        {
+            return;
+        }
+        const Time startTime = Simulator::Now();
+        const Time endTime = startTime + params->duration;
+        double txWatts = 0.0;
+        if (params->psd)
+        {
+            const std::size_t n = params->psd->GetValuesN();
+            for (std::size_t i = 0; i < n; ++i)
+            {
+                txWatts += (*params->psd)[i] * EMTC_PRB_BANDWIDTH_HZ;
+            }
+        }
+        dst->push_back(CapturedUlTxWindow{startTime,
+                                          endTime,
+                                          params->signalType,
+                                          params->rnti,
+                                          params->imsi,
+                                          txWatts});
+    }
+
+    /**
+     * @brief Create a BSR control message.
+     *
+     * @param rnti UE C-RNTI.
+     * @param bytes Queued UL buffer bytes.
+     * @return EmtcBsrMessage instance.
+     */
+    static Ptr<EmtcBsrMessage> MakeBsr(uint16_t rnti, uint32_t bytes = 128)
+    {
+        auto bsr = Create<EmtcBsrMessage>();
+        bsr->rnti = rnti;
+        bsr->bufferBytes = bytes;
+        return bsr;
+    }
+
+    /**
+     * @brief Create a CQI report control message.
+     *
+     * @param rnti UE C-RNTI.
+     * @return EmtcCqiReportMessage instance.
+     */
+    static Ptr<EmtcCqiReportMessage> MakeCqi(uint16_t rnti)
+    {
+        auto cqi = Create<EmtcCqiReportMessage>();
+        cqi->rnti = rnti;
+        cqi->rsrpDbm = -95.0;
+        cqi->sinrDb = 15.0;
+        cqi->recommendedMcs = 9;
+        cqi->recommendedReps = 1;
+        return cqi;
+    }
+
+    /**
+     * @brief Create a PRACH preamble message with configurable repetition count.
+     *
+     * @param imsi UE IMSI.
+     * @param startAbsSf PRACH start absolute subframe.
+     * @param reps Number of PRACH preamble repetitions.
+     * @param ceLevel Active RACH CE level.
+     * @return EmtcRachPreambleMessage instance.
+     */
+    static Ptr<EmtcRachPreambleMessage> MakePrach(uint64_t imsi,
+                                                  uint64_t startAbsSf,
+                                                  uint16_t reps,
+                                                  EmtcCeLevel ceLevel = EmtcCeLevel::CE_LEVEL_2)
+    {
+        auto msg = Create<EmtcRachPreambleMessage>();
+        msg->imsi = imsi;
+        msg->preambleId = 1;
+        msg->ceLevel = ceLevel;
+        msg->ueCategory = EmtcUeCategory::CAT_M1;
+        msg->duplexMode = EmtcDuplexMode::HD_FDD;
+        msg->startAbsSf = startAbsSf;
+        msg->repetitions = reps;
+        return msg;
+    }
+
+    /**
+     * @brief Evaluate peak simultaneous UL channel count and peak summed UE TX power via
+     *        sweep-line (end events ordered before start events at equal timestamps so adjacent
+     *        non-overlapping subframes are not flagged).
+     *
+     * @param windows Captured UL transmission intervals from a single UE.
+     * @return Aggregated UlOverlapSummary.
+     */
+    static UlOverlapSummary AnalyzeUlWindows(const std::vector<CapturedUlTxWindow>& windows)
+    {
+        struct SweepEvent
+        {
+            Time t;
+            int deltaCount{0};
+            double deltaWatts{0.0};
+        };
+
+        UlOverlapSummary summary;
+        std::vector<SweepEvent> events;
+        events.reserve(windows.size() * 2);
+
+        for (const auto& w : windows)
+        {
+            if (w.signalType == EmtcSignalType::UL_PUCCH)
+            {
+                ++summary.pucchCount;
+            }
+            else if (w.signalType == EmtcSignalType::UL_PUSCH)
+            {
+                ++summary.puschCount;
+            }
+            else if (w.signalType == EmtcSignalType::UL_PRACH)
+            {
+                ++summary.prachCount;
+            }
+            events.push_back(SweepEvent{w.startTime, +1, w.txPowerWatts});
+            events.push_back(SweepEvent{w.endTime, -1, -w.txPowerWatts});
+        }
+
+        std::sort(events.begin(), events.end(), [](const SweepEvent& a, const SweepEvent& b) {
+            if (a.t != b.t)
+            {
+                return a.t < b.t;
+            }
+            return a.deltaCount < b.deltaCount;
+        });
+
+        int active = 0;
+        double activeWatts = 0.0;
+        for (const auto& ev : events)
+        {
+            active += ev.deltaCount;
+            activeWatts = std::max(0.0, activeWatts + ev.deltaWatts);
+            if (active > static_cast<int>(summary.maxConcurrent))
+            {
+                summary.maxConcurrent = static_cast<uint32_t>(active);
+            }
+            if (activeWatts > summary.peakTxPowerWatts)
+            {
+                summary.peakTxPowerWatts = activeWatts;
+            }
+        }
+        if (summary.peakTxPowerWatts > 0.0)
+        {
+            summary.peakTxPowerDbm = EmtcCommon::WattsToDbm(summary.peakTxPowerWatts);
+        }
+        return summary;
+    }
+
+    /**
+     * @brief Count captured UL_PUCCH subframes whose [startTime, endTime) overlaps [winStart, winEnd).
+     *
+     * @param windows Captured UL transmission intervals.
+     * @param winStart Window start (inclusive).
+     * @param winEnd Window end (exclusive).
+     * @return Number of overlapping UL_PUCCH subframes.
+     */
+    static uint32_t CountPucchOverlapping(const std::vector<CapturedUlTxWindow>& windows,
+                                          Time winStart,
+                                          Time winEnd)
+    {
+        uint32_t count = 0;
+        for (const auto& w : windows)
+        {
+            if (w.signalType == EmtcSignalType::UL_PUCCH && w.startTime < winEnd &&
+                w.endTime > winStart)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Schedule a DL MPDCCH bundle authorizing a DL PDSCH bundle on an EmtcPhyLoopbackRig.
+     *
+     * @param rig PHY loopback rig owning enbDlSpec.
+     * @param mpdcchStartSf Starting subframe of DL MPDCCH.
+     * @param mpdcchReps MPDCCH repetition count.
+     * @param pdschStartSf Starting subframe of authorized DL PDSCH.
+     * @param pdschReps PDSCH repetition count.
+     * @param harqProcId HARQ process ID.
+     * @param ceMode CE mode for the grant.
+     * @param sendPdsch If true, also transmit all @p pdschReps DL PDSCH subframes.
+     */
+    static void ScheduleAuthorizedDlPair(EmtcPhyLoopbackRig& rig,
+                                         uint64_t mpdcchStartSf,
+                                         uint16_t mpdcchReps,
+                                         uint64_t pdschStartSf,
+                                         uint16_t pdschReps,
+                                         uint8_t harqProcId,
+                                         EmtcCeMode ceMode,
+                                         bool sendPdsch = true)
+    {
+        const std::vector<uint16_t> prbs =
+            EmtcCommon::GetAllocatedPrbs(0,
+                                         1,
+                                         EMTC_PRBS_PER_NARROWBAND,
+                                         EmtcPhyLoopbackRig::kSystemPrbs);
+
+        for (uint16_t r = 0; r < mpdcchReps; ++r)
+        {
+            auto sig = Create<EmtcSpectrumSignalParameters>();
+            sig->signalType = EmtcSignalType::DL_MPDCCH;
+            sig->cellId = EmtcPhyLoopbackRig::kCellId;
+            sig->rnti = kRnti;
+            sig->narrowbandIndex = 0;
+            sig->activePrbs = prbs;
+            sig->harqProcessId = harqProcId;
+            sig->ndi = true;
+            sig->mcs = 0;
+            sig->tbsBytes = 19;
+            sig->repetitionIndex = r;
+            sig->totalRepetitions = mpdcchReps;
+            sig->ceMode = ceMode;
+            sig->ueCategory = EmtcUeCategory::CAT_M1;
+            sig->logicalSubframe = mpdcchStartSf;
+            sig->duration = MilliSeconds(EMTC_TTI_MS);
+            sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(
+                EmtcPhyLoopbackRig::kDlFreqHz,
+                EmtcPhyLoopbackRig::kSystemPrbs,
+                43.0,
+                prbs);
+
+            if (r + 1 == mpdcchReps)
+            {
+                auto dci = Create<EmtcMpdcchDciMessage>(EmtcDirection::DOWNLINK);
+                dci->grant.rnti = kRnti;
+                dci->grant.direction = EmtcDirection::DOWNLINK;
+                dci->grant.ceMode = ceMode;
+                dci->grant.harqProcessId = harqProcId;
+                dci->grant.ndi = true;
+                dci->grant.mcs = 0;
+                dci->grant.tbsBytes = 19;
+                dci->grant.startNarrowband = 0;
+                dci->grant.mpdcchStartNarrowband = 0;
+                dci->grant.numNarrowbands = 1;
+                dci->grant.numPrbs = EMTC_PRBS_PER_NARROWBAND;
+                dci->grant.mpdcchRepetitions = mpdcchReps;
+                dci->grant.dataRepetitions = pdschReps;
+                dci->grant.mpdcchStartAbsSf = mpdcchStartSf;
+                dci->grant.mpdcchEndAbsSf = mpdcchStartSf + mpdcchReps - 1;
+                dci->grant.dataStartAbsSf = pdschStartSf;
+                dci->grant.dataEndAbsSf = pdschStartSf + pdschReps - 1;
+                sig->ctrlMsgList.push_back(dci);
+            }
+
+            Simulator::Schedule(MilliSeconds(mpdcchStartSf + r),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                sig);
+        }
+
+        if (!sendPdsch)
+        {
+            return;
+        }
+
+        for (uint16_t r = 0; r < pdschReps; ++r)
+        {
+            auto sig = Create<EmtcSpectrumSignalParameters>();
+            sig->signalType = EmtcSignalType::DL_PDSCH;
+            sig->cellId = EmtcPhyLoopbackRig::kCellId;
+            sig->rnti = kRnti;
+            sig->narrowbandIndex = 0;
+            sig->activePrbs = prbs;
+            sig->harqProcessId = harqProcId;
+            sig->ndi = true;
+            sig->mcs = 0;
+            sig->tbsBytes = 19;
+            sig->repetitionIndex = r;
+            sig->totalRepetitions = pdschReps;
+            sig->ceMode = ceMode;
+            sig->ueCategory = EmtcUeCategory::CAT_M1;
+            sig->logicalSubframe = pdschStartSf;
+            sig->duration = MilliSeconds(EMTC_TTI_MS);
+            sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(
+                EmtcPhyLoopbackRig::kDlFreqHz,
+                EmtcPhyLoopbackRig::kSystemPrbs,
+                43.0,
+                prbs);
+
+            if (r + 1 == pdschReps)
+            {
+                auto burst = CreateObject<PacketBurst>();
+                burst->AddPacket(Create<Packet>(19));
+                sig->packetBurst = burst;
+            }
+
+            Simulator::Schedule(MilliSeconds(pdschStartSf + r),
+                                &EmtcSpectrumPhy::StartTx,
+                                rig.enbDlSpec,
+                                sig);
+        }
+    }
+
+    /**
+     * @brief Sub-test 1: Verify unscheduled UL PUCCH (targetEnbAbsSf == 0) defers for authorized
+     *        HD-FDD DL PDSCH at exact S + d, during in-flight rep-0 [S + d, S + 1 + d) before
+     *        EndRx, and when a pre-PDSCH UL transmission would violate the UL->DL switch guard;
+     *        verify recovery after PDSCH completion, non-deadlock on missed PDSCH, and FD-FDD
+     *        positive control (3GPP TS 36.213 Sec. 4.3).
+     */
+    void VerifyHdFddAuthorizedDlPdschProtectsExactStartAndMidRep0()
+    {
+        // 1a. 1-rep DL MPDCCH [8, 9) -> authorized 1-rep DL PDSCH [10, 11) (S = 10):
+        //     at exact t = 10.0 ms, m_rxBusyUntil + 1 ms = 10.0 ms and m_dlAccumulators is empty,
+        //     yet unscheduled BSR must defer until after PDSCH + 1 ms RX->TX guard (t = 12.0 ms).
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t dataDecoded = 0;
+            bool bsrAtExactStart = true;
+            bool bsrDuringPostGuard = true;
+            bool bsrAfterPostGuard = false;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &dataDecoded));
+
+                ScheduleAuthorizedDlPair(rig, 8, 1, 10, 1, 0, EmtcCeMode::CE_MODE_A, true);
+
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    bsrAtExactStart =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(11) + MicroSeconds(500), [&]() {
+                    bsrDuringPostGuard =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(12), [&]() {
+                    bsrAfterPostGuard =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(16));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(bsrAtExactStart,
+                                  false,
+                                  "1a: Unscheduled BSR at exact authorized PDSCH start S must defer");
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringPostGuard,
+                                  false,
+                                  "1a: Unscheduled BSR inside post-PDSCH 1 ms RX->TX guard must defer");
+            NS_TEST_EXPECT_MSG_EQ(bsrAfterPostGuard,
+                                  true,
+                                  "1a: Unscheduled BSR at exact post-PDSCH 1 ms guard must succeed");
+            NS_TEST_EXPECT_MSG_EQ(CountPucchOverlapping(ulWindows, MilliSeconds(10), MilliSeconds(12)),
+                                  0u,
+                                  "1a: Zero UL_PUCCH subframes during authorized PDSCH + guard");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "1a: Zero self-inflicted HD-FDD conflict drops");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded,
+                                  1u,
+                                  "1a: Authorized 1-rep DL PDSCH TB must decode cleanly");
+        }
+
+        // 1b. Independent checks for exact S (t = 20.0 ms, 4-rep CQI) and mid rep-0
+        //     (t = 20.5 ms, 8-rep BSR while rep-0 EndRx has not yet fired) on a 4-rep CE Mode B
+        //     DL MPDCCH [15, 19) -> authorized 8-rep DL PDSCH [20, 28) (S = 20).
+        struct Rep0TimingCase
+        {
+            const char* label;
+            Time triggerTime;
+            uint16_t pucchReps;
+            bool useCqi;
+        };
+
+        const std::array<Rep0TimingCase, 2> rep0Cases = {{
+            {"1b-exactS", MilliSeconds(20), 4, true},
+            {"1b-midRep0", MilliSeconds(20) + MicroSeconds(500), 8, false},
+        }};
+
+        for (const auto& tc : rep0Cases)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t dataDecoded = 0;
+            bool ctrlDuringRep0 = true;
+            bool cqiAfterPdsch = false;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &dataDecoded));
+
+                ScheduleAuthorizedDlPair(rig, 15, 4, 20, 8, 1, EmtcCeMode::CE_MODE_B, true);
+
+                Simulator::Schedule(tc.triggerTime, [&]() {
+                    Ptr<EmtcControlMessage> msg =
+                        tc.useCqi ? Ptr<EmtcControlMessage>(MakeCqi(kRnti))
+                                  : Ptr<EmtcControlMessage>(MakeBsr(kRnti));
+                    ctrlDuringRep0 =
+                        rig.uePhy->SendUlControl(msg, 0, tc.pucchReps, EmtcCeMode::CE_MODE_B);
+                });
+                Simulator::Schedule(MilliSeconds(29), [&]() {
+                    cqiAfterPdsch =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 4, EmtcCeMode::CE_MODE_B);
+                });
+
+                Simulator::Stop(MilliSeconds(36));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                ctrlDuringRep0,
+                false,
+                tc.label << ": CE Mode B unscheduled PUCCH during authorized PDSCH rep-0 must defer");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiAfterPdsch,
+                true,
+                tc.label << ": CE Mode B unscheduled CQI after PDSCH + 1 ms guard must succeed");
+            NS_TEST_EXPECT_MSG_EQ(CountPucchOverlapping(ulWindows, MilliSeconds(20), MilliSeconds(29)),
+                                  0u,
+                                  tc.label << ": Zero UL_PUCCH subframes during 8-rep PDSCH + guard");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  tc.label << ": Zero HD-FDD conflict drops on 8-rep DL PDSCH");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded,
+                                  1u,
+                                  tc.label << ": Authorized 8-rep DL PDSCH TB must decode cleanly");
+        }
+
+        // 1c. Independent pre-PDSCH UL->DL guard conflict checks, positive control fitting before
+        //     PDSCH, and missed-PDSCH non-deadlock:
+        //     MPDCCH [4, 5) authorizes PDSCH [10, 14) with 1 ms HD-FDD guard.
+        {
+            // 1c-i: 4-rep PUCCH [7, 11) overlapping [10, 14) rejected; 1-rep [7, 8) allowed.
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t dataDecoded = 0;
+            bool modeBOverlapPre = true;
+            bool modeAFitsBefore = false;
+            bool blockedDuringMissed = true;
+            bool recoveredAfterMissed = false;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &dataDecoded));
+
+                ScheduleAuthorizedDlPair(rig, 4, 1, 10, 4, 0, EmtcCeMode::CE_MODE_A, true);
+
+                Simulator::Schedule(MilliSeconds(7), [&]() {
+                    modeBOverlapPre =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 4, EmtcCeMode::CE_MODE_B);
+                    modeAFitsBefore =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                // MPDCCH [24, 25) authorizes PDSCH [30, 34) that is NEVER transmitted:
+                // must block during [30, 34) and recover cleanly after window + guard expires.
+                ScheduleAuthorizedDlPair(rig, 24, 1, 30, 4, 1, EmtcCeMode::CE_MODE_A, false);
+                Simulator::Schedule(MilliSeconds(31), [&]() {
+                    blockedDuringMissed =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(36), [&]() {
+                    recoveredAfterMissed =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(40));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                modeBOverlapPre,
+                false,
+                "1c-i: 4-rep PUCCH [7,11) overlapping authorized PDSCH [10,14) must defer");
+            NS_TEST_EXPECT_MSG_EQ(
+                modeAFitsBefore,
+                true,
+                "1c-i: 1-rep PUCCH [7,8) with >= 1 ms guard before PDSCH [10,14) must succeed");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "1c-i: Zero HD-FDD conflict drops on authorized PDSCH [10,14)");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded,
+                                  1u,
+                                  "1c-i: Authorized PDSCH [10,14) must decode cleanly");
+            NS_TEST_EXPECT_MSG_EQ(
+                blockedDuringMissed,
+                false,
+                "1c-i: Unscheduled BSR during missed authorized PDSCH window [30,34) must defer");
+            NS_TEST_EXPECT_MSG_EQ(
+                recoveredAfterMissed,
+                true,
+                "1c-i: Unscheduled CQI must recover cleanly once missed PDSCH window expires");
+        }
+
+        {
+            // 1c-ii: Independent 1-rep PUCCH at t=9.0 [9, 10) violating 1 ms UL->DL guard before
+            // authorized PDSCH [10, 14) must defer.
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t dataDecoded = 0;
+            bool modeAGuardConflict = true;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &dataDecoded));
+
+                ScheduleAuthorizedDlPair(rig, 4, 1, 10, 4, 0, EmtcCeMode::CE_MODE_A, true);
+                Simulator::Schedule(MilliSeconds(9), [&]() {
+                    modeAGuardConflict =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(18));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                modeAGuardConflict,
+                false,
+                "1c-ii: 1-rep PUCCH [9,10) violating 1 ms UL->DL guard before PDSCH [10,14) must defer");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "1c-ii: Zero HD-FDD conflict drops on authorized PDSCH [10,14)");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded,
+                                  1u,
+                                  "1c-ii: Authorized PDSCH [10,14) must decode cleanly");
+        }
+
+        // 1d. FD-FDD control case: simultaneous UL PUCCH at exact authorized DL PDSCH start S is
+        //     permitted with zero HD-FDD conflict drops and full PDSCH decoding.
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t dataDecoded = 0;
+            bool bsrAtExactStart = false;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::FD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &dataDecoded));
+
+                ScheduleAuthorizedDlPair(rig, 8, 1, 10, 1, 0, EmtcCeMode::CE_MODE_A, true);
+
+                Simulator::Schedule(MilliSeconds(10), [&]() {
+                    bsrAtExactStart =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(15));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrAtExactStart,
+                true,
+                "1d: FD-FDD must still allow unscheduled UL PUCCH during authorized DL PDSCH");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops, 0u, "1d: FD-FDD incurs zero HD-FDD drops");
+            NS_TEST_EXPECT_MSG_EQ(dataDecoded, 1u, "1d: FD-FDD DL PDSCH decodes cleanly");
+            NS_TEST_EXPECT_MSG_EQ(CountPucchOverlapping(ulWindows, MilliSeconds(10), MilliSeconds(11)),
+                                  1u,
+                                  "1d: FD-FDD transmits the 1-rep UL_PUCCH BSR");
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: Verify active and scheduled UL PUSCH (SendUlData) and UL PRACH
+     *        (SendPrachPreamble) block overlapping unscheduled UL PUCCH in BOTH HD-FDD and FD-FDD,
+     *        enforcing single-carrier UL exclusion (TS 36.213 Sec. 10.1.1) and UE Power Class 3
+     *        max 23 dBm (TS 36.101 Sec. 6.2.2).
+     */
+    void VerifyActiveAndScheduledUlPuschAndPrachBlockUnscheduledPucch()
+    {
+        const std::array<std::pair<const char*, EmtcDuplexMode>, 2> duplexModes = {{
+            {"HD-FDD", EmtcDuplexMode::HD_FDD},
+            {"FD-FDD", EmtcDuplexMode::FD_FDD},
+        }};
+
+        // 2a. Active 16-rep UL PUSCH [20, 36): block unscheduled 1-rep, 4-rep, and 8-rep PUCCH
+        //     throughout [20, 36), then allow immediately after PUSCH completes.
+        for (const auto& dm : duplexModes)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool bsrDuringEarly = true;
+            bool cqiDuringMid = true;
+            bool bsrDuringLate = true;
+            bool cqiAfterPusch = false;
+
+            {
+                EmtcPhyLoopbackRig rig(dm.second, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(20, 16, 0);
+                ulGrant.ceMode = EmtcCeMode::CE_MODE_B;
+                Simulator::Schedule(MilliSeconds(16), [phy = rig.uePhy, ulGrant]() {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                    phy->SendUlData(ulGrant, burst);
+                });
+
+                Simulator::Schedule(MilliSeconds(22), [&]() {
+                    bsrDuringEarly =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(28) + MicroSeconds(500), [&]() {
+                    cqiDuringMid =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 4, EmtcCeMode::CE_MODE_B);
+                });
+                Simulator::Schedule(MilliSeconds(34), [&]() {
+                    bsrDuringLate =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 8, EmtcCeMode::CE_MODE_B);
+                });
+                Simulator::Schedule(MilliSeconds(36) + MicroSeconds(500), [&]() {
+                    cqiAfterPusch =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(42));
+                Simulator::Run();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringEarly,
+                                  false,
+                                  "2a[" << dm.first << "]: 1-rep BSR during active PUSCH must defer");
+            NS_TEST_EXPECT_MSG_EQ(cqiDuringMid,
+                                  false,
+                                  "2a[" << dm.first << "]: 4-rep CQI during active PUSCH must defer");
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringLate,
+                                  false,
+                                  "2a[" << dm.first << "]: 8-rep BSR near PUSCH end must defer");
+            NS_TEST_EXPECT_MSG_EQ(cqiAfterPusch,
+                                  true,
+                                  "2a[" << dm.first << "]: CQI after PUSCH end must succeed");
+            NS_TEST_EXPECT_MSG_EQ(sum.puschCount,
+                                  16u,
+                                  "2a[" << dm.first << "]: All 16 UL PUSCH subframes transmitted");
+            NS_TEST_EXPECT_MSG_EQ(sum.pucchCount,
+                                  1u,
+                                  "2a[" << dm.first << "]: Only post-PUSCH UL_PUCCH transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                sum.maxConcurrent,
+                1u,
+                "2a[" << dm.first << "]: Single-carrier UL exclusion (no PUSCH+PUCCH overlap)");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                sum.peakTxPowerDbm,
+                kMaxClass3PowerDbm + 1e-3,
+                "2a[" << dm.first << "]: Peak UE UL TX power must stay <= 23 dBm (never 26 dBm)");
+        }
+
+        // 2b. Scheduled future UL PUSCH [15, 23) queued at t=10 ms:
+        //     4-rep PUCCH [12, 16) overlaps scheduled PUSCH -> reject;
+        //     1-rep PUCCH [12, 13) finishes before t=15 ms -> allow.
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool overlappingFuturePucch = true;
+            bool nonOverlappingBeforePusch = false;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(15, 8, 0);
+                ulGrant.ceMode = EmtcCeMode::CE_MODE_B;
+                Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ulGrant]() {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                    phy->SendUlData(ulGrant, burst);
+                });
+
+                Simulator::Schedule(MilliSeconds(12), [&]() {
+                    overlappingFuturePucch =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 4, EmtcCeMode::CE_MODE_B);
+                    nonOverlappingBeforePusch =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(28));
+                Simulator::Run();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(
+                overlappingFuturePucch,
+                false,
+                "2b: 4-rep PUCCH [12,16) overlapping future scheduled PUSCH [15,23) must defer");
+            NS_TEST_EXPECT_MSG_EQ(
+                nonOverlappingBeforePusch,
+                true,
+                "2b: 1-rep PUCCH [12,13) strictly before future scheduled PUSCH [15,23) must pass");
+            NS_TEST_EXPECT_MSG_EQ(sum.puschCount, 8u, "2b: All 8 PUSCH subframes transmitted");
+            NS_TEST_EXPECT_MSG_EQ(sum.pucchCount, 1u, "2b: Exactly 1 non-overlapping PUCCH sent");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent,
+                                  1u,
+                                  "2b: Zero simultaneous UL PUSCH/PUCCH overlap");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        "2b: Peak UE UL TX power <= 23 dBm");
+        }
+
+        // 2c. Active 16-rep UL PRACH [10, 26) in BOTH HD-FDD and FD-FDD:
+        //     block unscheduled PUCCH during [10, 26) and allow once PRACH completes.
+        for (const auto& dm : duplexModes)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool bsrDuringPrach = true;
+            bool cqiNearPrachEnd = true;
+            bool bsrAfterPrach = false;
+
+            {
+                EmtcPhyLoopbackRig rig(dm.second, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy]() {
+                    phy->SendPrachPreamble(MakePrach(1, 10, 16, EmtcCeLevel::CE_LEVEL_2), 0);
+                });
+                Simulator::Schedule(MilliSeconds(12), [&]() {
+                    bsrDuringPrach =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(24), [&]() {
+                    cqiNearPrachEnd =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 4, EmtcCeMode::CE_MODE_B);
+                });
+                Simulator::Schedule(MilliSeconds(26) + MicroSeconds(500), [&]() {
+                    bsrAfterPrach =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(32));
+                Simulator::Run();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(bsrDuringPrach,
+                                  false,
+                                  "2c[" << dm.first << "]: BSR during active PRACH must defer");
+            NS_TEST_EXPECT_MSG_EQ(cqiNearPrachEnd,
+                                  false,
+                                  "2c[" << dm.first << "]: 4-rep CQI near PRACH end must defer");
+            NS_TEST_EXPECT_MSG_EQ(bsrAfterPrach,
+                                  true,
+                                  "2c[" << dm.first << "]: BSR after PRACH end must succeed");
+            NS_TEST_EXPECT_MSG_EQ(sum.prachCount,
+                                  16u,
+                                  "2c[" << dm.first << "]: All 16 PRACH subframes transmitted");
+            NS_TEST_EXPECT_MSG_EQ(sum.pucchCount,
+                                  1u,
+                                  "2c[" << dm.first << "]: Only post-PRACH PUCCH transmitted");
+            NS_TEST_EXPECT_MSG_EQ(
+                sum.maxConcurrent,
+                1u,
+                "2c[" << dm.first << "]: Single-carrier UL exclusion (no PRACH+PUCCH overlap)");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        "2c[" << dm.first << "]: Peak UE UL TX power <= 23 dBm");
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Verify 4-rep and 8-rep CE Mode B unscheduled PUCCH triggered near the
+     *        end of an active UL PUSCH [20, 28) is suppressed and therefore cannot extend
+     *        m_txBusyUntil past scheduler-reserved uePuschEnd into the immediately following
+     *        scheduler-valid HD-FDD DL MPDCCH [29, 33) and DL PDSCH [35, 43).
+     */
+    void VerifyPuschEndPucchDoesNotOverrunIntoNextSchedulerValidDl()
+    {
+        struct OverrunCase
+        {
+            const char* label;
+            uint64_t triggerMs;
+            uint16_t pucchReps;
+            bool useCqi;
+        };
+
+        const std::array<OverrunCase, 2> cases = {{
+            {"3a-4repCqi", 26, 4, true},
+            {"3b-8repBsr", 27, 8, false},
+        }};
+
+        for (const auto& tc : cases)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool ctrlNearEnd = true;
+            uint32_t mpdcchDecoded = 0;
+            uint32_t pdschDecoded = 0;
+            uint64_t hdDrops = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                rig.uePhy->SetDlCtrlRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        Ptr<EmtcControlMessage> msg,
+                        double /*rsrp*/,
+                        double /*sinr*/) {
+                        if (cnt && msg &&
+                            msg->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &mpdcchDecoded));
+                rig.uePhy->SetDlDataRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt,
+                        uint8_t /*harqId*/,
+                        bool ok,
+                        Ptr<PacketBurst> /*burst*/,
+                        double /*sinr*/,
+                        double /*bler*/,
+                        uint16_t /*reps*/) {
+                        if (cnt && ok)
+                        {
+                            ++(*cnt);
+                        }
+                    },
+                    &pdschDecoded));
+
+                // UL PUSCH occupies [20, 28) (uePuschEnd = 27); 1 ms HD-FDD UL->DL guard [28, 29);
+                // next scheduler-valid DL MPDCCH starts at sf=29 [29, 33) -> DL PDSCH [35, 43).
+                EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(20, 8, 0);
+                ulGrant.ceMode = EmtcCeMode::CE_MODE_B;
+                Simulator::Schedule(MilliSeconds(16), [phy = rig.uePhy, ulGrant]() {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                    phy->SendUlData(ulGrant, burst);
+                });
+
+                Simulator::Schedule(MilliSeconds(tc.triggerMs), [&]() {
+                    Ptr<EmtcControlMessage> msg =
+                        tc.useCqi ? Ptr<EmtcControlMessage>(MakeCqi(kRnti))
+                                  : Ptr<EmtcControlMessage>(MakeBsr(kRnti));
+                    ctrlNearEnd =
+                        rig.uePhy->SendUlControl(msg, 0, tc.pucchReps, EmtcCeMode::CE_MODE_B);
+                });
+
+                ScheduleAuthorizedDlPair(rig, 29, 4, 35, 8, 0, EmtcCeMode::CE_MODE_B, true);
+
+                Simulator::Stop(MilliSeconds(48));
+                Simulator::Run();
+                hdDrops = rig.uePhy->GetHdFddConflictDropCount();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(
+                ctrlNearEnd,
+                false,
+                tc.label << ": CE Mode B unscheduled PUCCH near PUSCH [20,28) end must defer");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent,
+                                  1u,
+                                  tc.label << ": Zero PUSCH+PUCCH overlap near PUSCH end");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        tc.label << ": Peak UE UL TX power <= 23 dBm");
+            NS_TEST_EXPECT_MSG_EQ(
+                hdDrops,
+                0u,
+                tc.label
+                    << ": Zero HD-FDD conflict drops on scheduler-valid DL after uePuschEnd");
+            NS_TEST_EXPECT_MSG_EQ(
+                mpdcchDecoded,
+                1u,
+                tc.label << ": Scheduler-valid DL MPDCCH [29,33) must decode without overrun");
+            NS_TEST_EXPECT_MSG_EQ(pdschDecoded,
+                                  1u,
+                                  tc.label << ": Following DL PDSCH [35,43) must decode cleanly");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Verify Rel-17 NTN >256 ms segmented UL PUSCH busy window accounts for
+     *        re-sync gap duration (blocking segment 2 past T + reps) and verify SetRnti(0)
+     *        cancellation trims pending PUSCH/PRACH busy windows so BSR/CQI does not deadlock.
+     */
+    void VerifyNtnSegmentedPuschAndCancelCleanup()
+    {
+        // 4a. GEO NTN 280-rep UL PUSCH with maxUlContTxDurationMs=256 and ulResyncGapMs=8:
+        //     total span is 288 ms (segment 1: 256 ms, gap: 8 ms, segment 2: 24 ms).
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool sentOk = false;
+            bool bsrSeg1 = true;
+            bool cqiSeg2PastReps = true;
+            bool bsrAfterSeg2 = false;
+            uint64_t resyncGaps = 0;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1), true);
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                // GEO regenerative zenith one-way delay ~119.37 ms; dataStartAbsSf=145 gives
+                // causal txStartTime ~25.63 ms, T + 280 = ~305.63 ms, T + 288 = ~313.63 ms.
+                EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(145, 280, 0);
+                ulGrant.ceMode = EmtcCeMode::CE_MODE_B;
+                Simulator::Schedule(MilliSeconds(20), [&]() {
+                    auto burst = CreateObject<PacketBurst>();
+                    burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                    sentOk = rig.uePhy->SendUlData(ulGrant, burst);
+                });
+
+                Simulator::Schedule(MilliSeconds(100), [&]() {
+                    bsrSeg1 =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(308), [&]() {
+                    cqiSeg2PastReps =
+                        rig.uePhy->SendUlControl(MakeCqi(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+                Simulator::Schedule(MilliSeconds(315), [&]() {
+                    bsrAfterSeg2 =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(325));
+                Simulator::Run();
+                resyncGaps = rig.uePhy->GetUlResyncGapCount();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(sentOk, true, "4a: 280-rep GEO NTN PUSCH scheduled causally");
+            NS_TEST_EXPECT_MSG_EQ(resyncGaps, 1u, "4a: Exactly 1 Rel-17 256 ms re-sync gap inserted");
+            NS_TEST_EXPECT_MSG_EQ(bsrSeg1,
+                                  false,
+                                  "4a: Unscheduled BSR during PUSCH segment 1 must defer");
+            NS_TEST_EXPECT_MSG_EQ(
+                cqiSeg2PastReps,
+                false,
+                "4a: Unscheduled CQI during segment 2 past T+reps (in gap-extended span) must defer");
+            NS_TEST_EXPECT_MSG_EQ(bsrAfterSeg2,
+                                  true,
+                                  "4a: Unscheduled BSR after segmented PUSCH end must succeed");
+            NS_TEST_EXPECT_MSG_EQ(sum.puschCount, 280u, "4a: All 280 PUSCH subframes transmitted");
+            NS_TEST_EXPECT_MSG_EQ(sum.pucchCount, 1u, "4a: Only post-PUSCH PUCCH transmitted");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent,
+                                  1u,
+                                  "4a: Zero simultaneous UL overlap on segmented NTN PUSCH");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        "4a: Peak UE UL TX power <= 23 dBm");
+        }
+
+        // 4b. Cancelling active 32-rep PUSCH and 32-rep PRACH via SetRnti(0) trims busy windows so
+        //     subsequent unscheduled BSR is not deadlocked for the cancelled duration.
+        for (int mode = 0; mode < 2; ++mode)
+        {
+            const char* label = (mode == 0) ? "4b-PUSCH" : "4b-PRACH";
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool bsrAfterCancel = false;
+
+            {
+                EmtcPhyLoopbackRig rig(EmtcDuplexMode::HD_FDD, MilliSeconds(1));
+                UlTxTraceGuard ulTrace(rig.ulCh, &ulWindows);
+
+                if (mode == 0)
+                {
+                    EmtcSchedulingGrant ulGrant = rig.MakeUlGrant(10, 32, 0);
+                    ulGrant.ceMode = EmtcCeMode::CE_MODE_B;
+                    Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy, ulGrant]() {
+                        auto burst = CreateObject<PacketBurst>();
+                        burst->AddPacket(Create<Packet>(ulGrant.tbsBytes));
+                        phy->SendUlData(ulGrant, burst);
+                    });
+                }
+                else
+                {
+                    Simulator::Schedule(MilliSeconds(10), [phy = rig.uePhy]() {
+                        phy->SendPrachPreamble(MakePrach(1, 10, 32, EmtcCeLevel::CE_LEVEL_3), 0);
+                    });
+                }
+
+                Simulator::Schedule(MilliSeconds(12) + MicroSeconds(500), [&]() {
+                    rig.uePhy->SetRnti(0);
+                    rig.uePhy->SetRnti(kRnti);
+                });
+                Simulator::Schedule(MilliSeconds(15), [&]() {
+                    bsrAfterCancel =
+                        rig.uePhy->SendUlControl(MakeBsr(kRnti), 0, 1, EmtcCeMode::CE_MODE_A);
+                });
+
+                Simulator::Stop(MilliSeconds(20));
+                Simulator::Run();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(
+                bsrAfterCancel,
+                true,
+                label << ": Unscheduled BSR must succeed promptly after SetRnti(0) cancels UL TX");
+            NS_TEST_EXPECT_MSG_EQ(sum.pucchCount,
+                                  1u,
+                                  label << ": Post-cancel UL_PUCCH BSR transmitted on air");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent, 1u, label << ": Zero UL overlap");
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: End-to-end HD-FDD MAC+PHY+Scheduler verification in both TN (CE Mode A
+     *        and CE Mode B via 4-step RACH) and NTN LEO-600 Transparent (d ~ 5 ms):
+     *        RACH-phase-aligned SendPeriodicBsrAndCqi firing at exact S + d AND
+     *        NotifyUlDataQueued firing mid rep-0 [S + d, S + 1 + d) must defer without causing
+     *        self-inflicted HD-FDD conflict drops or TB loss (maxHarqRetx = 0).
+     */
+    void VerifyE2eRachPhaseAlignedPeriodicAndTriggeredBsrOverAuthorizedDlPdsch()
+    {
+        // 5a. TN HD-FDD CE Mode A (1-rep PDSCH) and CE Mode B (4-rep PDSCH, 4-rep PUCCH)
+        //     with ConstantSpeedPropagationDelayModel.
+        struct TnE2eCase
+        {
+            const char* label;
+            EmtcCeLevel ceLevel;
+            uint16_t fixedReps;
+            uint64_t mpdcchOffset; ///< pdschStart - mpdcchStart = mpdcchReps + 1
+            int64_t seed;
+        };
+
+        const std::array<TnE2eCase, 2> tnCases = {{
+            {"5a-ModeA", EmtcCeLevel::CE_LEVEL_0, 1, 2, 9500},
+            {"5a-ModeB", EmtcCeLevel::CE_LEVEL_2, 4, 3, 9550},
+        }};
+
+        for (const auto& tc : tnCases)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool rachSucceeded = false;
+            uint32_t dlRxCount = 0;
+            uint32_t ulRxCount = 0;
+            uint64_t hdDrops = 0;
+
+            {
+                struct TnCellGuard
+                {
+                    NodeContainer enbNodes;
+                    NodeContainer ueNodes;
+                    NetDeviceContainer enbDevs;
+                    NetDeviceContainer ueDevs;
+                    Ptr<MultiModelSpectrumChannel> dlCh;
+                    Ptr<MultiModelSpectrumChannel> ulCh;
+                    Ptr<EmtcHelper> helper;
+                    Callback<void, uint64_t, bool, uint16_t, uint8_t, uint32_t, double> rachCb;
+                    Callback<void, Ptr<SpectrumSignalParameters>> ulTxCb;
+
+                    ~TnCellGuard()
+                    {
+                        if (ueDevs.GetN() > 0 && !rachCb.IsNull())
+                        {
+                            auto ue = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                            if (ue && ue->GetRrc())
+                            {
+                                ue->GetRrc()->TraceDisconnectWithoutContext("RachComplete", rachCb);
+                            }
+                        }
+                        if (ulCh && !ulTxCb.IsNull())
+                        {
+                            ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTxCb);
+                        }
+                        for (uint32_t i = 0; i < enbDevs.GetN(); ++i)
+                        {
+                            enbDevs.Get(i)->Dispose();
+                        }
+                        for (uint32_t i = 0; i < ueDevs.GetN(); ++i)
+                        {
+                            ueDevs.Get(i)->Dispose();
+                        }
+                        if (dlCh)
+                        {
+                            dlCh->Dispose();
+                            dlCh = nullptr;
+                        }
+                        if (ulCh)
+                        {
+                            ulCh->Dispose();
+                            ulCh = nullptr;
+                        }
+                        helper = nullptr;
+                        enbDevs = NetDeviceContainer();
+                        ueDevs = NetDeviceContainer();
+                        enbNodes = NodeContainer();
+                        ueNodes = NodeContainer();
+                        Simulator::Destroy();
+                    }
+                } cell;
+
+                cell.enbNodes.Create(1);
+                cell.ueNodes.Create(1);
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(300.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(cell.enbNodes);
+                mob.Install(cell.ueNodes);
+
+                Ptr<MobilityModel> enbMob = cell.enbNodes.Get(0)->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = cell.ueNodes.Get(0)->GetObject<MobilityModel>();
+
+                auto delayModel = CreateObject<ConstantSpeedPropagationDelayModel>();
+                const Time propDelay = delayModel->GetDelay(enbMob, ueMob);
+
+                cell.dlCh = CreateObject<MultiModelSpectrumChannel>();
+                auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(95.0);
+                dlLoss->SetLoss(enbMob, ueMob, 95.0, true);
+                cell.dlCh->AddPropagationLossModel(dlLoss);
+                cell.dlCh->SetPropagationDelayModel(delayModel);
+
+                cell.ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(95.0);
+                ulLoss->SetLoss(enbMob, ueMob, 95.0, true);
+                cell.ulCh->AddPropagationLossModel(ulLoss);
+                cell.ulCh->SetPropagationDelayModel(
+                    CreateObject<ConstantSpeedPropagationDelayModel>());
+
+                cell.ulTxCb = MakeBoundCallback(
+                    &EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase::OnUlTx,
+                    &ulWindows);
+                cell.ulCh->TraceConnectWithoutContext("TxSigParams", cell.ulTxCb);
+
+                cell.helper = CreateObject<EmtcHelper>();
+                cell.helper->SetCarrierConfiguration(EmtcPhyLoopbackRig::kDlFreqHz,
+                                                     EmtcPhyLoopbackRig::kUlFreqHz,
+                                                     EmtcPhyLoopbackRig::kSystemPrbs);
+                cell.helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                cell.helper->SetChannels(cell.dlCh, cell.ulCh);
+                cell.helper->SetEnbAntennaGainDbi(0.0);
+                cell.helper->SetUeAntennaGainDbi(0.0);
+                cell.helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+                // maxHarqRetx = 0 ensures any self-inflicted HD-FDD PDSCH drop causes TB loss.
+                cell.helper->SetHarqConfiguration(8, 0, true);
+
+                cell.enbDevs = cell.helper->InstallEnbDevice(cell.enbNodes);
+                cell.ueDevs = cell.helper->InstallUeDevice(cell.ueNodes);
+                cell.helper->AssignStreams(cell.enbDevs, tc.seed);
+                cell.helper->AssignStreams(cell.ueDevs, tc.seed + 25);
+
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(cell.enbDevs.Get(0));
+                auto ueDev = DynamicCast<EmtcUeNetDevice>(cell.ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(40)));
+
+                ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                cell.rachCb = MakeBoundCallback(
+                    +[](bool* okOut,
+                        Ptr<EmtcEnbNetDevice> enb,
+                        Ptr<EmtcUeNetDevice> ue,
+                        Time dlDelay,
+                        uint16_t reps,
+                        uint64_t mpdcchOffset,
+                        uint64_t /*imsi*/,
+                        bool success,
+                        uint16_t rnti,
+                        uint8_t /*ceLevel*/,
+                        uint32_t /*attempts*/,
+                        double /*delayMs*/) {
+                        if (!success || rnti == 0)
+                        {
+                            return;
+                        }
+                        *okOut = true;
+                        enb->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{0}, reps);
+
+                        const Time now = Simulator::Now();
+                        const uint64_t connSf =
+                            static_cast<uint64_t>(std::llround((now - dlDelay).GetSeconds() * 1e3));
+
+                        // Packet #1: PDSCH starts at S1 = connSf + 40, arriving at exact
+                        // S1 + d = now + 40 ms when SendPeriodicBsrAndCqi fires.
+                        const uint64_t s1 = connSf + 40;
+                        const Time enq1 = MilliSeconds(s1 - mpdcchOffset) - MicroSeconds(500);
+                        Simulator::Schedule(enq1 - now, [enb, rnti]() {
+                            enb->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(8));
+                        });
+
+                        // Packet #2: PDSCH starts at S2 = connSf + 95; trigger NotifyUlDataQueued
+                        // mid rep-0 at S2 + 0.5 ms + d while rep-0 EndRx has not yet fired.
+                        const uint64_t s2 = connSf + 95;
+                        const Time enq2 = MilliSeconds(s2 - mpdcchOffset) - MicroSeconds(500);
+                        const Time ulTrig = MilliSeconds(s2) + dlDelay + MicroSeconds(500);
+                        Simulator::Schedule(enq2 - now, [enb, rnti]() {
+                            enb->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(8));
+                        });
+                        Simulator::Schedule(ulTrig - now, [ue]() {
+                            ue->GetRrc()->SendUlData(Create<Packet>(8));
+                        });
+                    },
+                    &rachSucceeded,
+                    enbDev,
+                    ueDev,
+                    propDelay,
+                    tc.fixedReps,
+                    tc.mpdcchOffset);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RachComplete", cell.rachCb);
+
+                cell.helper->AttachViaRach(cell.ueDevs,
+                                           enbDev,
+                                           MilliSeconds(20),
+                                           Seconds(0.0),
+                                           tc.ceLevel);
+
+                Simulator::Stop(MilliSeconds(400));
+                Simulator::Run();
+                hdDrops = ueDev->GetPhy()->GetHdFddConflictDropCount();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(rachSucceeded, true, tc.label << ": 4-step RACH must succeed");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  tc.label << ": Zero HD-FDD conflict drops on RACH-aligned "
+                                              "periodic BSR/CQI and mid-rep-0 NotifyUlDataQueued");
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount,
+                                  2u,
+                                  tc.label << ": Both DL TBs must decode on first attempt "
+                                              "(maxHarqRetx=0)");
+            NS_TEST_EXPECT_MSG_EQ(ulRxCount,
+                                  1u,
+                                  tc.label << ": Triggered UL packet must subsequently deliver");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent,
+                                  1u,
+                                  tc.label << ": Zero simultaneous UL overlaps");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        tc.label << ": Peak UE UL TX power <= 23 dBm");
+        }
+
+        // 5b. NTN LEO-600 Transparent HD-FDD (d ~ 5.0 ms service + feeder delay, maxHarqRetx = 0):
+        //     verifies m_authorizedDlGrants protection converts eNB subframe S to UE-local S + d.
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            bool rachSucceeded = false;
+            Time observedOneWayDelay = Seconds(0.0);
+            uint32_t dlRxCount = 0;
+            uint32_t ulRxCount = 0;
+            uint64_t hdDrops = 0;
+
+            {
+                struct NtnCellGuard
+                {
+                    NodeContainer satNodes;
+                    NodeContainer ueNodes;
+                    NetDeviceContainer satDevs;
+                    NetDeviceContainer ueDevs;
+                    Ptr<MultiModelSpectrumChannel> dlCh;
+                    Ptr<MultiModelSpectrumChannel> ulCh;
+                    Ptr<EmtcHelper> helper;
+                    Ptr<EmtcNtnHelper> ntnHelper;
+                    Ptr<EmtcNtnModel> ntnModel;
+                    Callback<void, uint64_t, bool, uint16_t, uint8_t, uint32_t, double> rachCb;
+                    Callback<void, Ptr<SpectrumSignalParameters>> ulTxCb;
+
+                    ~NtnCellGuard()
+                    {
+                        if (ueDevs.GetN() > 0 && !rachCb.IsNull())
+                        {
+                            auto ue = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                            if (ue && ue->GetRrc())
+                            {
+                                ue->GetRrc()->TraceDisconnectWithoutContext("RachComplete", rachCb);
+                            }
+                        }
+                        if (ulCh && !ulTxCb.IsNull())
+                        {
+                            ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTxCb);
+                        }
+                        for (uint32_t i = 0; i < satDevs.GetN(); ++i)
+                        {
+                            satDevs.Get(i)->Dispose();
+                        }
+                        for (uint32_t i = 0; i < ueDevs.GetN(); ++i)
+                        {
+                            ueDevs.Get(i)->Dispose();
+                        }
+                        if (dlCh)
+                        {
+                            dlCh->Dispose();
+                            dlCh = nullptr;
+                        }
+                        if (ulCh)
+                        {
+                            ulCh->Dispose();
+                            ulCh = nullptr;
+                        }
+                        ntnModel = nullptr;
+                        ntnHelper = nullptr;
+                        helper = nullptr;
+                        satDevs = NetDeviceContainer();
+                        ueDevs = NetDeviceContainer();
+                        satNodes = NodeContainer();
+                        ueNodes = NodeContainer();
+                        Simulator::Destroy();
+                    }
+                } cell;
+
+                cell.satNodes.Create(1);
+                cell.ueNodes.Create(1);
+
+                EmtcNtnHelper::InstallLeoSatelliteMobility(cell.satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(cell.ueNodes, 0.0, 0.0, 0.0);
+
+                cell.helper = CreateObject<EmtcHelper>();
+                cell.helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                cell.helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+
+                cell.ntnHelper = CreateObject<EmtcNtnHelper>();
+                cell.ntnModel = cell.ntnHelper->ConfigureNtnSystem(cell.helper,
+                                                                   EmtcNtnScenario::NTN_RURAL,
+                                                                   EmtcNtnOrbitType::LEO_600,
+                                                                   EmtcNtnPayloadType::TRANSPARENT,
+                                                                   2.0e9,
+                                                                   1.98e9,
+                                                                   25,
+                                                                   false);
+                cell.ntnModel->SetPreCompensationEnabled(true);
+                cell.ntnModel->SetAttribute("GnssPositionErrorStdMeters", DoubleValue(0.0));
+                cell.ntnModel->SetAttribute("GnssVelocityErrorStdMps", DoubleValue(0.0));
+                cell.ntnModel->SetAttribute("OscillatorAccuracyPpm", DoubleValue(0.0));
+                cell.ntnModel->AssignStreams(9600);
+
+                // Replace stochastic LOS/NLOS loss with deterministic LOS pathloss while keeping
+                // real speed-of-light service link delay + 3 ms transparent feeder delay (d ~ 5 ms).
+                Ptr<MobilityModel> satMob = cell.satNodes.Get(0)->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = cell.ueNodes.Get(0)->GetObject<MobilityModel>();
+                cell.dlCh = CreateObject<MultiModelSpectrumChannel>();
+                auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(130.0);
+                dlLoss->SetLoss(satMob, ueMob, 130.0, true);
+                cell.dlCh->AddPropagationLossModel(dlLoss);
+                cell.dlCh->SetPropagationDelayModel(
+                    CreateObject<ConstantSpeedPropagationDelayModel>());
+
+                cell.ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(130.0);
+                ulLoss->SetLoss(satMob, ueMob, 130.0, true);
+                cell.ulCh->AddPropagationLossModel(ulLoss);
+                cell.ulCh->SetPropagationDelayModel(
+                    CreateObject<ConstantSpeedPropagationDelayModel>());
+
+                cell.helper->SetChannels(cell.dlCh, cell.ulCh);
+                cell.helper->SetHarqConfiguration(8, 0, true);
+
+                cell.satDevs = cell.helper->InstallEnbDevice(cell.satNodes);
+                cell.ueDevs = cell.helper->InstallUeDevice(cell.ueNodes);
+                cell.helper->AssignStreams(cell.satDevs, 9620);
+                cell.helper->AssignStreams(cell.ueDevs, 9640);
+
+                auto satDev = DynamicCast<EmtcEnbNetDevice>(cell.satDevs.Get(0));
+                auto ueDev = DynamicCast<EmtcUeNetDevice>(cell.ueDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(50)));
+
+                cell.ulTxCb = MakeBoundCallback(
+                    &EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase::OnUlTx,
+                    &ulWindows);
+                cell.ulCh->TraceConnectWithoutContext("TxSigParams", cell.ulTxCb);
+
+                ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                satDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                cell.rachCb = MakeBoundCallback(
+                    +[](bool* okOut,
+                        Time* delayOut,
+                        Ptr<EmtcEnbNetDevice> sat,
+                        Ptr<EmtcUeNetDevice> ue,
+                        uint64_t /*imsi*/,
+                        bool success,
+                        uint16_t rnti,
+                        uint8_t /*ceLevel*/,
+                        uint32_t /*attempts*/,
+                        double /*delayMs*/) {
+                        if (!success || rnti == 0)
+                        {
+                            return;
+                        }
+                        *okOut = true;
+                        sat->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{0}, uint16_t{1});
+
+                        const Time now = Simulator::Now();
+                        const Time oneWay = ue->GetPhy()->GetCurrentNtnLinkState().totalOneWayDelay;
+                        *delayOut = oneWay;
+                        const uint64_t connSf =
+                            static_cast<uint64_t>(std::llround((now - oneWay).GetSeconds() * 1e3));
+
+                        // Packet #1: PDSCH at eNB sf S1 = connSf + 50 -> UE arrival at exact
+                        // S1 + d = now + 50 ms when SendPeriodicBsrAndCqi fires.
+                        const uint64_t s1 = connSf + 50;
+                        const Time enq1 = MilliSeconds(s1 - 2) - MicroSeconds(500);
+                        Simulator::Schedule(enq1 - now, [sat, rnti]() {
+                            sat->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(8));
+                        });
+
+                        // Packet #2: PDSCH at eNB sf S2 = connSf + 120 -> NotifyUlDataQueued
+                        // mid rep-0 at S2 + d + 0.5 ms.
+                        const uint64_t s2 = connSf + 120;
+                        const Time enq2 = MilliSeconds(s2 - 2) - MicroSeconds(500);
+                        const Time ulTrig = MilliSeconds(s2) + oneWay + MicroSeconds(500);
+                        Simulator::Schedule(enq2 - now, [sat, rnti]() {
+                            sat->GetRrc()->SendDlDataToRnti(rnti, Create<Packet>(8));
+                        });
+                        Simulator::Schedule(ulTrig - now, [ue]() {
+                            ue->GetRrc()->SendUlData(Create<Packet>(8));
+                        });
+                    },
+                    &rachSucceeded,
+                    &observedOneWayDelay,
+                    satDev,
+                    ueDev);
+                ueDev->GetRrc()->TraceConnectWithoutContext("RachComplete", cell.rachCb);
+
+                // Start RACH after initial t=0 SIB31 arrives at UE (~6 ms).
+                cell.helper->AttachViaRach(cell.ueDevs,
+                                           satDev,
+                                           MilliSeconds(20),
+                                           Seconds(0.0),
+                                           EmtcCeLevel::CE_LEVEL_0);
+
+                Simulator::Stop(MilliSeconds(450));
+                Simulator::Run();
+                hdDrops = ueDev->GetPhy()->GetHdFddConflictDropCount();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_EQ(rachSucceeded, true, "5b-NTN: LEO-600 4-step RACH must succeed");
+            NS_TEST_EXPECT_MSG_GT(observedOneWayDelay,
+                                  MilliSeconds(4),
+                                  "5b-NTN: Transparent LEO-600 one-way delay d must exceed 4 ms");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "5b-NTN: Zero HD-FDD conflict drops at UE-local S + d");
+            NS_TEST_EXPECT_MSG_EQ(dlRxCount,
+                                  2u,
+                                  "5b-NTN: Both DL TBs must decode on first attempt (maxHarqRetx=0)");
+            NS_TEST_EXPECT_MSG_EQ(ulRxCount,
+                                  1u,
+                                  "5b-NTN: Triggered UL packet must subsequently deliver");
+            NS_TEST_EXPECT_MSG_EQ(sum.maxConcurrent,
+                                  1u,
+                                  "5b-NTN: Zero simultaneous UL overlaps");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(sum.peakTxPowerDbm,
+                                        kMaxClass3PowerDbm + 1e-3,
+                                        "5b-NTN: Peak UE UL TX power <= 23 dBm");
+        }
+    }
+
+    /**
+     * @brief Sub-test 6: End-to-end HD-FDD CE Mode B cell (both CE2 4-rep and CE3 8-rep PUCCH)
+     *        with an active 32-rep UL PUSCH during which SendPeriodicBsrAndCqi and
+     *        NotifyUlDataQueued (near PUSCH end) both fire, immediately followed by a
+     *        scheduler-valid DL MPDCCH/PDSCH at uePuschEnd + 2 (maxHarqRetx = 0).
+     */
+    void VerifyE2eActiveModeBPuschZeroUlOverlapAndNoDlClobber()
+    {
+        struct ModeBE2eCase
+        {
+            const char* label;
+            EmtcCeLevel ceLevel;
+            int64_t seed;
+        };
+
+        const std::array<ModeBE2eCase, 2> cases = {{
+            {"6a-CE2-4repPucch", EmtcCeLevel::CE_LEVEL_2, 9700},
+            {"6b-CE3-8repPucch", EmtcCeLevel::CE_LEVEL_3, 9750},
+        }};
+
+        for (const auto& tc : cases)
+        {
+            std::vector<CapturedUlTxWindow> ulWindows;
+            uint32_t ulGrantsObserved = 0;
+            uint32_t dlGrantsObserved = 0;
+            uint64_t firstPuschEndSf = 0;
+            uint64_t firstDlMpdcchSf = 0;
+            uint32_t dlRxCount = 0;
+            uint32_t ulRxCount = 0;
+            uint64_t hdDrops = 0;
+
+            {
+                struct ModeBCellGuard
+                {
+                    NodeContainer enbNodes;
+                    NodeContainer ueNodes;
+                    NetDeviceContainer enbDevs;
+                    NetDeviceContainer ueDevs;
+                    Ptr<MultiModelSpectrumChannel> dlCh;
+                    Ptr<MultiModelSpectrumChannel> ulCh;
+                    Ptr<EmtcHelper> helper;
+                    Callback<void, uint64_t, uint16_t, bool, uint8_t, uint16_t, uint16_t, uint8_t>
+                        schedCb;
+                    Callback<void, Ptr<SpectrumSignalParameters>> ulTxCb;
+
+                    ~ModeBCellGuard()
+                    {
+                        if (enbDevs.GetN() > 0 && !schedCb.IsNull())
+                        {
+                            auto enb = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+                            if (enb && enb->GetMac())
+                            {
+                                enb->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                            }
+                        }
+                        if (ulCh && !ulTxCb.IsNull())
+                        {
+                            ulCh->TraceDisconnectWithoutContext("TxSigParams", ulTxCb);
+                        }
+                        for (uint32_t i = 0; i < enbDevs.GetN(); ++i)
+                        {
+                            enbDevs.Get(i)->Dispose();
+                        }
+                        for (uint32_t i = 0; i < ueDevs.GetN(); ++i)
+                        {
+                            ueDevs.Get(i)->Dispose();
+                        }
+                        if (dlCh)
+                        {
+                            dlCh->Dispose();
+                            dlCh = nullptr;
+                        }
+                        if (ulCh)
+                        {
+                            ulCh->Dispose();
+                            ulCh = nullptr;
+                        }
+                        helper = nullptr;
+                        enbDevs = NetDeviceContainer();
+                        ueDevs = NetDeviceContainer();
+                        enbNodes = NodeContainer();
+                        ueNodes = NodeContainer();
+                        Simulator::Destroy();
+                    }
+                } cell;
+
+                cell.enbNodes.Create(1);
+                cell.ueNodes.Create(1);
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(cell.enbNodes);
+                mob.Install(cell.ueNodes);
+
+                Ptr<MobilityModel> enbMob = cell.enbNodes.Get(0)->GetObject<MobilityModel>();
+                Ptr<MobilityModel> ueMob = cell.ueNodes.Get(0)->GetObject<MobilityModel>();
+
+                cell.dlCh = CreateObject<MultiModelSpectrumChannel>();
+                auto dlLoss = CreateObject<MatrixPropagationLossModel>();
+                dlLoss->SetDefaultLoss(100.0);
+                dlLoss->SetLoss(enbMob, ueMob, 100.0, true);
+                cell.dlCh->AddPropagationLossModel(dlLoss);
+
+                cell.ulCh = CreateObject<MultiModelSpectrumChannel>();
+                auto ulLoss = CreateObject<MatrixPropagationLossModel>();
+                ulLoss->SetDefaultLoss(100.0);
+                ulLoss->SetLoss(enbMob, ueMob, 100.0, true);
+                cell.ulCh->AddPropagationLossModel(ulLoss);
+
+                cell.ulTxCb = MakeBoundCallback(
+                    &EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase::OnUlTx,
+                    &ulWindows);
+                cell.ulCh->TraceConnectWithoutContext("TxSigParams", cell.ulTxCb);
+
+                cell.helper = CreateObject<EmtcHelper>();
+                cell.helper->SetCarrierConfiguration(EmtcPhyLoopbackRig::kDlFreqHz,
+                                                     EmtcPhyLoopbackRig::kUlFreqHz,
+                                                     EmtcPhyLoopbackRig::kSystemPrbs);
+                cell.helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                cell.helper->SetChannels(cell.dlCh, cell.ulCh);
+                cell.helper->SetEnbAntennaGainDbi(0.0);
+                cell.helper->SetUeAntennaGainDbi(0.0);
+                cell.helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+                // maxHarqRetx = 0 ensures any PUCCH overrun drop causes immediate DL TB loss.
+                cell.helper->SetHarqConfiguration(2, 0, true);
+
+                cell.enbDevs = cell.helper->InstallEnbDevice(cell.enbNodes);
+                cell.ueDevs = cell.helper->InstallUeDevice(cell.ueNodes);
+                cell.helper->AssignStreams(cell.enbDevs, tc.seed);
+                cell.helper->AssignStreams(cell.ueDevs, tc.seed + 25);
+
+                auto enbDev = DynamicCast<EmtcEnbNetDevice>(cell.enbDevs.Get(0));
+                auto ueDev = DynamicCast<EmtcUeNetDevice>(cell.ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(100.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(20)));
+
+                cell.helper->Attach(cell.ueDevs, enbDev, EmtcCeMode::CE_MODE_B, tc.ceLevel);
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                // 32-rep PUSCH/PDSCH (16-rep MPDCCH) ensures periodic BSR/CQI (20 ms) fires mid-PUSCH.
+                enbDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{0}, uint16_t{32});
+
+                ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/) { ++(*cnt); },
+                    &dlRxCount));
+                enbDev->GetRrc()->SetUlPacketRxCallback(MakeBoundCallback(
+                    +[](uint32_t* cnt, Ptr<Packet> /*pkt*/, uint16_t /*rxRnti*/) { ++(*cnt); },
+                    &ulRxCount));
+
+                cell.schedCb = MakeBoundCallback(
+                    +[](uint32_t* ulCnt,
+                        uint32_t* dlCnt,
+                        uint64_t* puschEndOut,
+                        uint64_t* dlStartOut,
+                        Ptr<EmtcEnbNetDevice> enb,
+                        Ptr<EmtcUeNetDevice> ue,
+                        uint16_t targetRnti,
+                        uint64_t absSf,
+                        uint16_t rxRnti,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t reps,
+                        uint8_t /*harqId*/) {
+                        if (rxRnti != targetRnti)
+                        {
+                            return;
+                        }
+                        if (isUl)
+                        {
+                            ++(*ulCnt);
+                            if (*ulCnt == 1u)
+                            {
+                                // mpdcchReps = reps / 2 = 16; puschStart = absSf + 15 + 4 = absSf + 19;
+                                // uePuschEnd = puschStart + reps - 1.
+                                const uint16_t mpdcchReps =
+                                    std::clamp<uint16_t>(static_cast<uint16_t>(reps / 2), 1, 64);
+                                const uint64_t puschStart = absSf + mpdcchReps - 1 + 4;
+                                const uint64_t puschEnd = puschStart + reps - 1;
+                                *puschEndOut = puschEnd;
+
+                                const Time now = Simulator::Now();
+                                // Enqueue DL packet before puschEnd so scheduler picks exact
+                                // uePuschEnd + 2 (1 ms HD-FDD UL->DL guard).
+                                const Time dlEnqTime = MilliSeconds(puschEnd - 3);
+                                Simulator::Schedule(dlEnqTime - now, [enb, targetRnti]() {
+                                    enb->GetRrc()->SendDlDataToRnti(targetRnti, Create<Packet>(8));
+                                });
+                                // Fire NotifyUlDataQueued 2 ms before PUSCH completion so an
+                                // unguarded 4-8 ms CE Mode B PUCCH would overrun uePuschEnd.
+                                const Time ul2Time = MilliSeconds(puschEnd - 1);
+                                Simulator::Schedule(ul2Time - now, [ue]() {
+                                    ue->GetRrc()->SendUlData(Create<Packet>(8));
+                                });
+                            }
+                        }
+                        else
+                        {
+                            ++(*dlCnt);
+                            if (*dlCnt == 1u)
+                            {
+                                *dlStartOut = absSf;
+                            }
+                        }
+                    },
+                    &ulGrantsObserved,
+                    &dlGrantsObserved,
+                    &firstPuschEndSf,
+                    &firstDlMpdcchSf,
+                    enbDev,
+                    ueDev,
+                    rnti);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", cell.schedCb);
+
+                Simulator::Schedule(MilliSeconds(5), [ueDev]() {
+                    ueDev->GetRrc()->SendUlData(Create<Packet>(8));
+                });
+
+                Simulator::Stop(MilliSeconds(350));
+                Simulator::Run();
+                hdDrops = ueDev->GetPhy()->GetHdFddConflictDropCount();
+            }
+
+            const UlOverlapSummary sum = AnalyzeUlWindows(ulWindows);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulGrantsObserved,
+                                        2u,
+                                        tc.label << ": Both UL packets must be scheduled");
+            NS_TEST_EXPECT_MSG_EQ(dlGrantsObserved,
+                                  1u,
+                                  tc.label << ": Immediately following DL grant must be scheduled");
+            NS_TEST_EXPECT_MSG_EQ(
+                firstDlMpdcchSf,
+                firstPuschEndSf + 2u,
+                tc.label << ": Scheduler must place DL MPDCCH right after 1 ms HD-FDD guard");
+            NS_TEST_EXPECT_MSG_EQ(
+                sum.maxConcurrent,
+                1u,
+                tc.label << ": Zero simultaneous UL PUSCH+PUCCH transmissions");
+            NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                sum.peakTxPowerDbm,
+                kMaxClass3PowerDbm + 1e-3,
+                tc.label << ": Peak UE UL TX power must stay <= 23 dBm (Power Class 3)");
+            NS_TEST_EXPECT_MSG_EQ(
+                hdDrops,
+                0u,
+                tc.label << ": Zero HD-FDD conflict drops (no PUCCH overrun past uePuschEnd)");
+            NS_TEST_EXPECT_MSG_EQ(
+                dlRxCount,
+                1u,
+                tc.label << ": Following scheduler-valid DL packet must deliver on first attempt");
+            NS_TEST_EXPECT_MSG_EQ(ulRxCount,
+                                  2u,
+                                  tc.label << ": Both UL packets must deliver cleanly");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyHdFddAuthorizedDlPdschProtectsExactStartAndMidRep0();
+        VerifyActiveAndScheduledUlPuschAndPrachBlockUnscheduledPucch();
+        VerifyPuschEndPucchDoesNotOverrunIntoNextSchedulerValidDl();
+        VerifyNtnSegmentedPuschAndCancelCleanup();
+        VerifyE2eRachPhaseAlignedPeriodicAndTriggeredBsrOverAuthorizedDlPdsch();
+        VerifyE2eActiveModeBPuschZeroUlOverlapAndNoDlClobber();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -19171,6 +21079,8 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcSimultaneousRachRarAndSchedulingTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcMsg3SinrAndModeBCqiPucchTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcCatM2CeModeBSingleNarrowbandTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase(),
+                    TestCase::Duration::QUICK);
     }
 };
 
