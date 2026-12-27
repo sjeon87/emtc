@@ -406,6 +406,16 @@ class EmtcUeMac : public Object
     void OnContentionResolutionTimeout();
     void SendPeriodicBsrAndCqi();
     /**
+     * @brief Schedule the next subframe-aligned PUCCH Scheduling Request / Regular BSR retry
+     *        opportunity per 3GPP TS 36.211 Sec. 4.1 and TS 36.321 Sec. 5.4.4.
+     */
+    void SchedulePendingBsrRetry();
+    /**
+     * @brief Retry a deferred Regular BSR / Scheduling Request on the next available PUCCH
+     *        opportunity per 3GPP TS 36.321 Sec. 5.4.4 and Sec. 5.4.5.
+     */
+    void RetryPendingBsr();
+    /**
      * @brief Get UL PUCCH repetition count for BSR/CQI control transmissions per 3GPP TS 36.213
      *        Sec. 10.1.2.2.1 and TS 36.331 Sec. 6.3.2 (pucch-NumRepetitionCE-ModeA-r13 in
      *        {1, 2, 4, 8}; pucch-NumRepetitionCE-ModeB-r13 in {4, 8, 16, 32}).
@@ -459,6 +469,8 @@ class EmtcUeMac : public Object
     Time m_bsrPeriod{MilliSeconds(20)};
     EventId m_bsrEvent;
     bool m_sendCqiOnNextPeriodicTick{false}; ///< Alternate periodic BSR and CQI under UL backlog
+    bool m_pendingRegularBsr{false};         ///< True while a deferred Regular BSR / SR is pending
+    EventId m_bsrRetryEvent;                 ///< Scheduled retry for a deferred Regular BSR / SR
     uint64_t m_nextTaEventSeq{0};                  ///< Monotonic key for pending deferred TA events
     std::map<uint64_t, EventId> m_pendingTaEvents; ///< Tracked deferred TA command events
     uint64_t m_appliedTaCommands{0};

@@ -1100,6 +1100,7 @@ EmtcUeMac::DoDispose()
     m_contentionTimeoutEvent.Cancel();
     m_rachRetryEvent.Cancel();
     m_bsrEvent.Cancel();
+    m_bsrRetryEvent.Cancel();
     CancelPendingTaCommands();
     m_phy = nullptr;
     m_dlRlc = nullptr;
@@ -1108,6 +1109,7 @@ EmtcUeMac::DoDispose()
     m_activeDlGrants.clear();
     m_ulHarqBuffers.clear();
     m_sendCqiOnNextPeriodicTick = false;
+    m_pendingRegularBsr = false;
     m_rachResultCb.Nullify();
     m_pagingRxCb.Nullify();
     Object::DoDispose();
@@ -1159,11 +1161,13 @@ EmtcUeMac::SetConnected(uint16_t rnti, EmtcCeMode ceMode, EmtcCeLevel ceLevel)
     m_rarTimeoutEvent.Cancel();
     m_contentionTimeoutEvent.Cancel();
     m_rachRetryEvent.Cancel();
+    m_bsrRetryEvent.Cancel();
     m_rnti = rnti;
     m_ceMode = ceMode;
     m_ceLevel = ceLevel;
     m_rachState = RachState::CONNECTED;
     m_sendCqiOnNextPeriodicTick = false;
+    m_pendingRegularBsr = false;
     if (m_phy)
     {
         m_phy->SetRnti(rnti);
@@ -1187,6 +1191,7 @@ EmtcUeMac::ReleaseConnection()
     m_contentionTimeoutEvent.Cancel();
     m_rachRetryEvent.Cancel();
     m_bsrEvent.Cancel();
+    m_bsrRetryEvent.Cancel();
     CancelPendingTaCommands();
     m_activeDlGrants.clear();
     m_ulHarqBuffers.clear();
@@ -1198,6 +1203,7 @@ EmtcUeMac::ReleaseConnection()
     m_tempCRnti = 0;
     m_rachState = RachState::IDLE;
     m_sendCqiOnNextPeriodicTick = false;
+    m_pendingRegularBsr = false;
     if (m_phy)
     {
         m_phy->SetRnti(0);
@@ -1378,8 +1384,69 @@ EmtcUeMac::NotifyUlDataQueued()
         auto bsr = Create<EmtcBsrMessage>();
         bsr->rnti = m_rnti;
         bsr->bufferBytes = bufBytes;
-        m_phy->SendUlControl(bsr, 0, GetPucchControlRepetitions(), m_ceMode);
+        if (m_phy->SendUlControl(bsr, 0, GetPucchControlRepetitions(), m_ceMode))
+        {
+            m_pendingRegularBsr = false;
+            m_bsrRetryEvent.Cancel();
+        }
+        else
+        {
+            // 3GPP TS 36.321 Sec. 5.4.4 / 5.4.5: keep Scheduling Request pending when the
+            // immediate PUCCH opportunity is blocked by HD-FDD DL or active UL TX.
+            m_pendingRegularBsr = true;
+            if (!m_bsrRetryEvent.IsPending())
+            {
+                SchedulePendingBsrRetry();
+            }
+        }
     }
+}
+
+void
+EmtcUeMac::SchedulePendingBsrRetry()
+{
+    if (!m_phy)
+    {
+        return;
+    }
+    const Time now = Simulator::Now();
+    const Time minRetryTime =
+        now + (m_phy->IsUlSynchronized() ? MilliSeconds(5) : MilliSeconds(50));
+    // 3GPP TS 36.211 Sec. 4.1 / TS 36.213 Sec. 10.1.5: align deferred PUCCH SR occasions
+    // to integer 1 ms subframe boundaries so UL TX completion respects eNB TTI boundaries.
+    const uint64_t baseMs = static_cast<uint64_t>(minRetryTime.GetMilliSeconds());
+    const Time alignedRetryTime =
+        (minRetryTime > MilliSeconds(baseMs)) ? MilliSeconds(baseMs + 1) : MilliSeconds(baseMs);
+    m_bsrRetryEvent =
+        Simulator::Schedule(alignedRetryTime - now, &EmtcUeMac::RetryPendingBsr, this);
+}
+
+void
+EmtcUeMac::RetryPendingBsr()
+{
+    if (!m_pendingRegularBsr || !m_phy || m_rachState != RachState::CONNECTED || !m_ulRlc)
+    {
+        m_pendingRegularBsr = false;
+        return;
+    }
+
+    const uint32_t bufBytes = m_ulRlc->GetBufferBytes();
+    if (bufBytes == 0)
+    {
+        m_pendingRegularBsr = false;
+        return;
+    }
+
+    auto bsr = Create<EmtcBsrMessage>();
+    bsr->rnti = m_rnti;
+    bsr->bufferBytes = bufBytes;
+    if (m_phy->SendUlControl(bsr, 0, GetPucchControlRepetitions(), m_ceMode))
+    {
+        m_pendingRegularBsr = false;
+        return;
+    }
+
+    SchedulePendingBsrRetry();
 }
 
 void
@@ -1401,6 +1468,8 @@ EmtcUeMac::SendPeriodicBsrAndCqi()
         if (m_phy->SendUlControl(bsr, 0, pucchReps, m_ceMode))
         {
             m_sendCqiOnNextPeriodicTick = true;
+            m_pendingRegularBsr = false;
+            m_bsrRetryEvent.Cancel();
         }
     }
     else
@@ -1587,7 +1656,13 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
                 bsr->bufferBytes = m_ulRlc->GetBufferBytes();
                 piggyback.push_back(bsr);
             }
-            m_phy->SendUlData(grant, burst, piggyback);
+            if (m_phy->SendUlData(grant, burst, piggyback))
+            {
+                // 3GPP TS 36.321 Sec. 5.4.4: cancel pending SR once a MAC PDU carrying BSR
+                // is transmitted on UL-SCH.
+                m_pendingRegularBsr = false;
+                m_bsrRetryEvent.Cancel();
+            }
         }
         break;
     }
@@ -1646,11 +1721,13 @@ EmtcUeMac::OnDlCtrlRx(Ptr<EmtcControlMessage> msg, double rsrpDbm, double sinrDb
             return;
         }
         m_contentionTimeoutEvent.Cancel();
+        m_bsrRetryEvent.Cancel();
         m_activeDlGrants.clear();
         m_rnti = msg4->rnti;
         m_ceMode = msg4->ceMode;
         m_rachState = RachState::CONNECTED;
         m_sendCqiOnNextPeriodicTick = false;
+        m_pendingRegularBsr = false;
         m_phy->SetRnti(m_rnti);
 
         if (m_dlHarq)
