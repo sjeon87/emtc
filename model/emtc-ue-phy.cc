@@ -164,6 +164,38 @@ MakeDlAccKey(const EmtcSpectrumSignalParameters& params)
         rarNb};
 }
 
+/**
+ * @brief Determine whether a received DL spectrum signal is monitored by this UE.
+ *
+ * Per 3GPP TS 36.321 Sec. 5.1.4 and TS 36.213 Sec. 9.1.5:
+ * - DL_BROADCAST (SIB1-BR / SIB31) is cell-wide broadcast monitored in all RRC states.
+ * - RA-RNTI Msg2 RAR (isRar=true, rnti=0) is monitored only while m_rnti == 0 (WAIT_RAR),
+ *   never after acquiring a T-C-RNTI (WAIT_MSG4) or C-RNTI (RRC_CONNECTED).
+ * - Idle-mode Paging (DL_CONTROL, rnti=0) is monitored only while m_rnti == 0 (RRC_IDLE).
+ * - Unicast DL_MPDCCH / DL_PDSCH / DL_CONTROL require an exact non-zero RNTI match.
+ *
+ * @param params Received DL spectrum signal parameters.
+ * @param ueRnti Current UE RNTI (0 in IDLE/WAIT_RAR, non-zero in WAIT_MSG4/RRC_CONNECTED).
+ * @return True if this UE monitors and should process @p params.
+ */
+bool
+IsDlSignalForUe(const EmtcSpectrumSignalParameters& params, uint16_t ueRnti)
+{
+    if (params.signalType == EmtcSignalType::DL_BROADCAST)
+    {
+        return true;
+    }
+    if (params.isRar)
+    {
+        return (ueRnti == 0 && params.rnti == 0);
+    }
+    if (params.rnti == 0)
+    {
+        return (ueRnti == 0 && params.signalType == EmtcSignalType::DL_CONTROL);
+    }
+    return (params.rnti == ueRnti);
+}
+
 } // namespace
 
 TypeId
@@ -288,11 +320,17 @@ EmtcUePhy::SetRnti(uint16_t rnti)
     if (rnti != m_rnti)
     {
         m_authorizedDlGrants.clear();
+        // 3GPP TS 36.321 Sec. 5.1.4 & TS 36.213 Sec. 9.1.5: acquiring a T-C-RNTI or C-RNTI ends
+        // RA-RNTI and idle Paging monitoring; clear pending RAR grants and non-broadcast
+        // accumulators not matching the new RNTI while preserving in-progress DL_BROADCAST.
+        m_authorizedRarGrants.clear();
         PruneExpiredDlAccumulators(Simulator::Now());
         for (auto it = m_dlAccumulators.begin(); it != m_dlAccumulators.end();)
         {
+            const auto accSignalType = static_cast<EmtcSignalType>(std::get<0>(it->first));
             const uint16_t accRnti = std::get<1>(it->first);
-            if (accRnti != 0 && accRnti != rnti)
+            if (accSignalType != EmtcSignalType::DL_BROADCAST &&
+                (accRnti != rnti || it->second.isRar))
             {
                 it = m_dlAccumulators.erase(it);
             }
@@ -854,9 +892,8 @@ EmtcUePhy::HasActiveInFlightDlRx() const
             continue;
         }
 
-        const bool isBroadcast =
-            (params->signalType == EmtcSignalType::DL_BROADCAST) || (params->rnti == 0);
-        if (!isBroadcast && params->rnti != m_rnti)
+        const bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST);
+        if (!IsDlSignalForUe(*params, m_rnti))
         {
             continue;
         }
@@ -867,11 +904,14 @@ EmtcUePhy::HasActiveInFlightDlRx() const
             bool isAuthorizedPdsch = false;
             if (params->isRar)
             {
-                AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
-                auto rarIt = m_authorizedRarGrants.find(rarKey);
-                isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
+                if (m_rnti == 0)
+                {
+                    AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
+                    auto rarIt = m_authorizedRarGrants.find(rarKey);
+                    isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
+                }
             }
-            else
+            else if (m_rnti != 0)
             {
                 AuthorizedDlGrantKey grantKey{params->harqProcessId, params->logicalSubframe};
                 auto grantIt = m_authorizedDlGrants.find(grantKey);
@@ -884,8 +924,9 @@ EmtcUePhy::HasActiveInFlightDlRx() const
             }
         }
 
-        // Skip unicast DL receptions already doomed by the HD-FDD UL->DL guard at rxStart.
-        if (!isBroadcast && m_txBusyUntil.IsStrictlyPositive() &&
+        // Skip non-broadcast DL receptions already doomed by the HD-FDD UL->DL guard at rxStart.
+        if (!isBroadcast && m_duplexMode == EmtcDuplexMode::HD_FDD &&
+            m_txBusyUntil.IsStrictlyPositive() &&
             info.startTime < m_txBusyUntil + m_hdFddSwitchGuard)
         {
             continue;
@@ -1392,9 +1433,9 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         return;
     }
 
-    // Filter unicast signals destined for other UEs (3GPP TS 36.213 Sec. 9.1.5 / TS 36.212).
-    bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST) || (params->rnti == 0);
-    if (!isBroadcast && params->rnti != m_rnti)
+    // Filter DL signals not monitored by this UE (TS 36.321 Sec. 5.1.4 / TS 36.213 Sec. 9.1.5).
+    const bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST);
+    if (!IsDlSignalForUe(*params, m_rnti))
     {
         return;
     }
@@ -1462,11 +1503,14 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     {
         if (params->isRar)
         {
-            AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
-            auto rarIt = m_authorizedRarGrants.find(rarKey);
-            isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
+            if (m_rnti == 0)
+            {
+                AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
+                auto rarIt = m_authorizedRarGrants.find(rarKey);
+                isAuthorizedPdsch = (rarIt != m_authorizedRarGrants.end() && rarIt->second > 0);
+            }
         }
-        else
+        else if (m_rnti != 0)
         {
             AuthorizedDlGrantKey grantKey{params->harqProcessId, params->logicalSubframe};
             auto grantIt = m_authorizedDlGrants.find(grantKey);
@@ -1476,7 +1520,8 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     }
 
     // HD-FDD Type B UL->DL guard check (TS 36.211 / TS 36.213 Sec. 4.3):
-    // Unicast DL reception must start at least m_hdFddSwitchGuard after UL TX completion.
+    // Non-broadcast DL reception (unicast, RA-RNTI RAR, Paging) must start at least
+    // m_hdFddSwitchGuard after UL TX completion.
     if ((!isPdsch || isAuthorizedPdsch) && m_duplexMode == EmtcDuplexMode::HD_FDD && !isBroadcast &&
         m_txBusyUntil.IsStrictlyPositive() && rxStart < m_txBusyUntil + m_hdFddSwitchGuard)
     {
@@ -1484,10 +1529,29 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         if (params->repetitionIndex + 1 >= params->totalRepetitions)
         {
             m_dlAccumulators.erase(MakeDlAccKey(*params));
-            if (isPdsch && isAuthorizedPdsch && !params->isRar)
+            if (isPdsch && isAuthorizedPdsch)
             {
-                m_authorizedDlGrants.erase(
-                    AuthorizedDlGrantKey{params->harqProcessId, params->logicalSubframe});
+                if (params->isRar)
+                {
+                    AuthorizedRarGrantKey rarKey{params->logicalSubframe, params->narrowbandIndex};
+                    auto rarIt = m_authorizedRarGrants.find(rarKey);
+                    if (rarIt != m_authorizedRarGrants.end())
+                    {
+                        if (rarIt->second <= 1)
+                        {
+                            m_authorizedRarGrants.erase(rarIt);
+                        }
+                        else
+                        {
+                            --rarIt->second;
+                        }
+                    }
+                }
+                else
+                {
+                    m_authorizedDlGrants.erase(
+                        AuthorizedDlGrantKey{params->harqProcessId, params->logicalSubframe});
+                }
             }
         }
         NS_LOG_LOGIC("UE RNTI=" << m_rnti << " HD-FDD DL/UL collision at rxStart="
@@ -1527,7 +1591,7 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     m_rxBusyUntil = std::max(m_rxBusyUntil, now);
     if (m_powerModel && !isBroadcast)
     {
-        bool isUserData = (params->signalType == EmtcSignalType::DL_PDSCH);
+        bool isUserData = (params->signalType == EmtcSignalType::DL_PDSCH && !params->isRar);
         m_powerModel->NotifyRadioActivity(false, params->duration, isUserData);
     }
 
@@ -1693,9 +1757,12 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                     {
                         if (dci->grant.isRar)
                         {
-                            AuthorizedRarGrantKey rarKey{dci->grant.dataStartAbsSf,
-                                                         dci->grant.startNarrowband};
-                            ++m_authorizedRarGrants[rarKey];
+                            if (m_rnti == 0)
+                            {
+                                AuthorizedRarGrantKey rarKey{dci->grant.dataStartAbsSf,
+                                                             dci->grant.startNarrowband};
+                                ++m_authorizedRarGrants[rarKey];
+                            }
                         }
                         else if (m_rnti != 0 && dci->grant.rnti == m_rnti)
                         {
