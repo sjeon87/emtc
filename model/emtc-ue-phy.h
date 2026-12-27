@@ -219,6 +219,16 @@ class EmtcUePhy : public EmtcPhy
         std::list<Ptr<EmtcControlMessage>> ctrlMsgs;
     };
 
+    /**
+     * @brief MPDCCH-authorized unicast DL PDSCH grant paired with its UE-local reception window.
+     */
+    struct AuthorizedDlGrantEntry
+    {
+        EmtcSchedulingGrant grant;          ///< Decoded MPDCCH DL scheduling grant
+        Time expectedRxStart{Seconds(0.0)}; ///< UE-local expected PDSCH reception start (S + d)
+        Time expectedRxEnd{Seconds(0.0)};   ///< UE-local expected PDSCH reception end (S + R + d)
+    };
+
     void HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                                double rawSinrLinear,
                                double rxPowerDbm);
@@ -284,6 +294,43 @@ class EmtcUePhy : public EmtcPhy
      */
     void PruneExpiredDlAccumulators(Time now);
 
+    /**
+     * @brief Remove completed UL transmission busy windows ending at or before @p now.
+     *
+     * @param now Current simulation time.
+     */
+    void PruneExpiredUlTxWindows(Time now);
+
+    /**
+     * @brief Record a scheduled or active UL RF transmission window [start, end) to enforce
+     *        single-carrier UL exclusion across PUSCH, PRACH, and PUCCH.
+     *
+     * @param now Current simulation time for pruning completed windows.
+     * @param start UL transmission start time.
+     * @param end UL transmission end time (exclusive).
+     */
+    void RecordUlTxWindow(Time now, Time start, Time end);
+
+    /**
+     * @brief Check whether a candidate UL transmission [txStart, txEnd) overlaps any active or
+     *        scheduled UL transmission window (PUSCH, PRACH, or PUCCH).
+     *
+     * @param txStart Candidate UL transmission start time.
+     * @param txEnd Candidate UL transmission end time (exclusive).
+     * @return True if [txStart, txEnd) conflicts with an existing UL transmission.
+     */
+    bool HasUlTxOverlap(Time txStart, Time txEnd) const;
+
+    /**
+     * @brief Check whether a candidate HD-FDD UL transmission [txStart, txEnd) conflicts with any
+     *        MPDCCH-authorized unicast DL PDSCH reception window or its HD-FDD switching guard.
+     *
+     * @param txStart Candidate UL transmission start time.
+     * @param txEnd Candidate UL transmission end time (exclusive).
+     * @return True if [txStart, txEnd) conflicts with an authorized DL PDSCH window.
+     */
+    bool HasAuthorizedDlConflict(Time txStart, Time txEnd) const;
+
     uint64_t m_imsi{0};
     uint16_t m_rnti{0};
     EmtcUeCategory m_ueCategory{EmtcUeCategory::CAT_M1};
@@ -303,8 +350,8 @@ class EmtcUePhy : public EmtcPhy
     double m_closedLoopTaUs{0.0};         ///< Closed-loop TA command offset (us)
     uint64_t m_nextUlTxEventSeq{0};       ///< Monotonic key generator for pending UL TX events
     std::map<uint64_t, EventId> m_pendingUlTxEvents; ///< Tracked deferred UL RF TX events
-    /// Active and scheduled UL PUCCH transmission windows [start, end) to prevent self-overlap
-    std::vector<std::pair<Time, Time>> m_ulPucchWindows;
+    /// Active and scheduled UL TX windows [start, end) across PUSCH, PRACH, and PUCCH
+    std::vector<std::pair<Time, Time>> m_ulTxWindows;
 
     // HD-FDD active TX/RX window tracking
     Time m_txBusyUntil{Seconds(0.0)};
@@ -331,7 +378,7 @@ class EmtcUePhy : public EmtcPhy
 
     /// Key: (harqProcId, dataStartAbsSf) for MPDCCH-authorized unicast DL PDSCH grants
     using AuthorizedDlGrantKey = std::pair<uint8_t, uint64_t>;
-    std::map<AuthorizedDlGrantKey, EmtcSchedulingGrant> m_authorizedDlGrants;
+    std::map<AuthorizedDlGrantKey, AuthorizedDlGrantEntry> m_authorizedDlGrants;
 
     /// Key: (dataStartAbsSf, startNarrowband) for MPDCCH-authorized non-HARQ Msg2 RAR grants
     using AuthorizedRarGrantKey = std::pair<uint64_t, uint8_t>;

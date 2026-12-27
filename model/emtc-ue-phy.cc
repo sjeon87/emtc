@@ -235,7 +235,7 @@ EmtcUePhy::DoDispose()
     NS_LOG_FUNCTION(this);
     m_t317ExpiryEvent.Cancel();
     CancelPendingUlTransmissions();
-    m_ulPucchWindows.clear();
+    m_ulTxWindows.clear();
     m_closedLoopTaUs = 0.0;
     ClearDlAccumulatorsAndGrants();
     if (m_powerModel)
@@ -632,7 +632,8 @@ EmtcUePhy::PruneStaleAuthorizedGrants(uint64_t currentLogicalSf)
     const uint64_t cutoffSf = currentLogicalSf - kRetentionWindowSf;
     for (auto it = m_authorizedDlGrants.begin(); it != m_authorizedDlGrants.end();)
     {
-        const uint64_t endSf = std::max(it->second.dataStartAbsSf, it->second.dataEndAbsSf);
+        const uint64_t endSf =
+            std::max(it->second.grant.dataStartAbsSf, it->second.grant.dataEndAbsSf);
         if (endSf < cutoffSf)
         {
             it = m_authorizedDlGrants.erase(it);
@@ -718,6 +719,58 @@ EmtcUePhy::PruneExpiredDlAccumulators(Time now)
 }
 
 void
+EmtcUePhy::PruneExpiredUlTxWindows(Time now)
+{
+    m_ulTxWindows.erase(
+        std::remove_if(m_ulTxWindows.begin(),
+                       m_ulTxWindows.end(),
+                       [now](const std::pair<Time, Time>& w) { return w.second <= now; }),
+        m_ulTxWindows.end());
+}
+
+void
+EmtcUePhy::RecordUlTxWindow(Time now, Time start, Time end)
+{
+    PruneExpiredUlTxWindows(now);
+    if (end > start)
+    {
+        m_ulTxWindows.emplace_back(start, end);
+    }
+}
+
+bool
+EmtcUePhy::HasUlTxOverlap(Time txStart, Time txEnd) const
+{
+    if (m_txBusyUntil.IsStrictlyPositive() && txStart < m_txBusyUntil)
+    {
+        return true;
+    }
+    for (const auto& w : m_ulTxWindows)
+    {
+        if (txStart < w.second && txEnd > w.first)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool
+EmtcUePhy::HasAuthorizedDlConflict(Time txStart, Time txEnd) const
+{
+    for (const auto& kv : m_authorizedDlGrants)
+    {
+        const auto& entry = kv.second;
+        if (txStart < entry.expectedRxEnd + m_hdFddSwitchGuard &&
+            txEnd + m_hdFddSwitchGuard > entry.expectedRxStart)
+        {
+            return true;
+        }
+    }
+    return false;
+}
+
+void
 EmtcUePhy::ScheduleUlTransmission(Time delay, Ptr<EmtcSpectrumSignalParameters> params)
 {
     if (delay.IsStrictlyPositive())
@@ -756,18 +809,18 @@ EmtcUePhy::CancelPendingUlTransmissions()
     }
 
     Time now = Simulator::Now();
-    for (auto it = m_ulPucchWindows.begin(); it != m_ulPucchWindows.end();)
+    for (auto it = m_ulTxWindows.begin(); it != m_ulTxWindows.end();)
     {
         if (it->first > now)
         {
-            it = m_ulPucchWindows.erase(it);
+            it = m_ulTxWindows.erase(it);
         }
         else
         {
             it->second = std::min(it->second, m_txBusyUntil);
             if (it->second <= now)
             {
-                it = m_ulPucchWindows.erase(it);
+                it = m_ulTxWindows.erase(it);
             }
             else
             {
@@ -831,7 +884,9 @@ EmtcUePhy::SendPrachPreamble(Ptr<EmtcRachPreambleMessage> preambleMsg, uint8_t n
         m_lastPrecomp = precomp;
     }
 
+    Time now = Simulator::Now();
     uint16_t reps = std::max<uint16_t>(1, preambleMsg->repetitions);
+    RecordUlTxWindow(now, now, now + MilliSeconds(static_cast<uint64_t>(reps) * EMTC_TTI_MS));
     std::vector<uint16_t> prbs =
         EmtcCommon::GetAllocatedPrbs(narrowbandIndex, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
 
@@ -939,6 +994,16 @@ EmtcUePhy::SendUlData(const EmtcSchedulingGrant& grant,
                              : 65535;
     uint16_t resyncGapMs = m_sib31.ntnEnabled ? m_sib31.ulResyncGapMs : 0;
 
+    // Reserve full PUSCH UL TX span including any Rel-17 NTN re-sync gaps so unscheduled UL
+    // PUCCH cannot violate single-carrier UL exclusion (TS 36.213 Sec. 10.1.1 / TS 36.101).
+    const uint32_t numResyncGaps =
+        (m_sib31.ntnEnabled && reps > maxContMs) ? ((reps - 1) / maxContMs) : 0;
+    const Time txEndTime =
+        txStartTime + MilliSeconds((static_cast<uint64_t>(reps) +
+                                    static_cast<uint64_t>(numResyncGaps) * resyncGapMs) *
+                                   EMTC_TTI_MS);
+    RecordUlTxWindow(now, txStartTime, txEndTime);
+
     uint8_t prevNb = grant.startNarrowband;
     uint32_t cumulativeGapMs = 0;
 
@@ -1042,12 +1107,30 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
     }
 
     Time now = Simulator::Now();
+    uint16_t reps = QuantizePucchRepetitions(repetitions, ceMode);
     PruneExpiredDlAccumulators(now);
-    if (targetEnbAbsSf == 0 && m_duplexMode == EmtcDuplexMode::HD_FDD)
+    PruneExpiredUlTxWindows(now);
+
+    if (targetEnbAbsSf == 0)
     {
-        // Unscheduled periodic BSR/CQI must not interrupt an active HD-FDD DL reception bundle.
-        if (!m_dlAccumulators.empty() ||
-            (m_rxBusyUntil.IsStrictlyPositive() && now < m_rxBusyUntil + m_hdFddSwitchGuard))
+        const Time candidateEnd = now + MilliSeconds(static_cast<uint64_t>(reps) * EMTC_TTI_MS);
+        if (m_duplexMode == EmtcDuplexMode::HD_FDD)
+        {
+            // 3GPP TS 36.213 Sec. 4.3: unscheduled periodic/triggered BSR/CQI must not interrupt
+            // active HD-FDD DL reception, post-RX switching guard, or MPDCCH-authorized DL PDSCH
+            // windows (including exact S + d start and in-flight rep-0 before EndRx).
+            if (!m_dlAccumulators.empty() ||
+                (m_rxBusyUntil.IsStrictlyPositive() && now < m_rxBusyUntil + m_hdFddSwitchGuard) ||
+                HasAuthorizedDlConflict(now, candidateEnd))
+            {
+                return false;
+            }
+        }
+
+        // 3GPP TS 36.213 Sec. 10.1.1 / TS 36.101 Sec. 6.2.2: single-carrier SC-FDMA uplink
+        // forbids transmitting unscheduled PUCCH over any active or scheduled UL PUSCH, PRACH,
+        // or PUCCH window.
+        if (HasUlTxOverlap(now, candidateEnd))
         {
             return false;
         }
@@ -1095,27 +1178,8 @@ EmtcUePhy::SendUlControl(Ptr<EmtcControlMessage> msg,
         ulDelaySlipUs = (txStartTime - desired).GetSeconds() * 1e6;
     }
 
-    uint16_t reps = QuantizePucchRepetitions(repetitions, ceMode);
-    Time txEndTime = txStartTime + MilliSeconds(reps);
-
-    m_ulPucchWindows.erase(
-        std::remove_if(m_ulPucchWindows.begin(),
-                       m_ulPucchWindows.end(),
-                       [now](const std::pair<Time, Time>& w) { return w.second <= now; }),
-        m_ulPucchWindows.end());
-
-    if (targetEnbAbsSf == 0)
-    {
-        // Prevent unscheduled BSR/CQI PUCCH bundles from overlapping active or scheduled PUCCH.
-        for (const auto& w : m_ulPucchWindows)
-        {
-            if (txStartTime < w.second && txEndTime > w.first)
-            {
-                return false;
-            }
-        }
-    }
-    m_ulPucchWindows.emplace_back(txStartTime, txEndTime);
+    Time txEndTime = txStartTime + MilliSeconds(static_cast<uint64_t>(reps) * EMTC_TTI_MS);
+    RecordUlTxWindow(now, txStartTime, txEndTime);
 
     std::vector<uint16_t> prbs = EmtcCommon::GetAllocatedPrbs(0, 1, 1, m_systemPrbs);
     const double baseResidualTimingUs =
@@ -1244,8 +1308,8 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         {
             AuthorizedDlGrantKey grantKey{params->harqProcessId, params->logicalSubframe};
             auto grantIt = m_authorizedDlGrants.find(grantKey);
-            isAuthorizedPdsch =
-                (grantIt != m_authorizedDlGrants.end() && grantIt->second.rnti == params->rnti);
+            isAuthorizedPdsch = (grantIt != m_authorizedDlGrants.end() &&
+                                 grantIt->second.grant.rnti == params->rnti);
         }
     }
 
@@ -1473,9 +1537,28 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
                         }
                         else if (m_rnti != 0 && dci->grant.rnti == m_rnti)
                         {
-                            AuthorizedDlGrantKey grantKey{dci->grant.harqProcessId,
-                                                          dci->grant.dataStartAbsSf};
-                            m_authorizedDlGrants[grantKey] = dci->grant;
+                            const uint64_t pdschStartSf = dci->grant.dataStartAbsSf;
+                            const uint16_t pdschReps =
+                                std::max<uint16_t>(1, dci->grant.dataRepetitions);
+                            const uint64_t endFromReps = pdschStartSf + pdschReps - 1;
+                            const uint64_t pdschEndInclusiveSf =
+                                std::max(dci->grant.dataEndAbsSf, endFromReps);
+                            const Time slotDuration = params->duration.IsStrictlyPositive()
+                                                          ? params->duration
+                                                          : MilliSeconds(EMTC_TTI_MS);
+                            const uint64_t mpdcchLastRepSf =
+                                params->logicalSubframe +
+                                std::max<uint16_t>(1, params->totalRepetitions) - 1;
+                            const Time dlFrameOffset = rxStart - MilliSeconds(mpdcchLastRepSf);
+
+                            AuthorizedDlGrantEntry entry;
+                            entry.grant = dci->grant;
+                            entry.expectedRxStart = MilliSeconds(pdschStartSf) + dlFrameOffset;
+                            entry.expectedRxEnd =
+                                MilliSeconds(pdschEndInclusiveSf) + slotDuration + dlFrameOffset;
+
+                            AuthorizedDlGrantKey grantKey{dci->grant.harqProcessId, pdschStartSf};
+                            m_authorizedDlGrants[grantKey] = entry;
                         }
                     }
                 }
