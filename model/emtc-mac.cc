@@ -227,14 +227,17 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
     bool fbEnabled = m_defaultHarqFeedbackEnabled;
     if (m_phy && m_phy->GetSib31Config().ntnEnabled)
     {
+        const auto& sib31 = m_phy->GetSib31Config();
         uint16_t kUeOffset = 0;
         auto kIt = m_ueKOffsetOverride.find(rnti);
         if (kIt != m_ueKOffsetOverride.end())
         {
             kUeOffset = kIt->second;
         }
-        info.kOffsetMs = ComputeEffectiveKOffsetMs(m_phy->GetSib31Config(), kUeOffset);
+        info.kOffsetMs = ComputeEffectiveKOffsetMs(sib31, kUeOffset);
+        info.oneWayPropDelayMs = sib31.commonTaSec * 500.0;
     }
+    info.dlBufferBytes = dlRlc ? dlRlc->GetBufferBytes() : 0;
 
     auto dlHarq = CreateObject<EmtcHarqEntity>();
     dlHarq->Configure(numDlHarq, m_defaultHarqMaxRetx, fbEnabled);
@@ -278,18 +281,34 @@ void
 EmtcEnbMac::SetUeDlReachability(uint16_t rnti, bool reachableForDl)
 {
     auto it = m_ueSchedMap.find(rnti);
-    if (it != m_ueSchedMap.end())
+    if (it == m_ueSchedMap.end())
     {
-        bool wasUnreachable = !it->second.isReachableForDl;
-        it->second.isReachableForDl = reachableForDl;
-        // If UE just became reachable (e.g., entered eDRX PTW or woke from PSM) and DL data waits,
-        // send Paging immediately.
-        if (wasUnreachable && reachableForDl && m_ueDlRlcMap[rnti] &&
-            m_ueDlRlcMap[rnti]->GetBufferBytes() > 0)
-        {
-            SendPaging(m_rntiToImsi[rnti], rnti);
-        }
+        return;
     }
+
+    if (!reachableForDl)
+    {
+        it->second.isReachableForDl = false;
+        return;
+    }
+
+    const bool wasUnreachable = !it->second.isReachableForDl;
+    auto rlcIt = m_ueDlRlcMap.find(rnti);
+    const bool hasBufferedDl =
+        (rlcIt != m_ueDlRlcMap.end() && rlcIt->second && rlcIt->second->GetBufferBytes() > 0);
+    if (wasUnreachable && hasBufferedDl)
+    {
+        // 3GPP TS 36.331 Sec. 5.3.2 & 5.3.3: transmit OTA Paging and keep the stale C-RNTI
+        // unschedulable for unicast DL-SCH while 4-step OTA RACH re-admission is pending.
+        auto imsiIt = m_rntiToImsi.find(rnti);
+        if (imsiIt != m_rntiToImsi.end())
+        {
+            SendPaging(imsiIt->second, rnti);
+        }
+        return;
+    }
+
+    it->second.isReachableForDl = true;
 }
 
 void

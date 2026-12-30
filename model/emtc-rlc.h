@@ -120,6 +120,17 @@ class EmtcRlc : public Object
      */
     void ResetForRrcRelease(bool preserveTxQueue);
 
+    /**
+     * @brief Drain queued TX SDUs in FIFO order for bearer migration on RRC re-admission.
+     *
+     * Returns copies of the complete original SDU packets (rewinding any partial segmentation
+     * offset to byte 0) and empties this entity's TX queue so a newly established bearer can
+     * enqueue them with fresh SDU IDs starting at 1.
+     *
+     * @return Vector of complete queued SDU packets in FIFO order.
+     */
+    std::vector<Ptr<Packet>> DrainQueuedTxSdus();
+
     uint64_t GetTxSduCount() const;
     uint64_t GetRxSduCount() const;
     uint64_t GetDroppedTxSduCount() const;

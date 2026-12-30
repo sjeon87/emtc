@@ -304,6 +304,24 @@ EmtcRlc::ResetForRrcRelease(bool preserveTxQueue)
     m_nextSduId = nextId;
 }
 
+std::vector<Ptr<Packet>>
+EmtcRlc::DrainQueuedTxSdus()
+{
+    NS_LOG_FUNCTION(this);
+    std::vector<Ptr<Packet>> sdus;
+    sdus.reserve(m_txQueue.size());
+    for (const auto& entry : m_txQueue)
+    {
+        if (entry.packet && entry.packet->GetSize() > 0)
+        {
+            sdus.push_back(entry.packet->Copy());
+        }
+    }
+    m_txQueue.clear();
+    m_queuedBytes = 0;
+    return sdus;
+}
+
 uint64_t
 EmtcRlc::GetTxSduCount() const
 {
