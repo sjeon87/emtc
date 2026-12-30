@@ -258,10 +258,69 @@ class EmtcScheduler : public Object
     void MarkUeBusyWindow(uint16_t rnti, EmtcDirection dir, uint64_t startSf, uint64_t endSf);
     void PruneOldReservations(uint64_t currentAbsSf);
 
-    std::optional<EmtcSchedulingGrant> TryScheduleDlUe(uint64_t currentAbsSf,
-                                                       EmtcSchedulerUeInfo& ue);
-    std::optional<EmtcSchedulingGrant> TryScheduleUlUe(uint64_t currentAbsSf,
-                                                       EmtcSchedulerUeInfo& ue);
+    /**
+     * @brief Outcome classification for a single-UE DL or UL scheduling attempt.
+     */
+    enum class SchedAttemptResult
+    {
+        SCHEDULED,           ///< Grant emitted and resources reserved
+        NO_DEMAND,           ///< No pending buffer or HARQ retx, or UE unreachable/unsynced
+        UE_TIMELINE_BLOCKED, ///< Blocked by UE-local DL/UL overlap or HD-FDD switching guard
+        NARROWBAND_BLOCKED,  ///< Blocked by cell-wide DL or UL narrowband occupancy
+        HARQ_STALLED         ///< All HARQ processes busy (stall recorded)
+    };
+
+    /**
+     * @brief Result of a single-UE DL or UL scheduling attempt on the current subframe.
+     */
+    struct SchedAttempt
+    {
+        std::optional<EmtcSchedulingGrant> grant;                 ///< Emitted grant if scheduled
+        SchedAttemptResult result{SchedAttemptResult::NO_DEMAND}; ///< Scheduling attempt outcome
+    };
+
+    /**
+     * @brief Return the opposite link direction (DOWNLINK <-> UPLINK).
+     * @param dir Input link direction.
+     * @return Opposite link direction.
+     */
+    static EmtcDirection GetOppositeDirection(EmtcDirection dir);
+
+    /**
+     * @brief Check whether a UE has schedulable demand (pending HARQ retx or buffered data
+     *        with an idle HARQ process) in the given direction.
+     * @param ue Per-UE scheduling state.
+     * @param dir Link direction to inspect.
+     * @return True if the UE is eligible to be scheduled in @p dir.
+     */
+    static bool HasSchedulableDemand(const EmtcSchedulerUeInfo& ue, EmtcDirection dir);
+
+    /**
+     * @brief Determine the preferred direction for a UE with simultaneous DL and UL demand.
+     *
+     * Prioritizes a direction that has a pending HARQ retransmission when the other direction
+     * does not; otherwise alternates turns per UE using @c m_ueNextDir.
+     *
+     * @param ue Per-UE scheduling state.
+     * @return Preferred link direction for this subframe.
+     */
+    EmtcDirection GetPreferredDirectionForUe(const EmtcSchedulerUeInfo& ue) const;
+
+    /**
+     * @brief Attempt to schedule a DL MPDCCH + PDSCH assignment for a single UE.
+     * @param currentAbsSf Current eNB absolute subframe index.
+     * @param ue Per-UE scheduling state.
+     * @return Scheduling attempt outcome containing the emitted grant on success.
+     */
+    SchedAttempt TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue);
+
+    /**
+     * @brief Attempt to schedule a UL MPDCCH grant + PUSCH transmission for a single UE.
+     * @param currentAbsSf Current eNB absolute subframe index.
+     * @param ue Per-UE scheduling state.
+     * @return Scheduling attempt outcome containing the emitted grant on success.
+     */
+    SchedAttempt TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue);
 
     std::map<uint64_t, uint32_t> m_dlNbBitmap; ///< absSf -> occupied DL narrowband bitmask
     std::map<uint64_t, uint32_t> m_ulNbBitmap; ///< absSf -> occupied UL narrowband bitmask
@@ -269,6 +328,10 @@ class EmtcScheduler : public Object
         m_ueLocalDlBusySf; ///< RNTI -> UE local DL RX busy subframes
     std::map<uint16_t, std::set<uint64_t>>
         m_ueLocalUlBusySf; ///< RNTI -> UE local UL TX busy subframes
+    EmtcDirection m_cellNextDir{
+        EmtcDirection::DOWNLINK}; ///< Next preferred cell-level DL/UL pass direction
+    std::map<uint16_t, EmtcDirection>
+        m_ueNextDir; ///< RNTI -> next preferred direction for bidirectional DL/UL fairness
 };
 
 /**
