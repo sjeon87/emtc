@@ -24769,6 +24769,1728 @@ class EmtcBidirectionalDlUlFairnessNoStarvationTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.331 Sec. 5.3.2, 5.3.3, 5.3.8.3 and TS 24.301 Sec. 5.3.11 buffered MT DL
+ *        data preservation across PSM/eDRX paging wake-up via SetUeDlReachability and AdmitUe:
+ *        (1) EmtcEnbMac::SetUeDlReachability(oldRnti, true) with buffered MT DL data sends OTA
+ *            Paging while keeping oldRnti unschedulable (zero unicast DL-SCH MPDCCH/PDSCH to
+ *            stale oldRnti during the entire 4-step OTA RACH window in TN and NTN),
+ *        (2) EmtcEnbRrc::AdmitUe migrates queued MT DL SDUs from oldRnti to newRnti with fresh
+ *            RLC sduIds starting at 1 (preserving FIFO order, multi-TB segmentation, mid-RACH
+ *            arrivals, and post-reconnect sduId continuity with zero duplicate RX drops),
+ *        (3) Failed paging under UL radio outage preserves buffered MT DL SDUs without draining
+ *            oldRnti so a subsequent PTW paging recovers 100% of queued packets,
+ *        (4) PSM wake-up via T3412 periodic TAU and MO UL SendUlData both migrate buffered MT DL
+ *            SDUs upon RACH re-admission, and
+ *        (5) Multi-UE isolation keeps active connected UEs unaffected while paging/migrating a
+ *            sleeping UE.
+ */
+class EmtcPagingBufferedMtDlMigrationTestCase : public TestCase
+{
+  public:
+    EmtcPagingBufferedMtDlMigrationTestCase()
+        : TestCase("eMTC PSM and eDRX buffered MT DL paging gating on oldRnti and RLC SDU "
+                   "migration on RACH re-admission")
+    {
+    }
+
+  private:
+    /**
+     * @brief Captured UE RRC state transition from EmtcUeRrc::RrcStateChange.
+     */
+    struct RrcTransition
+    {
+        Time at;                                       ///< Transition timestamp
+        EmtcRrcState oldState{EmtcRrcState::RRC_IDLE}; ///< Previous RRC state
+        EmtcRrcState newState{EmtcRrcState::RRC_IDLE}; ///< New RRC state
+    };
+
+    /**
+     * @brief Captured DL Paging transmission from DL SpectrumChannel::TxSigParams.
+     */
+    struct DlPagingRecord
+    {
+        Time at;          ///< Transmission timestamp
+        uint64_t imsi{0}; ///< Paged UE IMSI
+        uint16_t rnti{0}; ///< Paging RNTI field
+    };
+
+    /**
+     * @brief Captured non-RAR, non-Msg4 unicast DL MPDCCH or PDSCH signal on DL SpectrumChannel.
+     */
+    struct UnicastDlSignal
+    {
+        Time at;             ///< Transmission timestamp (last repetition)
+        uint16_t rnti{0};    ///< Target UE RNTI
+        bool isPdsch{false}; ///< True for DL_PDSCH, false for DL_MPDCCH
+    };
+
+    /**
+     * @brief Captured EmtcRlcHeader segment carried in an OTA unicast DL_PDSCH PacketBurst.
+     */
+    struct RlcSegRecord
+    {
+        Time at;                  ///< Transmission timestamp
+        uint16_t rnti{0};         ///< Target UE RNTI
+        uint32_t sduId{0};        ///< RLC SDU ID
+        uint16_t segOffset{0};    ///< Segment byte offset
+        uint16_t totalSduSize{0}; ///< Total SDU size in bytes
+        uint16_t payloadSize{0};  ///< Segment payload length in bytes
+    };
+
+    /**
+     * @brief Aggregated DL spectrum channel audit log.
+     */
+    struct DlChannelAudit
+    {
+        std::vector<DlPagingRecord> pagings;           ///< Transmitted Paging messages
+        std::vector<UnicastDlSignal> unicastDlSignals; ///< Non-RAR/non-Msg4 DL MPDCCH/PDSCH
+        std::vector<RlcSegRecord> rlcSegments;         ///< OTA RLC headers on unicast DL_PDSCH
+    };
+
+    /**
+     * @brief Captured eNB MAC scheduling grant from EmtcEnbMac::Scheduling trace.
+     */
+    struct SchedGrantRecord
+    {
+        uint64_t absSf{0};    ///< Absolute subframe index
+        uint16_t rnti{0};     ///< Scheduled UE C-RNTI
+        bool isUl{false};     ///< True for UL grant, false for DL assignment
+        uint16_t tbsBytes{0}; ///< Transport block size in bytes
+    };
+
+    /**
+     * @brief Captured UL SDU delivered to EmtcEnbRrc UL packet RX callback.
+     */
+    struct EnbUlPacketRecord
+    {
+        uint16_t rnti{0};           ///< Source UE C-RNTI
+        std::vector<uint8_t> bytes; ///< Reassembled UL payload bytes
+    };
+
+    /**
+     * @brief RAII guard that runs cleanup hooks and destroys the simulator before outer buffers
+     *        go out of scope.
+     */
+    struct SimGuard
+    {
+        std::vector<std::function<void()>> cleanups; ///< LIFO pre-destroy cleanup actions
+
+        SimGuard() = default;
+        ~SimGuard()
+        {
+            for (auto it = cleanups.rbegin(); it != cleanups.rend(); ++it)
+            {
+                (*it)();
+            }
+            cleanups.clear();
+            Simulator::Destroy();
+        }
+
+        SimGuard(const SimGuard&) = delete;
+        SimGuard& operator=(const SimGuard&) = delete;
+    };
+
+    /**
+     * @brief Build a deterministic tagged byte pattern for payload integrity verification.
+     *
+     * @param tag Leading marker byte identifying the logical packet.
+     * @param size Payload length in bytes.
+     * @return Byte vector of length @p size.
+     */
+    static std::vector<uint8_t> MakeTaggedBytes(uint8_t tag, uint32_t size)
+    {
+        std::vector<uint8_t> buf(size, 0);
+        for (uint32_t i = 0; i < size; ++i)
+        {
+            buf[i] = static_cast<uint8_t>((tag + i * 7u) & 0xFFu);
+        }
+        if (size > 0)
+        {
+            buf[0] = tag;
+        }
+        if (size > 1)
+        {
+            buf[1] = static_cast<uint8_t>(tag ^ 0x5Au);
+        }
+        return buf;
+    }
+
+    /**
+     * @brief Create an ns-3 Packet populated with MakeTaggedBytes(tag, size).
+     *
+     * @param tag Leading marker byte.
+     * @param size Payload size in bytes.
+     * @return Newly created Packet.
+     */
+    static Ptr<Packet> MakeTaggedPacket(uint8_t tag, uint32_t size)
+    {
+        std::vector<uint8_t> buf = MakeTaggedBytes(tag, size);
+        return Create<Packet>(buf.data(), static_cast<uint32_t>(buf.size()));
+    }
+
+    /**
+     * @brief Trace sink recording UE RRC state transitions.
+     *
+     * @param out Destination vector.
+     * @param imsi UE IMSI.
+     * @param oldState Encoded previous EmtcRrcState.
+     * @param newState Encoded new EmtcRrcState.
+     */
+    static void OnRrcStateChange(std::vector<RrcTransition>* out,
+                                 uint64_t imsi,
+                                 uint8_t oldState,
+                                 uint8_t newState)
+    {
+        (void)imsi;
+        out->push_back(RrcTransition{Simulator::Now(),
+                                     static_cast<EmtcRrcState>(oldState),
+                                     static_cast<EmtcRrcState>(newState)});
+    }
+
+    /**
+     * @brief Trace sink recording eNB MAC scheduling grants.
+     *
+     * @param out Destination vector.
+     * @param absSf Absolute subframe index.
+     * @param rnti Scheduled UE C-RNTI.
+     * @param isUl True for UL grant, false for DL assignment.
+     * @param mcs Signaled MCS index.
+     * @param tbsBytes Transport block size in bytes.
+     * @param reps Repetition count.
+     * @param harqId HARQ process ID.
+     */
+    static void OnEnbScheduling(std::vector<SchedGrantRecord>* out,
+                                uint64_t absSf,
+                                uint16_t rnti,
+                                bool isUl,
+                                uint8_t mcs,
+                                uint16_t tbsBytes,
+                                uint16_t reps,
+                                uint8_t harqId)
+    {
+        (void)mcs;
+        (void)reps;
+        (void)harqId;
+        out->push_back(SchedGrantRecord{absSf, rnti, isUl, tbsBytes});
+    }
+
+    /**
+     * @brief Trace sink auditing DL SpectrumChannel Paging, unicast DL MPDCCH/PDSCH, and RLC
+     *        headers on unicast DL PDSCH transport blocks.
+     *
+     * @param out Destination DlChannelAudit log.
+     * @param baseParams SpectrumSignalParameters from DL SpectrumChannel::TxSigParams.
+     */
+    static void OnDlChannelTx(DlChannelAudit* out, Ptr<SpectrumSignalParameters> baseParams)
+    {
+        auto p = DynamicCast<EmtcSpectrumSignalParameters>(baseParams);
+        if (!p)
+        {
+            return;
+        }
+
+        for (const auto& m : p->ctrlMsgList)
+        {
+            if (m && m->GetMessageType() == EmtcControlMessage::MessageType::PAGING)
+            {
+                auto paging = DynamicCast<EmtcPagingMessage>(m);
+                if (paging)
+                {
+                    out->pagings.push_back(
+                        DlPagingRecord{Simulator::Now(), paging->imsi, paging->rnti});
+                }
+            }
+        }
+
+        if (p->repetitionIndex + 1 != p->totalRepetitions)
+        {
+            return;
+        }
+
+        if (p->signalType == EmtcSignalType::DL_MPDCCH && !p->isRar)
+        {
+            for (const auto& m : p->ctrlMsgList)
+            {
+                if (m && m->GetMessageType() == EmtcControlMessage::MessageType::MPDCCH_DL_DCI)
+                {
+                    auto dci = DynamicCast<EmtcMpdcchDciMessage>(m);
+                    if (dci && !dci->grant.isRar && !dci->grant.isMsg4)
+                    {
+                        out->unicastDlSignals.push_back(
+                            UnicastDlSignal{Simulator::Now(), p->rnti, false});
+                    }
+                }
+            }
+        }
+        else if (p->signalType == EmtcSignalType::DL_PDSCH && !p->isRar && p->packetBurst)
+        {
+            out->unicastDlSignals.push_back(UnicastDlSignal{Simulator::Now(), p->rnti, true});
+            for (auto it = p->packetBurst->Begin(); it != p->packetBurst->End(); ++it)
+            {
+                if (!(*it) || (*it)->GetSize() < 10)
+                {
+                    continue;
+                }
+                Ptr<Packet> copy = (*it)->Copy();
+                EmtcRlcHeader hdr;
+                if (copy->RemoveHeader(hdr) > 0)
+                {
+                    out->rlcSegments.push_back(RlcSegRecord{Simulator::Now(),
+                                                            p->rnti,
+                                                            hdr.sduId,
+                                                            hdr.segOffset,
+                                                            hdr.totalSduSize,
+                                                            hdr.payloadSize});
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Socket RX callback recording raw UDP payload bytes received by a UE.
+     *
+     * @param out Destination vector of payload byte arrays.
+     * @param sock Receiving UDP socket.
+     */
+    static void OnUdpSocketRx(std::vector<std::vector<uint8_t>>* out, Ptr<Socket> sock)
+    {
+        while (Ptr<Packet> pkt = sock->Recv())
+        {
+            std::vector<uint8_t> bytes(pkt->GetSize());
+            if (!bytes.empty())
+            {
+                pkt->CopyData(bytes.data(), static_cast<uint32_t>(bytes.size()));
+            }
+            out->push_back(std::move(bytes));
+        }
+    }
+
+    /**
+     * @brief Direct UE RRC DL packet callback recording raw SDU payload bytes.
+     *
+     * @param out Destination vector of payload byte arrays.
+     * @param pkt Reassembled DL packet.
+     */
+    static void OnRrcDlPacketRx(std::vector<std::vector<uint8_t>>* out, Ptr<Packet> pkt)
+    {
+        if (!pkt)
+        {
+            return;
+        }
+        std::vector<uint8_t> bytes(pkt->GetSize());
+        if (!bytes.empty())
+        {
+            pkt->CopyData(bytes.data(), static_cast<uint32_t>(bytes.size()));
+        }
+        out->push_back(std::move(bytes));
+    }
+
+    /**
+     * @brief Direct eNB RRC UL packet callback recording received UL payload bytes and RNTI.
+     *
+     * @param out Destination vector of UL packet records.
+     * @param pkt Reassembled UL packet.
+     * @param rnti Source UE C-RNTI.
+     */
+    static void OnEnbUlPacketRx(std::vector<EnbUlPacketRecord>* out,
+                                Ptr<Packet> pkt,
+                                uint16_t rnti)
+    {
+        if (!pkt)
+        {
+            return;
+        }
+        std::vector<uint8_t> bytes(pkt->GetSize());
+        if (!bytes.empty())
+        {
+            pkt->CopyData(bytes.data(), static_cast<uint32_t>(bytes.size()));
+        }
+        out->push_back(EnbUlPacketRecord{rnti, std::move(bytes)});
+    }
+
+    /**
+     * @brief Count DL scheduling grants for a specific RNTI at or after minAbsSf.
+     *
+     * @param grants Captured scheduling grant list.
+     * @param rnti Target RNTI.
+     * @param minAbsSf Inclusive minimum absolute subframe index.
+     * @return Number of matching DL scheduling grants.
+     */
+    static uint32_t CountDlGrantsForRnti(const std::vector<SchedGrantRecord>& grants,
+                                         uint16_t rnti,
+                                         uint64_t minAbsSf)
+    {
+        uint32_t count = 0;
+        for (const auto& g : grants)
+        {
+            if (!g.isUl && g.rnti == rnti && g.absSf >= minAbsSf)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Count unicast DL MPDCCH/PDSCH signals on the DL channel for rnti at or after minTime.
+     *
+     * @param audit DL channel audit log.
+     * @param rnti Target RNTI.
+     * @param minTime Inclusive minimum timestamp.
+     * @return Number of matching unicast DL signals.
+     */
+    static uint32_t CountUnicastDlSignalsForRnti(const DlChannelAudit& audit,
+                                                 uint16_t rnti,
+                                                 Time minTime)
+    {
+        uint32_t count = 0;
+        for (const auto& s : audit.unicastDlSignals)
+        {
+            if (s.rnti == rnti && s.at >= minTime)
+            {
+                ++count;
+            }
+        }
+        return count;
+    }
+
+    /**
+     * @brief Extract the ordered sequence of distinct RLC sduIds observed on unicast DL_PDSCH for
+     *        a given RNTI, and verify every SDU starts at segOffset == 0 on its first appearance.
+     *
+     * @param audit DL channel audit log.
+     * @param rnti Target RNTI.
+     * @param outAllStartedAtZero Set to false if any SDU's first segment has segOffset != 0.
+     * @return Ordered vector of unique sduIds in first-appearance order.
+     */
+    static std::vector<uint32_t> CollectUniqueRlcSduIds(const DlChannelAudit& audit,
+                                                        uint16_t rnti,
+                                                        bool& outAllStartedAtZero)
+    {
+        outAllStartedAtZero = true;
+        std::vector<uint32_t> order;
+        std::set<uint32_t> seen;
+        for (const auto& seg : audit.rlcSegments)
+        {
+            if (seg.rnti != rnti)
+            {
+                continue;
+            }
+            if (seen.insert(seg.sduId).second)
+            {
+                order.push_back(seg.sduId);
+                if (seg.segOffset != 0)
+                {
+                    outAllStartedAtZero = false;
+                }
+            }
+        }
+        return order;
+    }
+
+    /**
+     * @brief Build a deterministic terrestrial cell with 1 eNB and numUes UEs at 300 m.
+     *
+     * @param streamBase Base RNG stream offset.
+     * @param numUes Number of UE nodes to create.
+     * @param outEnbDev Output eNB NetDevice.
+     * @param outHelper Output EmtcHelper.
+     * @param outEnbNodes Output eNB NodeContainer.
+     * @param outUeNodes Output UE NodeContainer.
+     * @param outEnbDevs Output eNB NetDeviceContainer.
+     * @param outUeDevs Output UE NetDeviceContainer.
+     */
+    static void BuildTerrestrialCell(int64_t streamBase,
+                                     uint32_t numUes,
+                                     Ptr<EmtcEnbNetDevice>& outEnbDev,
+                                     Ptr<EmtcHelper>& outHelper,
+                                     NodeContainer& outEnbNodes,
+                                     NodeContainer& outUeNodes,
+                                     NetDeviceContainer& outEnbDevs,
+                                     NetDeviceContainer& outUeDevs)
+    {
+        outEnbNodes.Create(1);
+        outUeNodes.Create(numUes);
+
+        MobilityHelper mob;
+        Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+        pos->Add(Vector(0.0, 0.0, 25.0));
+        for (uint32_t i = 0; i < numUes; ++i)
+        {
+            pos->Add(Vector(300.0 + 20.0 * static_cast<double>(i), 0.0, 1.5));
+        }
+        mob.SetPositionAllocator(pos);
+        mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+        mob.Install(outEnbNodes);
+        mob.Install(outUeNodes);
+
+        outHelper = CreateObject<EmtcHelper>();
+        outHelper->SetCarrierConfiguration(1.8e9, 1.71e9, 25);
+        outEnbDevs = outHelper->InstallEnbDevice(outEnbNodes);
+        outUeDevs = outHelper->InstallUeDevice(outUeNodes);
+        outHelper->AssignStreams(outEnbDevs, streamBase);
+        outHelper->AssignStreams(outUeDevs, streamBase + 20);
+
+        outEnbDev = DynamicCast<EmtcEnbNetDevice>(outEnbDevs.Get(0));
+    }
+
+    /**
+     * @brief Sub-test 1: Full terrestrial eDRX PTW workflow over IPv4/UDP
+     *        (SetUeDlReachability(oldRnti, false) -> SendDlData -> SetUeDlReachability(oldRnti, true)):
+     *        verifies zero premature unicast DL-SCH to stale oldRnti during paging/RACH,
+     *        mid-RACH MT DL buffering, RLC SDU migration with fresh sduIds starting at 1,
+     *        multi-TB segmentation integrity, and post-reconnect IPv4/RLC continuity.
+     */
+    void VerifyEdrxPtwPagingGatingAndRlcMigrationOverIpv4()
+    {
+        std::vector<RrcTransition> transitions;
+        std::vector<SchedGrantRecord> schedGrants;
+        DlChannelAudit dlAudit;
+        std::vector<std::vector<uint8_t>> rxUdpPayloads;
+
+        uint64_t imsi = 0;
+        uint16_t oldRnti = 0;
+        EmtcRrcState stateAt500 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt500 = 999;
+        uint16_t phyRntiAt500 = 999;
+        bool inEdrxAt500 = false;
+        std::size_t rxCountAt500 = 0;
+
+        EmtcRrcState stateAt980 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt980 = 999;
+        bool reachableAt980 = false;
+        bool inEdrxAt980 = true;
+        std::size_t rxCountAt980 = 999;
+
+        EmtcRrcState stateAt983 = EmtcRrcState::RRC_IDLE;
+        uint16_t rntiAt983 = 999;
+
+        EmtcRrcState stateAt1080 = EmtcRrcState::RRC_IDLE;
+        uint16_t newRnti = 0;
+        uint16_t enbLookupRnti = 0;
+        uint64_t rachSuccessAtEnd = 0;
+        uint64_t dlRlcRxCountAtEnd = 0;
+        uint64_t dupDropsAtEnd = 999;
+        bool allUdpSendsOk = true;
+
+        {
+            SimGuard simGuard;
+            NodeContainer enbNodes;
+            NodeContainer ueNodes;
+            NetDeviceContainer enbDevs;
+            NetDeviceContainer ueDevs;
+            Ptr<EmtcHelper> helper;
+            Ptr<EmtcEnbNetDevice> enbDev;
+
+            BuildTerrestrialCell(8100,
+                                 1,
+                                 enbDev,
+                                 helper,
+                                 enbNodes,
+                                 ueNodes,
+                                 enbDevs,
+                                 ueDevs);
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            Ptr<Node> remoteHost = CreateObject<Node>();
+
+            // Inactivity=200 ms, PTW=150 ms, eDRX cycle=700 ms (sleep duration=550 ms).
+            // Pre-IDLE DL finishes ~40 ms -> IDLE+PTW1 ~240..390 ms -> EDRX_SLEEP ~390..940 ms ->
+            // PTW2 ~940..1090 ms.
+            EmtcHelper::EnableEdrx(ueDev,
+                                   MilliSeconds(700),
+                                   MilliSeconds(150),
+                                   MilliSeconds(200));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            imsi = ueDev->GetImsi();
+            oldRnti = ueDev->GetRrc()->GetRnti();
+
+            Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+            Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(enbDev, ueDevs, remoteHost);
+            const Ipv4Address ueIp = ueIfs.GetAddress(0);
+            constexpr uint16_t kPort = 9001;
+
+            Ptr<Socket> rxSock = Socket::CreateSocket(ueNodes.Get(0), UdpSocketFactory::GetTypeId());
+            rxSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), kPort));
+            rxSock->SetRecvCallback(MakeBoundCallback(&OnUdpSocketRx, &rxUdpPayloads));
+
+            Ptr<Socket> txSock = Socket::CreateSocket(remoteHost, UdpSocketFactory::GetTypeId());
+            txSock->Connect(InetSocketAddress(ueIp, kPort));
+
+            auto stateCb = MakeBoundCallback(&OnRrcStateChange, &transitions);
+            auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+            auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+            ueDev->GetRrc()->TraceConnectWithoutContext("RrcStateChange", stateCb);
+            enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+            helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+            simGuard.cleanups.push_back(
+                [ueDev, enbDev, helper, rxSock, txSock, stateCb, schedCb, dlChCb]() {
+                    rxSock->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                    rxSock->Close();
+                    txSock->Close();
+                    ueDev->GetRrc()->TraceDisconnectWithoutContext("RrcStateChange", stateCb);
+                    enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+                });
+
+            auto sendUdp = [txSock, &allUdpSendsOk](uint8_t tag, uint32_t sz) {
+                Ptr<Packet> pkt = MakeTaggedPacket(tag, sz);
+                if (txSock->Send(pkt) != static_cast<int>(sz))
+                {
+                    allUdpSendsOk = false;
+                }
+            };
+
+            // Phase A: Deliver 2 pre-IDLE DL packets while RRC_CONNECTED (advances oldRnti's
+            // eNB dlRlc m_nextSduId to 3 and populates UE m_deliveredSduSet with {1, 2}).
+            Simulator::Schedule(MilliSeconds(10), [sendUdp]() { sendUdp(0x11, 40); });
+            Simulator::Schedule(MilliSeconds(30), [sendUdp]() { sendUdp(0x12, 44); });
+
+            // Phase B: UE in EDRX_SLEEP -> mark unreachable and buffer 3 MT DL packets via
+            // IPv4 SendDlData (including 300-byte packet requiring multi-TB Cat-M1 segmentation).
+            Simulator::Schedule(MilliSeconds(500), [&]() {
+                auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                stateAt500 = ueDev->GetRrc()->GetState();
+                rntiAt500 = ueDev->GetRrc()->GetRnti();
+                phyRntiAt500 = ueDev->GetPhy()->GetRnti();
+                inEdrxAt500 = ps->IsInEdrxSleep();
+                rxCountAt500 = rxUdpPayloads.size();
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+            });
+            Simulator::Schedule(MilliSeconds(510), [sendUdp]() { sendUdp(0xA1, 48); });
+            Simulator::Schedule(MilliSeconds(530), [sendUdp]() { sendUdp(0xB2, 300); });
+            Simulator::Schedule(MilliSeconds(550), [sendUdp]() { sendUdp(0xC3, 64); });
+
+            // Phase C: UE enters PTW #2 (RRC_IDLE, m_rnti==0, reachable) -> network triggers
+            // paging via SetUeDlReachability(oldRnti, true).
+            Simulator::Schedule(MilliSeconds(980), [&]() {
+                auto ps = ueDev->GetRrc()->GetPowerSavingModel();
+                stateAt980 = ueDev->GetRrc()->GetState();
+                rntiAt980 = ueDev->GetRrc()->GetRnti();
+                reachableAt980 = ps->IsReachableForDl();
+                inEdrxAt980 = ps->IsInEdrxSleep();
+                rxCountAt980 = rxUdpPayloads.size();
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, true);
+            });
+
+            // Mid-RACH arrival: while UE is in RRC_CONNECTING with m_rnti == 0 executing 4-step
+            // OTA RACH, another MT DL packet arrives via IPv4 SendDlData.
+            Simulator::Schedule(MilliSeconds(983), [&, sendUdp]() {
+                stateAt983 = ueDev->GetRrc()->GetState();
+                rntiAt983 = ueDev->GetRrc()->GetRnti();
+                sendUdp(0xD4, 56);
+            });
+
+            // Phase D: Post-reconnect continuity on newRnti via IPv4 SendDlData.
+            Simulator::Schedule(MilliSeconds(1080), [&, sendUdp]() {
+                stateAt1080 = ueDev->GetRrc()->GetState();
+                newRnti = ueDev->GetRrc()->GetRnti();
+                enbLookupRnti = enbDev->GetRrc()->GetRntiByImsi(imsi);
+                sendUdp(0xE5, 72);
+            });
+
+            Simulator::Schedule(MilliSeconds(1160), [&]() {
+                rachSuccessAtEnd = enbDev->GetMac()->GetRachSuccessCount();
+                dlRlcRxCountAtEnd = ueDev->GetRrc()->GetDlRlc()->GetRxSduCount();
+                dupDropsAtEnd = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+            });
+
+            Simulator::Stop(MilliSeconds(1180));
+            Simulator::Run();
+        }
+
+        // Preconditions (verify clean eDRX sleep, PTW entry, OTA Paging, and OTA RACH).
+        NS_TEST_EXPECT_MSG_EQ(allUdpSendsOk, true, "1: All RemoteHost UDP sends must succeed");
+        NS_TEST_EXPECT_MSG_NE(oldRnti, 0u, "1: Initial attach must assign non-zero oldRnti");
+        NS_TEST_EXPECT_MSG_EQ(stateAt500, EmtcRrcState::RRC_IDLE, "1: UE must be RRC_IDLE at 500 ms");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt500, 0u, "1: UE RRC RNTI must be 0 in EDRX_SLEEP");
+        NS_TEST_EXPECT_MSG_EQ(phyRntiAt500, 0u, "1: UE PHY RNTI must be 0 in EDRX_SLEEP");
+        NS_TEST_EXPECT_MSG_EQ(inEdrxAt500, true, "1: UE must be in EDRX_SLEEP at 500 ms");
+        NS_TEST_EXPECT_MSG_EQ(rxCountAt500, 2u, "1: Both pre-IDLE DL packets must arrive before sleep");
+        NS_TEST_EXPECT_MSG_EQ(stateAt980, EmtcRrcState::RRC_IDLE, "1: UE must be RRC_IDLE in PTW #2");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt980, 0u, "1: UE RNTI must still be 0 in PTW #2 before paging");
+        NS_TEST_EXPECT_MSG_EQ(reachableAt980, true, "1: UE must be reachable for DL in PTW #2");
+        NS_TEST_EXPECT_MSG_EQ(inEdrxAt980, false, "1: UE must have exited eDRX sleep in PTW #2");
+        NS_TEST_EXPECT_MSG_EQ(rxCountAt980, 2u, "1: Zero DL packets may deliver while unreachable");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateAt983,
+            EmtcRrcState::RRC_CONNECTING,
+            "1: Paged IDLE UE must be in RRC_CONNECTING executing 4-step OTA RACH at t=983 ms");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt983, 0u, "1: UE RNTI must stay 0 mid-RACH at t=983 ms");
+
+        // Verify exactly 1 OTA Paging message for this UE was emitted at SetUeDlReachability(true).
+        uint32_t pagingsForUe = 0;
+        for (const auto& pg : dlAudit.pagings)
+        {
+            if (pg.imsi == imsi && pg.at >= MilliSeconds(980))
+            {
+                ++pagingsForUe;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            pagingsForUe,
+            1u,
+            "1: SetUeDlReachability(oldRnti, true) with buffered MT DL must send 1 OTA Paging");
+
+        // Sub-bug (1) assertions (TS 36.331 Sec. 5.3.2 / 5.3.3): zero unicast DL-SCH to stale oldRnti.
+        const uint32_t staleDlGrants = CountDlGrantsForRnti(schedGrants, oldRnti, 500);
+        const uint32_t staleDlSignals =
+            CountUnicastDlSignalsForRnti(dlAudit, oldRnti, MilliSeconds(500));
+        NS_TEST_EXPECT_MSG_EQ(
+            staleDlGrants,
+            0u,
+            "1: eNB MAC must schedule 0 unicast DL grants to stale oldRnti during paging/RACH");
+        NS_TEST_EXPECT_MSG_EQ(
+            staleDlSignals,
+            0u,
+            "1: eNB PHY must transmit 0 unicast DL MPDCCH/PDSCH to stale oldRnti during paging/RACH");
+
+        // Verify 4-step OTA RACH re-admission onto fresh newRnti != oldRnti.
+        bool sawDirectIdleToConnected = false;
+        bool sawConnectingToConnected = false;
+        for (const auto& tr : transitions)
+        {
+            if (tr.at >= MilliSeconds(980))
+            {
+                if (tr.oldState == EmtcRrcState::RRC_IDLE &&
+                    tr.newState == EmtcRrcState::RRC_CONNECTED)
+                {
+                    sawDirectIdleToConnected = true;
+                }
+                if (tr.oldState == EmtcRrcState::RRC_CONNECTING &&
+                    tr.newState == EmtcRrcState::RRC_CONNECTED)
+                {
+                    sawConnectingToConnected = true;
+                }
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(sawDirectIdleToConnected,
+                              false,
+                              "1: Direct RRC_IDLE -> RRC_CONNECTED teleport is forbidden");
+        NS_TEST_EXPECT_MSG_EQ(sawConnectingToConnected,
+                              true,
+                              "1: Paged UE must transition RRC_CONNECTING -> RRC_CONNECTED");
+        NS_TEST_EXPECT_MSG_EQ(stateAt1080,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "1: UE must be RRC_CONNECTED after paging RACH");
+        NS_TEST_EXPECT_MSG_NE(newRnti, 0u, "1: Paging RACH must assign non-zero newRnti");
+        NS_TEST_EXPECT_MSG_NE(newRnti, oldRnti, "1: Paging RACH must allocate fresh newRnti != oldRnti");
+        NS_TEST_EXPECT_MSG_EQ(enbLookupRnti,
+                              newRnti,
+                              "1: eNB RRC IMSI->RNTI mapping must point to newRnti");
+        NS_TEST_EXPECT_MSG_EQ(rachSuccessAtEnd,
+                              1u,
+                              "1: eNB must record 1 OTA RACH completion for paging wake-up");
+
+        // Sub-bug (2) assertions (TS 36.331 Sec. 5.3.8.3): migrated SDUs must use fresh sduIds
+        // starting at 1 on newRnti, preserve multi-TB segmentation, and deliver 100% intact.
+        bool allNewSdusStartAtOffset0 = false;
+        const std::vector<uint32_t> newRntiSduIds =
+            CollectUniqueRlcSduIds(dlAudit, newRnti, allNewSdusStartAtOffset0);
+        const std::vector<uint32_t> expectedSduIds = {1u, 2u, 3u, 4u, 5u};
+        NS_TEST_EXPECT_MSG_EQ(
+            allNewSdusStartAtOffset0,
+            true,
+            "1: Every migrated and post-reconnect SDU on newRnti must start at segOffset == 0");
+        NS_TEST_EXPECT_MSG_EQ(
+            newRntiSduIds.size(),
+            expectedSduIds.size(),
+            "1: newRnti must transmit all 4 migrated MT DL SDUs + 1 post-reconnect SDU");
+        for (std::size_t i = 0; i < std::min(newRntiSduIds.size(), expectedSduIds.size()); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                newRntiSduIds[i],
+                expectedSduIds[i],
+                "1: Migrated MT DL SDUs on newRnti must carry fresh monotonic sduIds starting at 1");
+        }
+
+        // Verify the 300-byte migrated SDU (sduId=2) actually spanned multiple Cat-M1 TBs on newRnti.
+        uint32_t segCountForLargeSdu = 0;
+        for (const auto& seg : dlAudit.rlcSegments)
+        {
+            if (seg.rnti == newRnti && seg.sduId == 2u)
+            {
+                ++segCountForLargeSdu;
+            }
+        }
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            segCountForLargeSdu,
+            2u,
+            "1: Migrated 300-byte MT DL packet must segment across >= 2 Cat-M1 TBs on newRnti");
+
+        // Verify 100% end-to-end delivery and byte-for-byte FIFO integrity of all 7 UDP packets.
+        const std::array<std::pair<uint8_t, uint32_t>, 7> expectedPackets = {{
+            {0x11, 40},
+            {0x12, 44},
+            {0xA1, 48},
+            {0xB2, 300},
+            {0xC3, 64},
+            {0xD4, 56},
+            {0xE5, 72},
+        }};
+        NS_TEST_EXPECT_MSG_EQ(
+            rxUdpPayloads.size(),
+            expectedPackets.size(),
+            "1: UE must receive 100% of pre-IDLE (2) + buffered MT DL (4) + post-reconnect (1) UDP packets");
+        for (std::size_t i = 0; i < std::min(rxUdpPayloads.size(), expectedPackets.size()); ++i)
+        {
+            const std::vector<uint8_t> want =
+                MakeTaggedBytes(expectedPackets[i].first, expectedPackets[i].second);
+            NS_TEST_EXPECT_MSG_EQ(rxUdpPayloads[i].size(),
+                                  want.size(),
+                                  "1: Received UDP payload size mismatch at index " << i);
+            NS_TEST_EXPECT_MSG_EQ(rxUdpPayloads[i] == want,
+                                  true,
+                                  "1: Received UDP payload bytes mismatch at index " << i);
+        }
+        NS_TEST_EXPECT_MSG_EQ(dlRlcRxCountAtEnd,
+                              7u,
+                              "1: UE DL RLC must reassemble all 7 SDUs without loss");
+        NS_TEST_EXPECT_MSG_EQ(dupDropsAtEnd,
+                              0u,
+                              "1: UE DL RLC must incur 0 duplicate RX drops on migrated/post-RACH SDUs");
+    }
+
+    /**
+     * @brief Sub-test 2: Failed paging under UL radio blockage must NOT drain oldRnti DL RLC
+     *        buffer; buffered MT DL SDUs remain preserved and are 100% delivered when UL recovers
+     *        and a subsequent PTW paging triggers RACH.
+     */
+    void VerifyFailedPagingUnderUlBlockagePreservesBufferForNextPtw()
+    {
+        std::vector<SchedGrantRecord> schedGrants;
+        DlChannelAudit dlAudit;
+        std::vector<std::vector<uint8_t>> rxPayloads;
+
+        uint64_t imsi = 0;
+        uint16_t oldRnti = 0;
+        EmtcRrcState stateAt250 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt250 = 999;
+
+        EmtcRrcState stateAt3550 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt3550 = 999;
+        uint64_t rachSuccessAt3550 = 999;
+        uint32_t rachAttemptsAt3550 = 0;
+        std::size_t rxCountAt3550 = 999;
+
+        EmtcRrcState stateAt3680 = EmtcRrcState::RRC_IDLE;
+        uint16_t newRnti = 0;
+        uint64_t rachSuccessAt3680 = 0;
+        uint64_t dupDropsAt3680 = 999;
+        bool enqueue1Ok = false;
+        bool enqueue2Ok = false;
+
+        {
+            SimGuard simGuard;
+            NodeContainer enbNodes;
+            NodeContainer ueNodes;
+            NetDeviceContainer enbDevs;
+            NetDeviceContainer ueDevs;
+            Ptr<EmtcHelper> helper;
+            Ptr<EmtcEnbNetDevice> enbDev;
+
+            BuildTerrestrialCell(8200,
+                                 1,
+                                 enbDev,
+                                 helper,
+                                 enbNodes,
+                                 ueNodes,
+                                 enbDevs,
+                                 ueDevs);
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+
+            // Keep UE in RRC_IDLE (long T3324=10 s) after 200 ms inactivity so we can test
+            // failed paging under UL outage followed by UL recovery and a second paging attempt.
+            EmtcHelper::EnablePsm(ueDev, Seconds(10.0), Seconds(20.0), MilliSeconds(200));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            imsi = ueDev->GetImsi();
+            oldRnti = ueDev->GetRrc()->GetRnti();
+
+            auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+            auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+            enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+            helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+            ueDev->GetRrc()->SetDlPacketRxCallback(MakeBoundCallback(&OnRrcDlPacketRx, &rxPayloads));
+            simGuard.cleanups.push_back([ueDev, enbDev, helper, schedCb, dlChCb]() {
+                ueDev->GetRrc()->SetDlPacketRxCallback(MakeNullCallback<void, Ptr<Packet>>());
+                enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+            });
+
+            // At t=250 ms: UE is RRC_IDLE (m_rnti==0); block UL, mark unreachable, buffer 2 MT DL SDUs.
+            Simulator::Schedule(MilliSeconds(250), [&]() {
+                stateAt250 = ueDev->GetRrc()->GetState();
+                rntiAt250 = ueDev->GetRrc()->GetRnti();
+                enbDev->GetPhy()->GetUlSpectrumPhy()->SetExtraRxLossDb(150.0);
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                enqueue1Ok = enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x21, 50));
+                enqueue2Ok = enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x22, 90));
+            });
+
+            // First paging attempt under 150 dB UL outage -> RACH exhausts without connecting.
+            Simulator::Schedule(MilliSeconds(300), [enbDev, oldRnti]() {
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, true);
+            });
+
+            // At t=3550 ms: RACH has exhausted back to RRC_IDLE; restore UL and trigger next PTW.
+            Simulator::Schedule(MilliSeconds(3550), [&]() {
+                stateAt3550 = ueDev->GetRrc()->GetState();
+                rntiAt3550 = ueDev->GetRrc()->GetRnti();
+                rachSuccessAt3550 = enbDev->GetMac()->GetRachSuccessCount();
+                rachAttemptsAt3550 = ueDev->GetMac()->GetRachAttempts();
+                rxCountAt3550 = rxPayloads.size();
+
+                enbDev->GetPhy()->GetUlSpectrumPhy()->SetExtraRxLossDb(0.0);
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                enbDev->GetMac()->SetUeDlReachability(oldRnti, true);
+            });
+
+            // Sample at t=3680 ms: after recovery RACH (~3568 ms) and 2 MT DL packets (~3585 ms),
+            // well before the 200 ms post-recovery inactivity timer expires (~3785 ms).
+            Simulator::Schedule(MilliSeconds(3680), [&]() {
+                stateAt3680 = ueDev->GetRrc()->GetState();
+                newRnti = ueDev->GetRrc()->GetRnti();
+                rachSuccessAt3680 = enbDev->GetMac()->GetRachSuccessCount();
+                dupDropsAt3680 = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+            });
+
+            Simulator::Stop(MilliSeconds(3700));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(stateAt250, EmtcRrcState::RRC_IDLE, "2: UE must be RRC_IDLE at 250 ms");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt250, 0u, "2: C-RNTI must be 0 in RRC_IDLE at 250 ms");
+        NS_TEST_EXPECT_MSG_EQ(enqueue1Ok, true, "2: First MT DL packet must enqueue on oldRnti");
+        NS_TEST_EXPECT_MSG_EQ(enqueue2Ok, true, "2: Second MT DL packet must enqueue on oldRnti");
+
+        NS_TEST_EXPECT_MSG_EQ(
+            stateAt3550,
+            EmtcRrcState::RRC_IDLE,
+            "2: UE must return to RRC_IDLE after failed paging RACH under UL outage");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt3550, 0u, "2: C-RNTI must remain 0 after failed paging RACH");
+        NS_TEST_EXPECT_MSG_EQ(rachSuccessAt3550,
+                              0u,
+                              "2: Zero RACH completions allowed under 150 dB UL outage");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(rachAttemptsAt3550,
+                                    1u,
+                                    "2: First paging must trigger UE RACH attempts");
+        NS_TEST_EXPECT_MSG_EQ(rxCountAt3550,
+                              0u,
+                              "2: Zero MT DL packets may be delivered while UE never connected");
+
+        // Zero unicast DL-SCH grants/signals to stale oldRnti across BOTH the failed paging and
+        // the successful recovery paging!
+        const uint32_t staleDlGrants = CountDlGrantsForRnti(schedGrants, oldRnti, 250);
+        const uint32_t staleDlSignals =
+            CountUnicastDlSignalsForRnti(dlAudit, oldRnti, MilliSeconds(250));
+        NS_TEST_EXPECT_MSG_EQ(
+            staleDlGrants,
+            0u,
+            "2: eNB must never schedule unicast DL-SCH to stale oldRnti during/after failed paging");
+        NS_TEST_EXPECT_MSG_EQ(
+            staleDlSignals,
+            0u,
+            "2: eNB must never transmit unicast DL MPDCCH/PDSCH to stale oldRnti");
+
+        // Verify 2 OTA Pagings occurred (initial failed attempt + retry on recovered PTW).
+        uint32_t pagingsForUe = 0;
+        for (const auto& pg : dlAudit.pagings)
+        {
+            if (pg.imsi == imsi && pg.at >= MilliSeconds(300))
+            {
+                ++pagingsForUe;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(
+            pagingsForUe,
+            2u,
+            "2: Preserved buffer must trigger a second OTA Paging on the recovered PTW");
+
+        NS_TEST_EXPECT_MSG_EQ(stateAt3680,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "2: UE must connect on recovered PTW paging RACH");
+        NS_TEST_EXPECT_MSG_NE(newRnti, 0u, "2: Recovery RACH must assign non-zero newRnti");
+        NS_TEST_EXPECT_MSG_NE(newRnti, oldRnti, "2: Recovery RACH must assign fresh newRnti");
+        NS_TEST_EXPECT_MSG_EQ(rachSuccessAt3680,
+                              1u,
+                              "2: Recovery RACH must record 1 eNB RACH completion");
+
+        bool allStartZero = false;
+        const std::vector<uint32_t> sduIds =
+            CollectUniqueRlcSduIds(dlAudit, newRnti, allStartZero);
+        NS_TEST_EXPECT_MSG_EQ(allStartZero, true, "2: Migrated SDUs must start at segOffset == 0");
+        NS_TEST_EXPECT_MSG_EQ(sduIds.size(), 2u, "2: Both preserved SDUs must transmit on newRnti");
+        if (sduIds.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(sduIds[0], 1u, "2: First migrated SDU must have sduId == 1");
+            NS_TEST_EXPECT_MSG_EQ(sduIds[1], 2u, "2: Second migrated SDU must have sduId == 2");
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(
+            rxPayloads.size(),
+            2u,
+            "2: Both MT DL packets buffered before failed paging must arrive after recovery RACH");
+        if (rxPayloads.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxPayloads[0] == MakeTaggedBytes(0x21, 50),
+                                  true,
+                                  "2: First preserved MT DL payload bytes must match");
+            NS_TEST_EXPECT_MSG_EQ(rxPayloads[1] == MakeTaggedBytes(0x22, 90),
+                                  true,
+                                  "2: Second preserved MT DL payload bytes must match");
+        }
+        NS_TEST_EXPECT_MSG_EQ(dupDropsAt3680, 0u, "2: Zero duplicate RX drops on recovery");
+    }
+
+    /**
+     * @brief Sub-test 3: 3GPP TS 24.301 Sec. 5.3.11 PSM wake-up paths (without explicit paging):
+     *        (3a) T3412 periodic TAU OTA RACH wake-up migrates buffered MT DL SDUs from oldRnti to
+     *             newRnti with fresh sduIds starting at 1, and
+     *        (3b) MO UL SendUlData OTA RACH wake-up from RRC_PSM migrates buffered MT DL SDUs and
+     *             delivers both the MO UL packet and all buffered MT DL packets.
+     */
+    void VerifyPsmPeriodicTauAndMoWakeupMigrateBufferedMtDl()
+    {
+        // Part 3a: PSM -> T3412 periodic TAU wake-up -> AdmitUe migrates buffered MT DL SDUs.
+        {
+            std::vector<SchedGrantRecord> schedGrants;
+            DlChannelAudit dlAudit;
+            std::vector<std::vector<uint8_t>> rxPayloads;
+
+            uint16_t oldRnti = 0;
+            EmtcRrcState stateAt450 = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiAt450 = 999;
+            bool inPsmAt450 = false;
+            std::size_t rxAt450 = 0;
+
+            EmtcRrcState stateAt950 = EmtcRrcState::RRC_PSM;
+            uint16_t newRnti = 0;
+            uint64_t rachSuccessAt950 = 0;
+            uint64_t dupDropsAt950 = 999;
+            bool enq1Ok = false;
+            bool enq2Ok = false;
+
+            {
+                SimGuard simGuard;
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+
+                BuildTerrestrialCell(8300,
+                                     1,
+                                     enbDev,
+                                     helper,
+                                     enbNodes,
+                                     ueNodes,
+                                     enbDevs,
+                                     ueDevs);
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+
+                // Inactivity=200 ms, T3324=150 ms, T3412=600 ms.
+                // Pre-PSM DL at 10 ms (~16 ms RX) -> IDLE ~216 ms -> PSM ~366 ms -> TAU ~816 ms.
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(150),
+                                      MilliSeconds(600),
+                                      MilliSeconds(200));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                oldRnti = ueDev->GetRrc()->GetRnti();
+
+                auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+                auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+                helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+                ueDev->GetRrc()->SetDlPacketRxCallback(
+                    MakeBoundCallback(&OnRrcDlPacketRx, &rxPayloads));
+                simGuard.cleanups.push_back([ueDev, enbDev, helper, schedCb, dlChCb]() {
+                    ueDev->GetRrc()->SetDlPacketRxCallback(MakeNullCallback<void, Ptr<Packet>>());
+                    enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+                });
+
+                // Pre-PSM connected DL packet (advances oldRnti m_nextSduId to 2).
+                Simulator::Schedule(MilliSeconds(10), [enbDev, oldRnti]() {
+                    enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x30, 36));
+                });
+
+                // While UE is in RRC_PSM: mark unreachable and buffer 2 MT DL packets.
+                Simulator::Schedule(MilliSeconds(450), [&]() {
+                    stateAt450 = ueDev->GetRrc()->GetState();
+                    rntiAt450 = ueDev->GetRrc()->GetRnti();
+                    inPsmAt450 = ueDev->GetRrc()->GetPowerSavingModel()->IsInPsm();
+                    rxAt450 = rxPayloads.size();
+                    enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                    enq1Ok =
+                        enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x31, 52));
+                    enq2Ok =
+                        enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x32, 140));
+                });
+
+                // After T3412 TAU (~816 ms) + OTA RACH + migrated DL delivery (~840..880 ms).
+                Simulator::Schedule(MilliSeconds(950), [&]() {
+                    stateAt950 = ueDev->GetRrc()->GetState();
+                    newRnti = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAt950 = enbDev->GetMac()->GetRachSuccessCount();
+                    dupDropsAt950 = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+                });
+
+                Simulator::Stop(MilliSeconds(970));
+                Simulator::Run();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(stateAt450,
+                                  EmtcRrcState::RRC_PSM,
+                                  "3a: UE must be in RRC_PSM at 450 ms");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt450, 0u, "3a: C-RNTI must be 0 in RRC_PSM");
+            NS_TEST_EXPECT_MSG_EQ(inPsmAt450, true, "3a: Power model must be in PSM_SLEEP");
+            NS_TEST_EXPECT_MSG_EQ(rxAt450, 1u, "3a: Pre-PSM DL packet must arrive before PSM");
+            NS_TEST_EXPECT_MSG_EQ(enq1Ok && enq2Ok,
+                                  true,
+                                  "3a: Both MT DL packets must enqueue during PSM");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountDlGrantsForRnti(schedGrants, oldRnti, 450),
+                0u,
+                "3a: Zero unicast DL grants may be scheduled to oldRnti while UE is in PSM");
+            NS_TEST_EXPECT_MSG_EQ(stateAt950,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "3a: UE must be RRC_CONNECTED after T3412 TAU OTA RACH");
+            NS_TEST_EXPECT_MSG_NE(newRnti, 0u, "3a: TAU RACH must assign non-zero newRnti");
+            NS_TEST_EXPECT_MSG_NE(newRnti, oldRnti, "3a: TAU RACH must assign fresh newRnti");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAt950,
+                                  1u,
+                                  "3a: eNB must record 1 OTA TAU RACH completion");
+
+            bool allStartZero = false;
+            const std::vector<uint32_t> sduIds =
+                CollectUniqueRlcSduIds(dlAudit, newRnti, allStartZero);
+            NS_TEST_EXPECT_MSG_EQ(allStartZero,
+                                  true,
+                                  "3a: Migrated TAU SDUs must start at segOffset == 0");
+            NS_TEST_EXPECT_MSG_EQ(sduIds.size(),
+                                  2u,
+                                  "3a: Both buffered MT DL SDUs must transmit on newRnti after TAU");
+            if (sduIds.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(sduIds[0],
+                                      1u,
+                                      "3a: First migrated SDU on TAU newRnti must start at sduId 1");
+                NS_TEST_EXPECT_MSG_EQ(sduIds[1],
+                                      2u,
+                                      "3a: Second migrated SDU on TAU newRnti must have sduId 2");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rxPayloads.size(),
+                3u,
+                "3a: UE must receive pre-PSM packet (1) + both PSM-buffered MT DL packets (2) after TAU");
+            if (rxPayloads.size() >= 3u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxPayloads[0] == MakeTaggedBytes(0x30, 36),
+                                      true,
+                                      "3a: Pre-PSM packet bytes must match");
+                NS_TEST_EXPECT_MSG_EQ(rxPayloads[1] == MakeTaggedBytes(0x31, 52),
+                                      true,
+                                      "3a: First TAU-migrated MT DL packet bytes must match");
+                NS_TEST_EXPECT_MSG_EQ(rxPayloads[2] == MakeTaggedBytes(0x32, 140),
+                                      true,
+                                      "3a: Second TAU-migrated MT DL packet bytes must match");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dupDropsAt950, 0u, "3a: Zero duplicate RX drops after TAU");
+        }
+
+        // Part 3b: PSM -> MO UL SendUlData wake-up -> AdmitUe migrates buffered MT DL SDUs and
+        //          delivers both MO UL and buffered MT DL packets on newRnti.
+        {
+            std::vector<SchedGrantRecord> schedGrants;
+            DlChannelAudit dlAudit;
+            std::vector<std::vector<uint8_t>> rxDlPayloads;
+            std::vector<EnbUlPacketRecord> rxUlPackets;
+
+            uint16_t oldRnti = 0;
+            EmtcRrcState stateAt420 = EmtcRrcState::RRC_CONNECTED;
+            uint16_t rntiAt420 = 999;
+            bool inPsmAt420 = false;
+
+            EmtcRrcState stateAt650 = EmtcRrcState::RRC_PSM;
+            uint16_t newRnti = 0;
+            uint64_t rachSuccessAt650 = 0;
+            uint64_t dupDropsAt650 = 999;
+            bool enq1Ok = false;
+            bool enq2Ok = false;
+
+            {
+                SimGuard simGuard;
+                NodeContainer enbNodes;
+                NodeContainer ueNodes;
+                NetDeviceContainer enbDevs;
+                NetDeviceContainer ueDevs;
+                Ptr<EmtcHelper> helper;
+                Ptr<EmtcEnbNetDevice> enbDev;
+
+                BuildTerrestrialCell(8350,
+                                     1,
+                                     enbDev,
+                                     helper,
+                                     enbNodes,
+                                     ueNodes,
+                                     enbDevs,
+                                     ueDevs);
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+
+                // Inactivity=200 ms -> IDLE at 200 ms; T3324=150 ms -> PSM at 350 ms.
+                EmtcHelper::EnablePsm(ueDev,
+                                      MilliSeconds(150),
+                                      Seconds(10.0),
+                                      MilliSeconds(200));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+                oldRnti = ueDev->GetRrc()->GetRnti();
+
+                auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+                auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+                helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+                ueDev->GetRrc()->SetDlPacketRxCallback(
+                    MakeBoundCallback(&OnRrcDlPacketRx, &rxDlPayloads));
+                enbDev->GetRrc()->SetUlPacketRxCallback(
+                    MakeBoundCallback(&OnEnbUlPacketRx, &rxUlPackets));
+                simGuard.cleanups.push_back([ueDev, enbDev, helper, schedCb, dlChCb]() {
+                    ueDev->GetRrc()->SetDlPacketRxCallback(MakeNullCallback<void, Ptr<Packet>>());
+                    enbDev->GetRrc()->SetUlPacketRxCallback(
+                        MakeNullCallback<void, Ptr<Packet>, uint16_t>());
+                    enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+                });
+
+                Simulator::Schedule(MilliSeconds(420), [&]() {
+                    stateAt420 = ueDev->GetRrc()->GetState();
+                    rntiAt420 = ueDev->GetRrc()->GetRnti();
+                    inPsmAt420 = ueDev->GetRrc()->GetPowerSavingModel()->IsInPsm();
+                    enbDev->GetMac()->SetUeDlReachability(oldRnti, false);
+                    enq1Ok =
+                        enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x41, 48));
+                    enq2Ok =
+                        enbDev->GetRrc()->SendDlDataToRnti(oldRnti, MakeTaggedPacket(0x42, 80));
+                });
+
+                // MO UL wake-up from RRC_PSM at t=500 ms.
+                Simulator::Schedule(MilliSeconds(500), [ueDev]() {
+                    ueDev->GetRrc()->SendUlData(MakeTaggedPacket(0x99, 64));
+                });
+
+                Simulator::Schedule(MilliSeconds(650), [&]() {
+                    stateAt650 = ueDev->GetRrc()->GetState();
+                    newRnti = ueDev->GetRrc()->GetRnti();
+                    rachSuccessAt650 = enbDev->GetMac()->GetRachSuccessCount();
+                    dupDropsAt650 = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+                });
+
+                Simulator::Stop(MilliSeconds(670));
+                Simulator::Run();
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(stateAt420,
+                                  EmtcRrcState::RRC_PSM,
+                                  "3b: UE must be in RRC_PSM at 420 ms");
+            NS_TEST_EXPECT_MSG_EQ(rntiAt420, 0u, "3b: C-RNTI must be 0 in RRC_PSM");
+            NS_TEST_EXPECT_MSG_EQ(inPsmAt420, true, "3b: Power model must be in PSM_SLEEP");
+            NS_TEST_EXPECT_MSG_EQ(enq1Ok && enq2Ok,
+                                  true,
+                                  "3b: Both MT DL packets must enqueue during PSM");
+            NS_TEST_EXPECT_MSG_EQ(
+                CountDlGrantsForRnti(schedGrants, oldRnti, 420),
+                0u,
+                "3b: Zero unicast DL grants may be scheduled to oldRnti while in PSM");
+            NS_TEST_EXPECT_MSG_EQ(stateAt650,
+                                  EmtcRrcState::RRC_CONNECTED,
+                                  "3b: UE must connect via MO UL OTA RACH");
+            NS_TEST_EXPECT_MSG_NE(newRnti, 0u, "3b: MO RACH must assign non-zero newRnti");
+            NS_TEST_EXPECT_MSG_NE(newRnti, oldRnti, "3b: MO RACH must assign fresh newRnti");
+            NS_TEST_EXPECT_MSG_EQ(rachSuccessAt650, 1u, "3b: eNB must record 1 MO RACH completion");
+
+            NS_TEST_EXPECT_MSG_EQ(rxUlPackets.size(),
+                                  1u,
+                                  "3b: MO UL packet must arrive at eNB after PSM RACH");
+            if (!rxUlPackets.empty())
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxUlPackets[0].rnti,
+                                      newRnti,
+                                      "3b: Delivered MO UL packet must carry newRnti");
+                NS_TEST_EXPECT_MSG_EQ(rxUlPackets[0].bytes == MakeTaggedBytes(0x99, 64),
+                                      true,
+                                      "3b: Delivered MO UL payload bytes must match");
+            }
+
+            bool allStartZero = false;
+            const std::vector<uint32_t> sduIds =
+                CollectUniqueRlcSduIds(dlAudit, newRnti, allStartZero);
+            NS_TEST_EXPECT_MSG_EQ(allStartZero,
+                                  true,
+                                  "3b: Migrated MT DL SDUs must start at segOffset == 0");
+            NS_TEST_EXPECT_MSG_EQ(sduIds.size(),
+                                  2u,
+                                  "3b: Both buffered MT DL SDUs must transmit on newRnti");
+            if (sduIds.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(sduIds[0], 1u, "3b: First migrated SDU must have sduId == 1");
+                NS_TEST_EXPECT_MSG_EQ(sduIds[1], 2u, "3b: Second migrated SDU must have sduId == 2");
+            }
+
+            NS_TEST_EXPECT_MSG_EQ(
+                rxDlPayloads.size(),
+                2u,
+                "3b: Both PSM-buffered MT DL packets must be delivered upon MO UL wake-up");
+            if (rxDlPayloads.size() >= 2u)
+            {
+                NS_TEST_EXPECT_MSG_EQ(rxDlPayloads[0] == MakeTaggedBytes(0x41, 48),
+                                      true,
+                                      "3b: First MO-migrated MT DL payload bytes must match");
+                NS_TEST_EXPECT_MSG_EQ(rxDlPayloads[1] == MakeTaggedBytes(0x42, 80),
+                                      true,
+                                      "3b: Second MO-migrated MT DL payload bytes must match");
+            }
+            NS_TEST_EXPECT_MSG_EQ(dupDropsAt650, 0u, "3b: Zero duplicate RX drops on MO wake-up");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Multi-UE isolation during paging gating and RLC migration:
+     *        sleeping/paged UE 0 buffers MT DL packets and migrates them to newRnti0 without
+     *        any premature oldRnti0 DL-SCH, while active connected UE 1 continues receiving its
+     *        own DL UDP packets uninterrupted with zero cross-UE leakage.
+     */
+    void VerifyMultiUeIsolationDuringPagingAndMigration()
+    {
+        std::vector<SchedGrantRecord> schedGrants;
+        DlChannelAudit dlAudit;
+        std::vector<std::vector<uint8_t>> rxUe0;
+        std::vector<std::vector<uint8_t>> rxUe1;
+
+        uint16_t oldRnti0 = 0;
+        uint16_t rnti1 = 0;
+        bool ue0InEdrxAt450 = false;
+        std::size_t rxUe1At700 = 0;
+        uint16_t newRnti0 = 0;
+        uint16_t rnti1AtEnd = 0;
+        EmtcRrcState ue0StateAtEnd = EmtcRrcState::RRC_IDLE;
+        EmtcRrcState ue1StateAtEnd = EmtcRrcState::RRC_IDLE;
+        bool allSendsOk = true;
+
+        {
+            SimGuard simGuard;
+            NodeContainer enbNodes;
+            NodeContainer ueNodes;
+            NetDeviceContainer enbDevs;
+            NetDeviceContainer ueDevs;
+            Ptr<EmtcHelper> helper;
+            Ptr<EmtcEnbNetDevice> enbDev;
+
+            BuildTerrestrialCell(8400,
+                                 2,
+                                 enbDev,
+                                 helper,
+                                 enbNodes,
+                                 ueNodes,
+                                 enbDevs,
+                                 ueDevs);
+            Ptr<EmtcUeNetDevice> ue0 = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ue1 = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(1));
+            Ptr<Node> remoteHost = CreateObject<Node>();
+
+            // UE 0 uses eDRX: Inactivity=200 ms -> IDLE+PTW1 [200..350] -> EDRX_SLEEP [350..900] ->
+            // PTW2 [900..1050]. UE 1 stays RRC_CONNECTED continuously.
+            EmtcHelper::EnableEdrx(ue0, MilliSeconds(700), MilliSeconds(150), MilliSeconds(200));
+            helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            oldRnti0 = ue0->GetRrc()->GetRnti();
+            rnti1 = ue1->GetRrc()->GetRnti();
+
+            Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+            Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(enbDev, ueDevs, remoteHost);
+            constexpr uint16_t kPort0 = 9100;
+            constexpr uint16_t kPort1 = 9101;
+
+            Ptr<Socket> rxSock0 =
+                Socket::CreateSocket(ueNodes.Get(0), UdpSocketFactory::GetTypeId());
+            rxSock0->Bind(InetSocketAddress(Ipv4Address::GetAny(), kPort0));
+            rxSock0->SetRecvCallback(MakeBoundCallback(&OnUdpSocketRx, &rxUe0));
+
+            Ptr<Socket> rxSock1 =
+                Socket::CreateSocket(ueNodes.Get(1), UdpSocketFactory::GetTypeId());
+            rxSock1->Bind(InetSocketAddress(Ipv4Address::GetAny(), kPort1));
+            rxSock1->SetRecvCallback(MakeBoundCallback(&OnUdpSocketRx, &rxUe1));
+
+            Ptr<Socket> txSock0 = Socket::CreateSocket(remoteHost, UdpSocketFactory::GetTypeId());
+            txSock0->Connect(InetSocketAddress(ueIfs.GetAddress(0), kPort0));
+
+            Ptr<Socket> txSock1 = Socket::CreateSocket(remoteHost, UdpSocketFactory::GetTypeId());
+            txSock1->Connect(InetSocketAddress(ueIfs.GetAddress(1), kPort1));
+
+            auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+            auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+            enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+            helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+            simGuard.cleanups.push_back(
+                [enbDev, helper, rxSock0, rxSock1, txSock0, txSock1, schedCb, dlChCb]() {
+                    rxSock0->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                    rxSock1->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                    rxSock0->Close();
+                    rxSock1->Close();
+                    txSock0->Close();
+                    txSock1->Close();
+                    enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+                });
+
+            auto sendTo = [&allSendsOk](Ptr<Socket> sock, uint8_t tag, uint32_t sz) {
+                if (sock->Send(MakeTaggedPacket(tag, sz)) != static_cast<int>(sz))
+                {
+                    allSendsOk = false;
+                }
+            };
+
+            // At t=450 ms: UE 0 is in EDRX_SLEEP -> mark UE 0 unreachable, buffer 2 packets for
+            // UE 0 while sending 2 active DL packets for connected UE 1.
+            Simulator::Schedule(MilliSeconds(450), [&]() {
+                ue0InEdrxAt450 = ue0->GetRrc()->GetPowerSavingModel()->IsInEdrxSleep();
+                enbDev->GetMac()->SetUeDlReachability(oldRnti0, false);
+            });
+            Simulator::Schedule(MilliSeconds(460), [sendTo, txSock0]() { sendTo(txSock0, 0x51, 44); });
+            Simulator::Schedule(MilliSeconds(470), [sendTo, txSock1]() { sendTo(txSock1, 0x61, 40); });
+            Simulator::Schedule(MilliSeconds(490), [sendTo, txSock0]() { sendTo(txSock0, 0x52, 88); });
+            Simulator::Schedule(MilliSeconds(500), [sendTo, txSock1]() { sendTo(txSock1, 0x62, 40); });
+
+            Simulator::Schedule(MilliSeconds(700), [&]() { rxUe1At700 = rxUe1.size(); });
+
+            // At t=940 ms: UE 0 is in PTW #2 -> page UE 0 while sending another packet to UE 1.
+            Simulator::Schedule(MilliSeconds(940), [enbDev, oldRnti0]() {
+                enbDev->GetMac()->SetUeDlReachability(oldRnti0, true);
+            });
+            Simulator::Schedule(MilliSeconds(943), [sendTo, txSock1]() { sendTo(txSock1, 0x63, 40); });
+
+            Simulator::Schedule(MilliSeconds(1080), [&]() {
+                ue0StateAtEnd = ue0->GetRrc()->GetState();
+                ue1StateAtEnd = ue1->GetRrc()->GetState();
+                newRnti0 = ue0->GetRrc()->GetRnti();
+                rnti1AtEnd = ue1->GetRrc()->GetRnti();
+            });
+
+            Simulator::Stop(MilliSeconds(1100));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(allSendsOk, true, "4: All multi-UE UDP sends must succeed");
+        NS_TEST_EXPECT_MSG_EQ(ue0InEdrxAt450, true, "4: UE 0 must be in EDRX_SLEEP at 450 ms");
+        NS_TEST_EXPECT_MSG_EQ(
+            rxUe1At700,
+            2u,
+            "4: Connected UE 1 must receive its 2 DL packets while UE 0 sleeps");
+        NS_TEST_EXPECT_MSG_EQ(
+            CountDlGrantsForRnti(schedGrants, oldRnti0, 450),
+            0u,
+            "4: Stale oldRnti0 must receive 0 unicast DL grants during sleep and paging RACH");
+        NS_TEST_EXPECT_MSG_EQ(
+            CountUnicastDlSignalsForRnti(dlAudit, oldRnti0, MilliSeconds(450)),
+            0u,
+            "4: Stale oldRnti0 must receive 0 unicast DL MPDCCH/PDSCH signals");
+        NS_TEST_EXPECT_MSG_EQ(ue0StateAtEnd,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "4: Paged UE 0 must reconnect via OTA RACH");
+        NS_TEST_EXPECT_MSG_NE(newRnti0, 0u, "4: UE 0 must obtain valid newRnti0");
+        NS_TEST_EXPECT_MSG_NE(newRnti0, oldRnti0, "4: UE 0 must obtain fresh newRnti0 != oldRnti0");
+        NS_TEST_EXPECT_MSG_NE(newRnti0, rnti1, "4: UE 0 newRnti0 must not collide with UE 1 rnti1");
+        NS_TEST_EXPECT_MSG_EQ(ue1StateAtEnd,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "4: UE 1 must remain RRC_CONNECTED throughout");
+        NS_TEST_EXPECT_MSG_EQ(rnti1AtEnd, rnti1, "4: UE 1 C-RNTI must remain unchanged");
+
+        NS_TEST_EXPECT_MSG_EQ(rxUe0.size(),
+                              2u,
+                              "4: UE 0 must receive both of its buffered MT DL packets after RACH");
+        if (rxUe0.size() >= 2u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUe0[0] == MakeTaggedBytes(0x51, 44),
+                                  true,
+                                  "4: UE 0 packet 0 payload must match");
+            NS_TEST_EXPECT_MSG_EQ(rxUe0[1] == MakeTaggedBytes(0x52, 88),
+                                  true,
+                                  "4: UE 0 packet 1 payload must match");
+        }
+        NS_TEST_EXPECT_MSG_EQ(rxUe1.size(),
+                              3u,
+                              "4: UE 1 must receive all 3 active DL packets with zero cross-leakage");
+        if (rxUe1.size() >= 3u)
+        {
+            NS_TEST_EXPECT_MSG_EQ(rxUe1[0] == MakeTaggedBytes(0x61, 40),
+                                  true,
+                                  "4: UE 1 packet 0 payload must match");
+            NS_TEST_EXPECT_MSG_EQ(rxUe1[1] == MakeTaggedBytes(0x62, 40),
+                                  true,
+                                  "4: UE 1 packet 1 payload must match");
+            NS_TEST_EXPECT_MSG_EQ(rxUe1[2] == MakeTaggedBytes(0x63, 40),
+                                  true,
+                                  "4: UE 1 packet 2 payload must match");
+        }
+    }
+
+    /**
+     * @brief Sub-test 5: Rel-17 LEO-600 Transparent NTN eDRX paging wake-up with long NTN RACH
+     *        RTT (~50-120 ms): verifies stale oldRnti remains unschedulable across the entire NTN
+     *        paging and K_offset 4-step OTA RACH window, mid-RACH MT DL data is buffered, and 100%
+     *        of buffered MT DL packets migrate to newRnti with fresh sduIds starting at 1.
+     */
+    void VerifyLeoNtnLongRttPagingGatingAndMtDlMigration()
+    {
+        std::vector<SchedGrantRecord> schedGrants;
+        DlChannelAudit dlAudit;
+        std::vector<std::vector<uint8_t>> rxUdpPayloads;
+
+        uint64_t imsi = 0;
+        uint16_t oldRnti = 0;
+        EmtcRrcState stateAt600 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt600 = 999;
+        bool inEdrxAt600 = false;
+        std::size_t rxAt600 = 0;
+
+        EmtcRrcState stateAt1170 = EmtcRrcState::RRC_CONNECTED;
+        uint16_t rntiAt1170 = 999;
+        bool reachableAt1170 = false;
+
+        EmtcRrcState stateAt1190 = EmtcRrcState::RRC_IDLE;
+        uint64_t rachSuccessAt1190 = 999;
+
+        EmtcRrcState stateAt1480 = EmtcRrcState::RRC_IDLE;
+        uint16_t newRnti = 0;
+        uint64_t rachSuccessAt1480 = 0;
+        Time lastRachDelayAt1480 = Seconds(0.0);
+        uint64_t dupDropsAt1480 = 999;
+        bool allSendsOk = true;
+
+        {
+            SimGuard simGuard;
+            NodeContainer satNodes;
+            satNodes.Create(1);
+            NodeContainer ueNodes;
+            ueNodes.Create(1);
+            Ptr<Node> remoteHost = CreateObject<Node>();
+
+            EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                       600.0,
+                                                       53.0,
+                                                       0.0,
+                                                       0.0,
+                                                       false);
+            EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+            Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+            Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+            ntnHelper->ConfigureNtnSystem(helper,
+                                          EmtcNtnScenario::NTN_RURAL,
+                                          EmtcNtnOrbitType::LEO_600,
+                                          EmtcNtnPayloadType::TRANSPARENT,
+                                          2.0e9,
+                                          1.98e9,
+                                          25,
+                                          false);
+            helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+
+            NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+            NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+            helper->AssignStreams(satDevs, 8500);
+            helper->AssignStreams(ueDevs, 8520);
+
+            Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+            Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+
+            // Inactivity=300 ms, PTW=150 ms, eDRX cycle=800 ms (sleep duration=650 ms).
+            // Pre-IDLE DL (~22 ms RX) -> IDLE+PTW1 ~322..472 ms -> EDRX_SLEEP ~472..1122 ms ->
+            // PTW2 ~1122..1272 ms.
+            EmtcHelper::EnableEdrx(ueDev,
+                                   MilliSeconds(800),
+                                   MilliSeconds(150),
+                                   MilliSeconds(300));
+            helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+            imsi = ueDev->GetImsi();
+            oldRnti = ueDev->GetRrc()->GetRnti();
+
+            Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+            Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(satDev, ueDevs, remoteHost);
+            constexpr uint16_t kPort = 9200;
+
+            Ptr<Socket> rxSock =
+                Socket::CreateSocket(ueNodes.Get(0), UdpSocketFactory::GetTypeId());
+            rxSock->Bind(InetSocketAddress(Ipv4Address::GetAny(), kPort));
+            rxSock->SetRecvCallback(MakeBoundCallback(&OnUdpSocketRx, &rxUdpPayloads));
+
+            Ptr<Socket> txSock = Socket::CreateSocket(remoteHost, UdpSocketFactory::GetTypeId());
+            txSock->Connect(InetSocketAddress(ueIfs.GetAddress(0), kPort));
+
+            auto schedCb = MakeBoundCallback(&OnEnbScheduling, &schedGrants);
+            auto dlChCb = MakeBoundCallback(&OnDlChannelTx, &dlAudit);
+            satDev->GetMac()->TraceConnectWithoutContext("Scheduling", schedCb);
+            helper->GetDlChannel()->TraceConnectWithoutContext("TxSigParams", dlChCb);
+            simGuard.cleanups.push_back(
+                [satDev, helper, rxSock, txSock, schedCb, dlChCb]() {
+                    rxSock->SetRecvCallback(MakeNullCallback<void, Ptr<Socket>>());
+                    rxSock->Close();
+                    txSock->Close();
+                    satDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+                    helper->GetDlChannel()->TraceDisconnectWithoutContext("TxSigParams", dlChCb);
+                });
+
+            auto sendUdp = [txSock, &allSendsOk](uint8_t tag, uint32_t sz) {
+                if (txSock->Send(MakeTaggedPacket(tag, sz)) != static_cast<int>(sz))
+                {
+                    allSendsOk = false;
+                }
+            };
+
+            // Pre-IDLE connected packet (advances oldRnti m_nextSduId to 2).
+            Simulator::Schedule(MilliSeconds(10), [sendUdp]() { sendUdp(0x70, 40); });
+
+            // While UE is in EDRX_SLEEP: mark unreachable and buffer 2 MT DL packets.
+            Simulator::Schedule(MilliSeconds(600), [&]() {
+                stateAt600 = ueDev->GetRrc()->GetState();
+                rntiAt600 = ueDev->GetRrc()->GetRnti();
+                inEdrxAt600 = ueDev->GetRrc()->GetPowerSavingModel()->IsInEdrxSleep();
+                rxAt600 = rxUdpPayloads.size();
+                satDev->GetMac()->SetUeDlReachability(oldRnti, false);
+            });
+            Simulator::Schedule(MilliSeconds(610), [sendUdp]() { sendUdp(0x71, 56); });
+            Simulator::Schedule(MilliSeconds(630), [sendUdp]() { sendUdp(0x72, 180); });
+
+            // At t=1170 ms (PTW #2): page UE via SetUeDlReachability(oldRnti, true).
+            Simulator::Schedule(MilliSeconds(1170), [&]() {
+                stateAt1170 = ueDev->GetRrc()->GetState();
+                rntiAt1170 = ueDev->GetRrc()->GetRnti();
+                reachableAt1170 = ueDev->GetRrc()->GetPowerSavingModel()->IsReachableForDl();
+                satDev->GetMac()->SetUeDlReachability(oldRnti, true);
+            });
+
+            // At t=1190 ms (20 ms after Paging TX, mid-LEO-NTN 4-step OTA RACH): send 1 more MT DL.
+            Simulator::Schedule(MilliSeconds(1190), [&, sendUdp]() {
+                stateAt1190 = ueDev->GetRrc()->GetState();
+                rachSuccessAt1190 = satDev->GetMac()->GetRachSuccessCount();
+                sendUdp(0x73, 48);
+            });
+
+            Simulator::Schedule(MilliSeconds(1480), [&]() {
+                stateAt1480 = ueDev->GetRrc()->GetState();
+                newRnti = ueDev->GetRrc()->GetRnti();
+                rachSuccessAt1480 = satDev->GetMac()->GetRachSuccessCount();
+                lastRachDelayAt1480 = ueDev->GetRrc()->GetLastRachDelay();
+                dupDropsAt1480 = ueDev->GetRrc()->GetDlRlc()->GetDuplicateRxDropCount();
+            });
+
+            Simulator::Stop(MilliSeconds(1500));
+            Simulator::Run();
+        }
+
+        NS_TEST_EXPECT_MSG_EQ(allSendsOk, true, "5: All LEO NTN UDP sends must succeed");
+        NS_TEST_EXPECT_MSG_EQ(stateAt600, EmtcRrcState::RRC_IDLE, "5: NTN UE must be IDLE at 600 ms");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt600, 0u, "5: NTN UE RNTI must be 0 in EDRX_SLEEP");
+        NS_TEST_EXPECT_MSG_EQ(inEdrxAt600, true, "5: NTN UE must be in EDRX_SLEEP at 600 ms");
+        NS_TEST_EXPECT_MSG_EQ(rxAt600, 1u, "5: Pre-IDLE LEO NTN packet must arrive before sleep");
+        NS_TEST_EXPECT_MSG_EQ(stateAt1170, EmtcRrcState::RRC_IDLE, "5: NTN UE must be IDLE in PTW #2");
+        NS_TEST_EXPECT_MSG_EQ(rntiAt1170, 0u, "5: NTN UE RNTI must stay 0 in PTW #2 before paging");
+        NS_TEST_EXPECT_MSG_EQ(reachableAt1170, true, "5: NTN UE must be reachable in PTW #2");
+        NS_TEST_EXPECT_MSG_EQ(
+            stateAt1190,
+            EmtcRrcState::RRC_CONNECTING,
+            "5: NTN UE must still be in RRC_CONNECTING 20 ms after Paging TX");
+        NS_TEST_EXPECT_MSG_EQ(
+            rachSuccessAt1190,
+            0u,
+            "5: LEO NTN 4-step OTA RACH cannot finish within 20 ms of Paging TX");
+
+        uint32_t pagingsForUe = 0;
+        for (const auto& pg : dlAudit.pagings)
+        {
+            if (pg.imsi == imsi && pg.at >= MilliSeconds(1170))
+            {
+                ++pagingsForUe;
+            }
+        }
+        NS_TEST_EXPECT_MSG_EQ(pagingsForUe, 1u, "5: LEO NTN satellite must transmit 1 OTA Paging");
+
+        // Zero stale unicast DL-SCH grants/signals to oldRnti across sleep and NTN RACH RTT.
+        NS_TEST_EXPECT_MSG_EQ(
+            CountDlGrantsForRnti(schedGrants, oldRnti, 600),
+            0u,
+            "5: LEO NTN eNB MAC must schedule 0 unicast DL grants to stale oldRnti during paging/RACH");
+        NS_TEST_EXPECT_MSG_EQ(
+            CountUnicastDlSignalsForRnti(dlAudit, oldRnti, MilliSeconds(600)),
+            0u,
+            "5: LEO NTN eNB PHY must transmit 0 unicast DL MPDCCH/PDSCH to stale oldRnti");
+
+        NS_TEST_EXPECT_MSG_EQ(stateAt1480,
+                              EmtcRrcState::RRC_CONNECTED,
+                              "5: LEO NTN UE must reach RRC_CONNECTED after OTA paging RACH");
+        NS_TEST_EXPECT_MSG_NE(newRnti, 0u, "5: LEO NTN RACH must assign non-zero newRnti");
+        NS_TEST_EXPECT_MSG_NE(newRnti, oldRnti, "5: LEO NTN RACH must assign fresh newRnti");
+        NS_TEST_EXPECT_MSG_EQ(rachSuccessAt1480,
+                              1u,
+                              "5: LEO NTN eNB must record 1 OTA RACH completion");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(
+            lastRachDelayAt1480,
+            MilliSeconds(20),
+            "5: LEO NTN 4-step OTA RACH delay must reflect real satellite RTT and K_offset");
+
+        bool allStartZero = false;
+        const std::vector<uint32_t> sduIds =
+            CollectUniqueRlcSduIds(dlAudit, newRnti, allStartZero);
+        NS_TEST_EXPECT_MSG_EQ(allStartZero,
+                              true,
+                              "5: Migrated LEO NTN SDUs must start at segOffset == 0");
+        NS_TEST_EXPECT_MSG_EQ(sduIds.size(),
+                              3u,
+                              "5: All 3 buffered LEO NTN MT DL SDUs must transmit on newRnti");
+        for (std::size_t i = 0; i < std::min<std::size_t>(sduIds.size(), 3u); ++i)
+        {
+            NS_TEST_EXPECT_MSG_EQ(
+                sduIds[i],
+                static_cast<uint32_t>(i + 1),
+                "5: Migrated LEO NTN SDUs must carry fresh monotonic sduIds starting at 1");
+        }
+
+        const std::array<std::pair<uint8_t, uint32_t>, 4> expectedPackets = {{
+            {0x70, 40},
+            {0x71, 56},
+            {0x72, 180},
+            {0x73, 48},
+        }};
+        NS_TEST_EXPECT_MSG_EQ(
+            rxUdpPayloads.size(),
+            expectedPackets.size(),
+            "5: LEO NTN UE must receive 100% of pre-IDLE (1) + buffered MT DL (3) UDP packets");
+        for (std::size_t i = 0; i < std::min(rxUdpPayloads.size(), expectedPackets.size()); ++i)
+        {
+            const std::vector<uint8_t> want =
+                MakeTaggedBytes(expectedPackets[i].first, expectedPackets[i].second);
+            NS_TEST_EXPECT_MSG_EQ(rxUdpPayloads[i] == want,
+                                  true,
+                                  "5: LEO NTN received UDP payload bytes mismatch at index " << i);
+        }
+        NS_TEST_EXPECT_MSG_EQ(dupDropsAt1480,
+                              0u,
+                              "5: LEO NTN UE DL RLC must incur 0 duplicate RX drops");
+    }
+
+    void DoRun() override
+    {
+        VerifyEdrxPtwPagingGatingAndRlcMigrationOverIpv4();
+        VerifyFailedPagingUnderUlBlockagePreservesBufferForNextPtw();
+        VerifyPsmPeriodicTauAndMoWakeupMigrateBufferedMtDl();
+        VerifyMultiUeIsolationDuringPagingAndMigration();
+        VerifyLeoNtnLongRttPagingGatingAndMtDlMigration();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -24802,6 +26524,7 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcConnectedAndWaitMsg4RarIsolationTestCase(), TestCase::Duration::QUICK);
         AddTestCase(new EmtcBidirectionalDlUlFairnessNoStarvationTestCase(),
                     TestCase::Duration::QUICK);
+        AddTestCase(new EmtcPagingBufferedMtDlMigrationTestCase(), TestCase::Duration::QUICK);
     }
 };
 

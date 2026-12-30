@@ -23,6 +23,7 @@
 
 #include <cstdint>
 #include <map>
+#include <set>
 #include <vector>
 
 namespace ns3
@@ -293,6 +294,7 @@ class EmtcEnbMac : public Object
     std::map<uint16_t, Ptr<EmtcRlc>> m_ueUlRlcMap;        ///< RNTI -> UL RLC
     std::map<uint16_t, uint64_t> m_rntiToImsi;            ///< RNTI -> IMSI
     std::map<uint16_t, uint16_t> m_ueKOffsetOverride;     ///< RNTI -> UE-specific K_UE,offset (ms)
+    std::set<uint16_t> m_pagingWindowRntis;               ///< Unreachable RNTIs with open PTW
 
     RachCompleteCallback m_rachCompleteCb;
 

@@ -10,6 +10,8 @@
 #include "ns3/log.h"
 #include "ns3/simulator.h"
 
+#include <vector>
+
 namespace ns3
 {
 
@@ -92,8 +94,12 @@ EmtcEnbRrc::AdmitUe(uint64_t imsi,
 {
     uint16_t rnti = (rntiOverride != 0) ? rntiOverride : (m_mac ? m_mac->AllocateRnti() : 1);
 
+    std::vector<Ptr<Packet>> migratedDlSdus;
+
     // Retire any previous RRC/MAC/PHY context for this IMSI upon re-admission (e.g., after
-    // IDLE/PSM/TAU RACH) and re-point IPv4-to-RNTI bindings to the fresh C-RNTI.
+    // IDLE/PSM/TAU/paging RACH), preserving queued MT DL SDUs for migration to the new bearer
+    // and re-pointing IPv4-to-RNTI bindings to the fresh C-RNTI (3GPP TS 36.331 Sec. 5.3.8.3 /
+    // TS 24.301 Sec. 5.3.11).
     if (imsi != 0)
     {
         auto imsiIt = m_imsiToRnti.find(imsi);
@@ -109,6 +115,7 @@ EmtcEnbRrc::AdmitUe(uint64_t imsi,
             {
                 if (oldCtxIt->second.dlRlc)
                 {
+                    migratedDlSdus = oldCtxIt->second.dlRlc->DrainQueuedTxSdus();
                     oldCtxIt->second.dlRlc->Dispose();
                 }
                 if (oldCtxIt->second.ulRlc)
@@ -160,6 +167,10 @@ EmtcEnbRrc::AdmitUe(uint64_t imsi,
     ctx.ulRlc = CreateObject<EmtcRlc>();
     ctx.ulRlc->SetRxSduCallback(
         MakeBoundCallback(&EmtcEnbRrc::ForwardUlRlcSdu, this, rnti));
+    for (const auto& sdu : migratedDlSdus)
+    {
+        ctx.dlRlc->EnqueueSdu(sdu);
+    }
 
     m_ueContexts[rnti] = ctx;
     m_imsiToRnti[imsi] = rnti;

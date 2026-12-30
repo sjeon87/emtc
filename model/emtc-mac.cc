@@ -12,6 +12,7 @@
 
 #include <algorithm>
 #include <cmath>
+#include <utility>
 
 namespace ns3
 {
@@ -98,6 +99,7 @@ EmtcEnbMac::DoDispose()
     m_ueUlRlcMap.clear();
     m_rntiToImsi.clear();
     m_ueKOffsetOverride.clear();
+    m_pagingWindowRntis.clear();
     m_pendingRachUes.clear();
     m_pendingRarRequests.clear();
     m_pendingMsg4Requests.clear();
@@ -227,14 +229,17 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
     bool fbEnabled = m_defaultHarqFeedbackEnabled;
     if (m_phy && m_phy->GetSib31Config().ntnEnabled)
     {
+        const auto& sib31 = m_phy->GetSib31Config();
         uint16_t kUeOffset = 0;
         auto kIt = m_ueKOffsetOverride.find(rnti);
         if (kIt != m_ueKOffsetOverride.end())
         {
             kUeOffset = kIt->second;
         }
-        info.kOffsetMs = ComputeEffectiveKOffsetMs(m_phy->GetSib31Config(), kUeOffset);
+        info.kOffsetMs = ComputeEffectiveKOffsetMs(sib31, kUeOffset);
+        info.oneWayPropDelayMs = sib31.commonTaSec * 500.0;
     }
+    info.dlBufferBytes = dlRlc ? dlRlc->GetBufferBytes() : 0;
 
     auto dlHarq = CreateObject<EmtcHarqEntity>();
     dlHarq->Configure(numDlHarq, m_defaultHarqMaxRetx, fbEnabled);
@@ -248,6 +253,7 @@ EmtcEnbMac::RegisterUe(uint16_t rnti,
     m_ueDlRlcMap[rnti] = dlRlc;
     m_ueUlRlcMap[rnti] = ulRlc;
     m_rntiToImsi[rnti] = imsi;
+    m_pagingWindowRntis.erase(rnti);
 
     if (m_phy)
     {
@@ -264,6 +270,7 @@ EmtcEnbMac::UnregisterUe(uint16_t rnti)
     m_ueUlRlcMap.erase(rnti);
     m_rntiToImsi.erase(rnti);
     m_ueKOffsetOverride.erase(rnti);
+    m_pagingWindowRntis.erase(rnti);
     if (m_scheduler)
     {
         m_scheduler->RemoveUe(rnti);
@@ -278,18 +285,44 @@ void
 EmtcEnbMac::SetUeDlReachability(uint16_t rnti, bool reachableForDl)
 {
     auto it = m_ueSchedMap.find(rnti);
-    if (it != m_ueSchedMap.end())
+    if (it == m_ueSchedMap.end())
     {
-        bool wasUnreachable = !it->second.isReachableForDl;
-        it->second.isReachableForDl = reachableForDl;
-        // If UE just became reachable (e.g., entered eDRX PTW or woke from PSM) and DL data waits,
-        // send Paging immediately.
-        if (wasUnreachable && reachableForDl && m_ueDlRlcMap[rnti] &&
-            m_ueDlRlcMap[rnti]->GetBufferBytes() > 0)
-        {
-            SendPaging(m_rntiToImsi[rnti], rnti);
-        }
+        return;
     }
+
+    if (!reachableForDl)
+    {
+        it->second.isReachableForDl = false;
+        m_pagingWindowRntis.erase(rnti);
+        return;
+    }
+
+    if (it->second.isReachableForDl)
+    {
+        return;
+    }
+
+    // 3GPP TS 36.331 Sec. 5.3.2 & 5.3.3: once a UE context has been marked unreachable for
+    // PSM/eDRX sleep, keep the stale C-RNTI permanently unschedulable for unicast DL-SCH
+    // (including pending DL HARQ retransmissions) until 4-step OTA RACH re-admission creates
+    // a fresh connected context.
+    auto rlcIt = m_ueDlRlcMap.find(rnti);
+    const bool hasBufferedDl =
+        (rlcIt != m_ueDlRlcMap.end() && rlcIt->second && rlcIt->second->GetBufferBytes() > 0);
+    if (hasBufferedDl)
+    {
+        m_pagingWindowRntis.erase(rnti);
+        auto imsiIt = m_rntiToImsi.find(rnti);
+        if (imsiIt != m_rntiToImsi.end())
+        {
+            SendPaging(imsiIt->second, rnti);
+        }
+        return;
+    }
+
+    // Open PTW with an empty DL buffer: keep stale oldRnti unschedulable and trigger a single
+    // OTA Paging automatically if MT DL data arrives while the PTW remains open.
+    m_pagingWindowRntis.insert(rnti);
 }
 
 void
@@ -376,6 +409,33 @@ EmtcEnbMac::SendTaCommand(uint16_t rnti, double taAdjustmentUs)
 void
 EmtcEnbMac::SendPaging(uint64_t imsi, uint16_t rnti)
 {
+    // 3GPP TS 36.331 Sec. 5.3.2 & 5.3.3: gate off unicast DL-SCH on any stale context matching
+    // the paged UE until 4-step OTA RACH re-admission establishes a fresh C-RNTI.
+    if (rnti != 0)
+    {
+        auto schedIt = m_ueSchedMap.find(rnti);
+        if (schedIt != m_ueSchedMap.end())
+        {
+            schedIt->second.isReachableForDl = false;
+        }
+        m_pagingWindowRntis.erase(rnti);
+    }
+    if (imsi != 0)
+    {
+        for (const auto& kv : m_rntiToImsi)
+        {
+            if (kv.second == imsi)
+            {
+                auto schedIt = m_ueSchedMap.find(kv.first);
+                if (schedIt != m_ueSchedMap.end())
+                {
+                    schedIt->second.isReachableForDl = false;
+                }
+                m_pagingWindowRntis.erase(kv.first);
+            }
+        }
+    }
+
     if (!m_phy)
     {
         return;
@@ -441,6 +501,7 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
     }
 
     const auto& sib31 = m_phy->GetSib31Config();
+    std::vector<std::pair<uint64_t, uint16_t>> openWindowPagings;
 
     // Update HARQ timers, refresh DL RLC buffer status, and sync NTN K_offset from SIB31.
     for (auto& kv : m_ueSchedMap)
@@ -461,6 +522,16 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
         ue.dlBufferBytes =
             (rlcIt != m_ueDlRlcMap.end() && rlcIt->second) ? rlcIt->second->GetBufferBytes() : 0;
 
+        if (!ue.isReachableForDl && ue.dlBufferBytes > 0 && m_pagingWindowRntis.count(rnti) > 0)
+        {
+            m_pagingWindowRntis.erase(rnti);
+            auto imsiIt = m_rntiToImsi.find(rnti);
+            if (imsiIt != m_rntiToImsi.end())
+            {
+                openWindowPagings.emplace_back(imsiIt->second, rnti);
+            }
+        }
+
         if (sib31.ntnEnabled)
         {
             uint16_t kUeOffset = 0;
@@ -477,6 +548,11 @@ EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
             ue.kOffsetMs = 0;
             ue.oneWayPropDelayMs = 0.0;
         }
+    }
+
+    for (const auto& target : openWindowPagings)
+    {
+        SendPaging(target.first, target.second);
     }
 
     // Schedule common RACH Msg2 RAR / Msg3 UL grants and Msg4 DL grants on exact subframe
@@ -961,13 +1037,6 @@ EmtcEnbMac::SchedulePendingMsg4s(uint64_t absSf)
                                 static_cast<uint8_t>(b.ue.ceLevel);
                      });
 
-    const auto& sib31 = m_phy->GetSib31Config();
-    const double oneWayMs = sib31.ntnEnabled ? (sib31.commonTaSec * 500.0) : 0.0;
-    const uint64_t halfRttFloor =
-        (oneWayMs > 0.0) ? static_cast<uint64_t>(std::floor(oneWayMs)) : 0;
-    const uint64_t halfRttCeil =
-        (oneWayMs > 0.0) ? static_cast<uint64_t>(std::ceil(oneWayMs)) : 0;
-
     for (const auto& req : batch)
     {
         const auto& ue = req.ue;
@@ -1052,6 +1121,13 @@ EmtcEnbMac::SchedulePendingMsg4s(uint64_t absSf)
             schedIt->second.dlSinrDb = req.measuredSinrDb;
             if (m_scheduler)
             {
+                const double ueOneWayMs = schedIt->second.oneWayPropDelayMs;
+                const uint64_t halfRttFloor =
+                    (ueOneWayMs > 0.0) ? static_cast<uint64_t>(std::floor(ueOneWayMs))
+                                       : static_cast<uint64_t>(schedIt->second.kOffsetMs / 2);
+                const uint64_t halfRttCeil =
+                    (ueOneWayMs > 0.0) ? static_cast<uint64_t>(std::ceil(ueOneWayMs))
+                                       : static_cast<uint64_t>(schedIt->second.kOffsetMs / 2);
                 m_scheduler->ReserveUeWindow(ue.tempCRnti,
                                              EmtcDirection::DOWNLINK,
                                              absSf + halfRttFloor,
