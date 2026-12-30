@@ -22776,6 +22776,1999 @@ class EmtcConnectedAndWaitMsg4RarIsolationTestCase : public TestCase
 
 /**
  * @ingroup emtc-tests
+ * @brief Verify 3GPP TS 36.213 Sec. 7.1, Sec. 8.0, Sec. 9.1.5 and TS 36.321 Sec. 5.4 bidirectional
+ *        DL/UL scheduling fairness in EmtcScheduler without permanent UL starvation.
+ *
+ * Covers both starvation regimes under continuous simultaneous DL+UL backlog:
+ * 1. FD-FDD (TN and LEO NTN, HARQ Mode A and Mode B, CE Mode A and Mode B, Cat-M1 and Cat-M2,
+ *    RR/PF/CE-Aware schedulers, odd and even DL spans R=1/2/4/8, and 1.4 MHz / 5 MHz carriers).
+ * 2. HD-FDD (default eMTC duplex mode) with Rel-17 HARQ feedback disabled (Mode B across TN,
+ *    LEO NTN, and GEO NTN) as well as HD-FDD Mode A multi-repetition starvation regimes.
+ * 3. Regression controls (unidirectional DL-only and UL-only cadence, dynamic phase transitions
+ *    without reverse DL starvation, UL HARQ retx responsiveness, multi-UE mixed cell, RemoveUe).
+ * 4. Full-stack end-to-end MAC+PHY+RLC+IPv4 bidirectional UDP and TCP (no TCP deadlock) across
+ *    FD-FDD TN Mode A, HD-FDD TN Mode B, LEO-600 NTN FD-FDD Mode A, and GEO NTN HD-FDD Mode B.
+ */
+class EmtcBidirectionalDlUlFairnessNoStarvationTestCase : public TestCase
+{
+  public:
+    EmtcBidirectionalDlUlFairnessNoStarvationTestCase()
+        : TestCase("eMTC bidirectional DL+UL scheduling fairness without UL starvation")
+    {
+    }
+
+  private:
+    /**
+     * @brief Per-UE scheduling audit metrics over a deterministic subframe window.
+     */
+    struct UeAuditMetrics
+    {
+        uint32_t dlCount{0};                 ///< Total DL grants scheduled
+        uint32_t ulCount{0};                 ///< Total UL grants scheduled
+        uint32_t dlSameDirCollisions{0};     ///< Overlapping UE-local DL RX subframes
+        uint32_t ulSameDirCollisions{0};     ///< Overlapping UE-local UL TX subframes
+        uint32_t hdFddGuardViolations{0};    ///< Pairs with |dlSf - ulSf| < 2 on HD-FDD
+        uint32_t simultaneousDlUlSfs{0};     ///< Subframes with both DL RX and UL TX
+        uint32_t simultaneousPdschPuschSfs{0}; ///< Subframes with both PDSCH and PUSCH
+        uint32_t timingViolations{0};        ///< Grants violating TS 36.213 cross-sf timing
+        uint32_t dlNarrowbandMismatch{0};    ///< DL grants with unexpected narrowband count
+        uint32_t ulNarrowbandMismatch{0};    ///< UL grants with unexpected narrowband count
+    };
+
+    /**
+     * @brief Aggregate scheduling audit across all UEs in a cell window.
+     */
+    struct CellAuditResult
+    {
+        std::map<uint16_t, UeAuditMetrics> perUe; ///< RNTI -> per-UE schedule audit
+        uint32_t cellDlNbCollisions{0};           ///< Cell-wide DL narrowband collisions
+        uint32_t cellUlNbCollisions{0};           ///< Cell-wide UL narrowband collisions
+        std::vector<EmtcSchedulingGrant> dlGrants; ///< All DL grants emitted in window
+        std::vector<EmtcSchedulingGrant> ulGrants; ///< All UL grants emitted in window
+    };
+
+    /**
+     * @brief RAII harness for deterministic EmtcScheduler + EmtcHarqEntity subframe stepping.
+     */
+    struct BidirectionalSchedHarness
+    {
+        Ptr<EmtcScheduler> scheduler;                ///< Scheduler under test
+        std::map<uint16_t, EmtcSchedulerUeInfo> ues; ///< Connected UE scheduling map
+        uint8_t numNarrowbands{4};                   ///< Cell narrowband count
+
+        /**
+         * @brief Construct a harness with the given scheduler and cell bandwidth.
+         *
+         * @param sched Scheduler instance.
+         * @param systemPrbs Cell bandwidth in PRBs.
+         * @param maxUlContTxMs Rel-17 max continuous UL TX duration (ms).
+         * @param ulResyncGapMs Rel-17 UL re-sync gap duration (ms).
+         */
+        explicit BidirectionalSchedHarness(Ptr<EmtcScheduler> sched,
+                                           uint16_t systemPrbs = 25,
+                                           uint16_t maxUlContTxMs = 256,
+                                           uint16_t ulResyncGapMs = 8)
+            : scheduler(sched)
+        {
+            scheduler->ConfigureCell(systemPrbs, maxUlContTxMs, ulResyncGapMs);
+            numNarrowbands = scheduler->GetNumNarrowbands();
+        }
+
+        /**
+         * @brief Dispose ns-3 objects and destroy Simulator state on scope exit.
+         */
+        ~BidirectionalSchedHarness()
+        {
+            for (auto& kv : ues)
+            {
+                if (kv.second.dlHarq)
+                {
+                    kv.second.dlHarq->Dispose();
+                    kv.second.dlHarq = nullptr;
+                }
+                if (kv.second.ulHarq)
+                {
+                    kv.second.ulHarq->Dispose();
+                    kv.second.ulHarq = nullptr;
+                }
+            }
+            ues.clear();
+            if (scheduler)
+            {
+                scheduler->Dispose();
+                scheduler = nullptr;
+            }
+            Simulator::Destroy();
+        }
+
+        BidirectionalSchedHarness(const BidirectionalSchedHarness&) = delete;
+        BidirectionalSchedHarness& operator=(const BidirectionalSchedHarness&) = delete;
+
+        /**
+         * @brief Add a UE scheduling entry with explicit HARQ and NTN parameters.
+         *
+         * @param rnti UE C-RNTI.
+         * @param cat UE category (CAT_M1 or CAT_M2).
+         * @param duplex UE duplex mode (FD_FDD or HD_FDD).
+         * @param ceMode Coverage enhancement mode.
+         * @param fixedReps Fixed repetition count override.
+         * @param kOffsetMs Effective NTN K_offset (ms).
+         * @param oneWayPropDelayMs One-way NTN propagation delay (ms).
+         * @param dlNumHarq Number of DL HARQ processes.
+         * @param ulNumHarq Number of UL HARQ processes.
+         * @param fbEnabled Whether HARQ feedback is enabled (Mode A=true, Mode B=false).
+         * @param freqHopping Whether frequency hopping is enabled.
+         */
+        void AddUe(uint16_t rnti,
+                   EmtcUeCategory cat,
+                   EmtcDuplexMode duplex,
+                   EmtcCeMode ceMode,
+                   uint16_t fixedReps,
+                   uint16_t kOffsetMs = 0,
+                   double oneWayPropDelayMs = 0.0,
+                   uint8_t dlNumHarq = 8,
+                   uint8_t ulNumHarq = 8,
+                   bool fbEnabled = true,
+                   bool freqHopping = false)
+        {
+            EmtcSchedulerUeInfo info;
+            info.rnti = rnti;
+            info.ueCategory = cat;
+            info.duplexMode = duplex;
+            info.ceMode = ceMode;
+            info.ceLevel = (ceMode == EmtcCeMode::CE_MODE_B) ? EmtcCeLevel::CE_LEVEL_2
+                                                             : EmtcCeLevel::CE_LEVEL_0;
+            info.dlSinrDb = 12.0;
+            info.ulSinrDb = 12.0;
+            info.kOffsetMs = kOffsetMs;
+            info.oneWayPropDelayMs = oneWayPropDelayMs;
+            info.isReachableForDl = true;
+            info.isUlSynced = true;
+            info.freqHoppingEnabled = freqHopping;
+            info.fixedMcs = 5;
+            info.fixedReps = fixedReps;
+
+            info.dlHarq = CreateObject<EmtcHarqEntity>();
+            info.dlHarq->Configure(dlNumHarq, 3, fbEnabled);
+            info.ulHarq = CreateObject<EmtcHarqEntity>();
+            info.ulHarq->Configure(ulNumHarq, 3, fbEnabled);
+
+            ues[rnti] = std::move(info);
+        }
+
+        /**
+         * @brief Advance HARQ state and deliver ACKs on completed feedback occasions.
+         *
+         * @param harq HARQ entity to advance.
+         * @param absSf Current absolute subframe.
+         * @param isDl True for DL HARQ entity (accounts for pucchRepetitions).
+         */
+        static void AdvanceAndAckHarq(Ptr<EmtcHarqEntity> harq, uint64_t absSf, bool isDl)
+        {
+            if (!harq)
+            {
+                return;
+            }
+            harq->UpdateSubframe(absSf);
+            for (uint8_t pid = 0; pid < harq->GetNumProcesses(); ++pid)
+            {
+                const auto& proc = harq->GetTxProcess(pid);
+                if (proc.state == EmtcHarqTxState::AWAITING_FEEDBACK)
+                {
+                    const uint64_t pucchTail =
+                        (isDl && proc.lastGrant.pucchRepetitions > 1)
+                            ? static_cast<uint64_t>(proc.lastGrant.pucchRepetitions - 1)
+                            : 0;
+                    if (absSf >= proc.feedbackDueAbsSf + pucchTail)
+                    {
+                        harq->ReceiveFeedback(pid, true);
+                    }
+                }
+            }
+        }
+
+        /**
+         * @brief Execute one subframe and commit emitted grants to HARQ trackers.
+         *
+         * @param absSf Current absolute subframe.
+         * @param outDlGrants Output DL grants.
+         * @param outUlGrants Output UL grants.
+         */
+        void Step(uint64_t absSf,
+                  std::vector<EmtcSchedulingGrant>& outDlGrants,
+                  std::vector<EmtcSchedulingGrant>& outUlGrants)
+        {
+            outDlGrants.clear();
+            outUlGrants.clear();
+
+            for (auto& kv : ues)
+            {
+                AdvanceAndAckHarq(kv.second.dlHarq, absSf, true);
+                AdvanceAndAckHarq(kv.second.ulHarq, absSf, false);
+            }
+
+            scheduler->ScheduleSubframe(absSf, ues, outDlGrants, outUlGrants);
+
+            for (const auto& g : outDlGrants)
+            {
+                auto it = ues.find(g.rnti);
+                if (it != ues.end() && it->second.dlHarq)
+                {
+                    if (it->second.dlHarq->GetTxProcess(g.harqProcessId).state ==
+                        EmtcHarqTxState::RETX_REQUIRED)
+                    {
+                        it->second.dlHarq->StartRetransmission(g.harqProcessId, g);
+                    }
+                    else
+                    {
+                        auto burst = CreateObject<PacketBurst>();
+                        burst->AddPacket(Create<Packet>(1));
+                        it->second.dlHarq->StartNewTransmission(g.harqProcessId, g, burst);
+                    }
+                }
+            }
+            for (const auto& g : outUlGrants)
+            {
+                auto it = ues.find(g.rnti);
+                if (it != ues.end() && it->second.ulHarq)
+                {
+                    if (it->second.ulHarq->GetTxProcess(g.harqProcessId).state ==
+                        EmtcHarqTxState::RETX_REQUIRED)
+                    {
+                        it->second.ulHarq->StartRetransmission(g.harqProcessId, g);
+                    }
+                    else
+                    {
+                        auto burst = CreateObject<PacketBurst>();
+                        burst->AddPacket(Create<Packet>(1));
+                        it->second.ulHarq->StartNewTransmission(g.harqProcessId, g, burst);
+                    }
+                }
+            }
+        }
+
+        /**
+         * @brief Run scheduling over [startSf, endSfExclusive) and audit all 3GPP invariants.
+         *
+         * @param startSf First subframe (inclusive).
+         * @param endSfExclusive End subframe (exclusive).
+         * @return Aggregate CellAuditResult with per-UE counts and invariant checks.
+         */
+        CellAuditResult RunAndAudit(uint64_t startSf, uint64_t endSfExclusive)
+        {
+            CellAuditResult res;
+            std::map<uint16_t, std::set<uint64_t>> ueDlRxSfs;
+            std::map<uint16_t, std::set<uint64_t>> ueUlTxSfs;
+            std::map<uint16_t, std::set<uint64_t>> uePdschSfs;
+            std::map<uint16_t, std::set<uint64_t>> uePuschSfs;
+            std::map<uint64_t, uint32_t> dlNbMask;
+            std::map<uint64_t, uint32_t> ulNbMask;
+
+            for (const auto& kv : ues)
+            {
+                res.perUe[kv.first] = UeAuditMetrics{};
+            }
+
+            auto markCellNb = [&](std::map<uint64_t, uint32_t>& maskMap,
+                                  uint32_t& collisionCounter,
+                                  uint8_t baseNb,
+                                  uint8_t numNbs,
+                                  uint64_t sfBegin,
+                                  uint64_t sfEnd,
+                                  bool hopping,
+                                  uint16_t hopInterval,
+                                  uint8_t hopOffset) {
+                for (uint64_t s = sfBegin; s <= sfEnd; ++s)
+                {
+                    uint16_t repIdx = static_cast<uint16_t>(s - sfBegin);
+                    uint8_t activeNb = EmtcCommon::ComputeHoppedNarrowband(baseNb,
+                                                                           repIdx,
+                                                                           numNarrowbands,
+                                                                           hopInterval,
+                                                                           hopOffset,
+                                                                           hopping);
+                    uint8_t clampedStart =
+                        std::min<uint8_t>(activeNb,
+                                          static_cast<uint8_t>(numNarrowbands - numNbs));
+                    uint32_t& bits = maskMap[s];
+                    for (uint8_t k = 0; k < numNbs; ++k)
+                    {
+                        uint32_t bit = 1U << (clampedStart + k);
+                        if ((bits & bit) != 0)
+                        {
+                            ++collisionCounter;
+                        }
+                        bits |= bit;
+                    }
+                }
+            };
+
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+
+            for (uint64_t sf = startSf; sf < endSfExclusive; ++sf)
+            {
+                Step(sf, dlGrants, ulGrants);
+
+                for (const auto& g : dlGrants)
+                {
+                    res.dlGrants.push_back(g);
+                    auto& m = res.perUe[g.rnti];
+                    ++m.dlCount;
+
+                    const auto& ue = ues.at(g.rnti);
+                    const uint8_t expectedNbs =
+                        std::min<uint8_t>(EmtcCommon::GetMaxNarrowbands(ue.ueCategory, ue.ceMode),
+                                          numNarrowbands);
+                    if (g.numNarrowbands != expectedNbs)
+                    {
+                        ++m.dlNarrowbandMismatch;
+                    }
+                    if (g.dataStartAbsSf != g.mpdcchEndAbsSf + 2 ||
+                        g.dataEndAbsSf != g.dataStartAbsSf + g.dataRepetitions - 1 ||
+                        g.harqFeedbackAbsSf != g.dataEndAbsSf + 4 + ue.kOffsetMs)
+                    {
+                        ++m.timingViolations;
+                    }
+
+                    const uint64_t halfRttFloor =
+                        (ue.oneWayPropDelayMs > 0.0)
+                            ? static_cast<uint64_t>(std::floor(ue.oneWayPropDelayMs))
+                            : static_cast<uint64_t>(ue.kOffsetMs / 2);
+                    const uint64_t halfRttCeil =
+                        (ue.oneWayPropDelayMs > 0.0)
+                            ? static_cast<uint64_t>(std::ceil(ue.oneWayPropDelayMs))
+                            : static_cast<uint64_t>(ue.kOffsetMs / 2);
+
+                    for (uint64_t s = g.mpdcchStartAbsSf + halfRttFloor;
+                         s <= g.mpdcchEndAbsSf + halfRttCeil;
+                         ++s)
+                    {
+                        if (!ueDlRxSfs[g.rnti].insert(s).second)
+                        {
+                            ++m.dlSameDirCollisions;
+                        }
+                    }
+                    for (uint64_t s = g.dataStartAbsSf + halfRttFloor;
+                         s <= g.dataEndAbsSf + halfRttCeil;
+                         ++s)
+                    {
+                        if (!ueDlRxSfs[g.rnti].insert(s).second)
+                        {
+                            ++m.dlSameDirCollisions;
+                        }
+                        uePdschSfs[g.rnti].insert(s);
+                    }
+                    if (g.harqFeedbackEnabled)
+                    {
+                        const uint64_t uePucchStart =
+                            (g.harqFeedbackAbsSf > halfRttCeil)
+                                ? (g.harqFeedbackAbsSf - halfRttCeil)
+                                : 0;
+                        const uint64_t pucchEndAbs =
+                            g.harqFeedbackAbsSf + std::max<uint16_t>(1, g.pucchRepetitions) - 1;
+                        const uint64_t uePucchEnd =
+                            (pucchEndAbs > halfRttFloor) ? (pucchEndAbs - halfRttFloor) : 0;
+                        for (uint64_t s = uePucchStart; s <= uePucchEnd; ++s)
+                        {
+                            if (!ueUlTxSfs[g.rnti].insert(s).second)
+                            {
+                                ++m.ulSameDirCollisions;
+                            }
+                        }
+                    }
+
+                    markCellNb(dlNbMask,
+                               res.cellDlNbCollisions,
+                               g.mpdcchStartNarrowband.value_or(g.startNarrowband),
+                               1,
+                               g.mpdcchStartAbsSf,
+                               g.mpdcchEndAbsSf,
+                               g.freqHoppingEnabled,
+                               g.hopIntervalSubframes,
+                               g.hopOffsetNbs);
+                    markCellNb(dlNbMask,
+                               res.cellDlNbCollisions,
+                               g.startNarrowband,
+                               g.numNarrowbands,
+                               g.dataStartAbsSf,
+                               g.dataEndAbsSf,
+                               g.freqHoppingEnabled,
+                               g.hopIntervalSubframes,
+                               g.hopOffsetNbs);
+                }
+
+                for (const auto& g : ulGrants)
+                {
+                    res.ulGrants.push_back(g);
+                    auto& m = res.perUe[g.rnti];
+                    ++m.ulCount;
+
+                    const auto& ue = ues.at(g.rnti);
+                    const uint8_t expectedNbs =
+                        std::min<uint8_t>(EmtcCommon::GetMaxNarrowbands(ue.ueCategory, ue.ceMode),
+                                          numNarrowbands);
+                    if (g.numNarrowbands != expectedNbs)
+                    {
+                        ++m.ulNarrowbandMismatch;
+                    }
+                    if (g.dataStartAbsSf != g.mpdcchEndAbsSf + 4 + ue.kOffsetMs ||
+                        g.dataEndAbsSf < g.dataStartAbsSf + g.dataRepetitions - 1)
+                    {
+                        ++m.timingViolations;
+                    }
+
+                    const uint64_t halfRttFloor =
+                        (ue.oneWayPropDelayMs > 0.0)
+                            ? static_cast<uint64_t>(std::floor(ue.oneWayPropDelayMs))
+                            : static_cast<uint64_t>(ue.kOffsetMs / 2);
+                    const uint64_t halfRttCeil =
+                        (ue.oneWayPropDelayMs > 0.0)
+                            ? static_cast<uint64_t>(std::ceil(ue.oneWayPropDelayMs))
+                            : static_cast<uint64_t>(ue.kOffsetMs / 2);
+
+                    for (uint64_t s = g.mpdcchStartAbsSf + halfRttFloor;
+                         s <= g.mpdcchEndAbsSf + halfRttCeil;
+                         ++s)
+                    {
+                        if (!ueDlRxSfs[g.rnti].insert(s).second)
+                        {
+                            ++m.dlSameDirCollisions;
+                        }
+                    }
+
+                    const uint64_t uePuschStart =
+                        (g.dataStartAbsSf > halfRttCeil) ? (g.dataStartAbsSf - halfRttCeil) : 0;
+                    const uint64_t uePuschEnd =
+                        (g.dataEndAbsSf > halfRttFloor) ? (g.dataEndAbsSf - halfRttFloor) : 0;
+                    for (uint64_t s = uePuschStart; s <= uePuschEnd; ++s)
+                    {
+                        if (!ueUlTxSfs[g.rnti].insert(s).second)
+                        {
+                            ++m.ulSameDirCollisions;
+                        }
+                        uePuschSfs[g.rnti].insert(s);
+                    }
+
+                    markCellNb(dlNbMask,
+                               res.cellDlNbCollisions,
+                               g.mpdcchStartNarrowband.value_or(g.startNarrowband),
+                               1,
+                               g.mpdcchStartAbsSf,
+                               g.mpdcchEndAbsSf,
+                               g.freqHoppingEnabled,
+                               g.hopIntervalSubframes,
+                               g.hopOffsetNbs);
+                    markCellNb(ulNbMask,
+                               res.cellUlNbCollisions,
+                               g.startNarrowband,
+                               g.numNarrowbands,
+                               g.dataStartAbsSf,
+                               g.dataEndAbsSf,
+                               g.freqHoppingEnabled,
+                               g.hopIntervalSubframes,
+                               g.hopOffsetNbs);
+                }
+            }
+
+            for (auto& kv : res.perUe)
+            {
+                const uint16_t rnti = kv.first;
+                auto& m = kv.second;
+                const auto& dlSet = ueDlRxSfs[rnti];
+                const auto& ulSet = ueUlTxSfs[rnti];
+                const auto& pdschSet = uePdschSfs[rnti];
+                const auto& puschSet = uePuschSfs[rnti];
+
+                for (uint64_t d : dlSet)
+                {
+                    if (ulSet.count(d) > 0)
+                    {
+                        ++m.simultaneousDlUlSfs;
+                    }
+                    auto lb = (d > 0) ? ulSet.lower_bound(d - 1) : ulSet.begin();
+                    if (lb != ulSet.end() && *lb <= d + 1)
+                    {
+                        ++m.hdFddGuardViolations;
+                    }
+                }
+                for (uint64_t d : pdschSet)
+                {
+                    if (puschSet.count(d) > 0)
+                    {
+                        ++m.simultaneousPdschPuschSfs;
+                    }
+                }
+            }
+
+            return res;
+        }
+    };
+
+    /**
+     * @brief RAII cleanup guard for full-stack MAC+PHY+RLC+IPv4 end-to-end tests.
+     */
+    struct E2eSimCleanupGuard
+    {
+        Ptr<EmtcEnbNetDevice> enbDev; ///< Serving eNB device (for trace disconnect)
+        Callback<void, uint64_t, uint16_t, bool, uint8_t, uint16_t, uint16_t, uint8_t>
+            schedCb; ///< Connected Scheduling trace callback
+
+        ~E2eSimCleanupGuard()
+        {
+            if (enbDev && enbDev->GetMac() && !schedCb.IsNull())
+            {
+                enbDev->GetMac()->TraceDisconnectWithoutContext("Scheduling", schedCb);
+            }
+            enbDev = nullptr;
+            Simulator::Destroy();
+        }
+    };
+
+    /**
+     * @brief Assert bidirectional fairness and 3GPP physical/timing invariants for a single UE.
+     *
+     * @param m Audited per-UE metrics.
+     * @param res Aggregate cell audit result.
+     * @param duplex UE duplex mode.
+     * @param minDl Minimum required DL grants.
+     * @param minUl Minimum required UL grants.
+     * @param label Descriptive context label for failure messages.
+     */
+    void AssertBidirectionalFairness(const UeAuditMetrics& m,
+                                     const CellAuditResult& res,
+                                     EmtcDuplexMode duplex,
+                                     uint32_t minDl,
+                                     uint32_t minUl,
+                                     const std::string& label)
+    {
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(m.ulCount,
+                                    minUl,
+                                    label << ": UL must not be starved under simultaneous DL+UL");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(m.dlCount,
+                                    minDl,
+                                    label << ": DL must not be starved under simultaneous DL+UL");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(m.ulCount * 4u,
+                                    m.dlCount,
+                                    label << ": UL grant share must remain within 4:1 of DL");
+        NS_TEST_EXPECT_MSG_GT_OR_EQ(m.dlCount * 4u,
+                                    m.ulCount,
+                                    label << ": DL grant share must remain within 4:1 of UL");
+        NS_TEST_EXPECT_MSG_EQ(m.dlSameDirCollisions,
+                              0u,
+                              label << ": Zero UE-local DL-vs-DL collisions");
+        NS_TEST_EXPECT_MSG_EQ(m.ulSameDirCollisions,
+                              0u,
+                              label << ": Zero UE-local UL-vs-UL collisions");
+        NS_TEST_EXPECT_MSG_EQ(m.timingViolations,
+                              0u,
+                              label << ": Zero TS 36.213 cross-subframe timing violations");
+        NS_TEST_EXPECT_MSG_EQ(m.dlNarrowbandMismatch,
+                              0u,
+                              label << ": DL narrowband count matches UE category and CE mode");
+        NS_TEST_EXPECT_MSG_EQ(m.ulNarrowbandMismatch,
+                              0u,
+                              label << ": UL narrowband count matches UE category and CE mode");
+        NS_TEST_EXPECT_MSG_EQ(res.cellDlNbCollisions,
+                              0u,
+                              label << ": Zero cell-wide DL narrowband collisions");
+        NS_TEST_EXPECT_MSG_EQ(res.cellUlNbCollisions,
+                              0u,
+                              label << ": Zero cell-wide UL narrowband collisions");
+
+        if (duplex == EmtcDuplexMode::HD_FDD)
+        {
+            NS_TEST_EXPECT_MSG_EQ(m.simultaneousDlUlSfs,
+                                  0u,
+                                  label << ": HD-FDD must have zero simultaneous DL+UL subframes");
+            NS_TEST_EXPECT_MSG_EQ(m.hdFddGuardViolations,
+                                  0u,
+                                  label << ": HD-FDD must enforce >= 1 sf TX/RX switching guard");
+        }
+    }
+
+    /**
+     * @brief Sub-test 1: FD-FDD simultaneous continuous DL+UL backlog across TN and LEO NTN,
+     *        HARQ Mode A and Mode B, CE Mode A and CE Mode B, Cat-M1 and Cat-M2, all three
+     *        schedulers (RR, PF, CE-Aware), odd and even DL spans (R=1, 2, 4, 8), and 1.4/5 MHz.
+     */
+    void VerifyFdFddSimultaneousBacklogMatrix()
+    {
+        const std::array<const char*, 3> schedTypes = {"ns3::EmtcRrScheduler",
+                                                       "ns3::EmtcPfScheduler",
+                                                       "ns3::EmtcCeAwareScheduler"};
+
+        // 1a. FD-FDD TN, Cat-M1, CE Mode A (8 HARQ procs), HARQ Mode A, R in {1, 2, 4, 8}.
+        //     Note: R=2 has an even 4-sf DL span [0, 3] (sf=4k), catching naive absSf % 2 hacks.
+        struct RepCase
+        {
+            uint16_t reps;
+            uint64_t windowSf;
+            uint32_t minGrants;
+            bool expectPdschPuschOverlap;
+        };
+        const std::array<RepCase, 4> repCases = {{
+            {1, 200, 20, false},
+            {2, 200, 15, false},
+            {4, 280, 12, true},
+            {8, 340, 8, true},
+        }};
+
+        for (const char* schedType : schedTypes)
+        {
+            for (const auto& rc : repCases)
+            {
+                ObjectFactory factory;
+                factory.SetTypeId(schedType);
+                BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                h.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_A,
+                        rc.reps,
+                        0,
+                        0.0,
+                        8,
+                        8,
+                        true);
+                h.ues[1].dlBufferBytes = 50000;
+                h.ues[1].ulBufferBytes = 50000;
+
+                CellAuditResult res = h.RunAndAudit(0, rc.windowSf);
+                const auto& m = res.perUe.at(1);
+                std::string label =
+                    std::string("1a[") + schedType + " FD-FDD TN ModeA R=" +
+                    std::to_string(rc.reps) + "]";
+                AssertBidirectionalFairness(m,
+                                            res,
+                                            EmtcDuplexMode::FD_FDD,
+                                            rc.minGrants,
+                                            rc.minGrants,
+                                            label);
+                NS_TEST_EXPECT_MSG_GT(
+                    m.simultaneousDlUlSfs,
+                    0u,
+                    label << ": FD-FDD must exploit simultaneous DL RX and UL TX overlap");
+                if (rc.expectPdschPuschOverlap)
+                {
+                    NS_TEST_EXPECT_MSG_GT(
+                        m.simultaneousPdschPuschSfs,
+                        0u,
+                        label << ": Multi-rep FD-FDD must overlap PDSCH and PUSCH subframes");
+                }
+            }
+        }
+
+        // 1b. FD-FDD TN HARQ Mode B (CE Mode A R=1/2/4, CE Mode B 2 procs R=4/8) and
+        //     FD-FDD TN CE Mode B HARQ Mode A (2 procs, R=4 with 4-rep PUCCH-vs-PUSCH phase lock
+        //     and R=8).
+        struct ModeCase
+        {
+            const char* name;
+            EmtcCeMode ceMode;
+            uint8_t numHarq;
+            uint16_t reps;
+            bool fbEnabled;
+            uint64_t windowSf;
+            uint32_t minGrants;
+        };
+        const std::array<ModeCase, 7> modeCases = {{
+            {"CEModeA-ModeB-R1", EmtcCeMode::CE_MODE_A, 8, 1, false, 200, 20},
+            {"CEModeA-ModeB-R2", EmtcCeMode::CE_MODE_A, 8, 2, false, 200, 15},
+            {"CEModeA-ModeB-R4", EmtcCeMode::CE_MODE_A, 8, 4, false, 280, 12},
+            {"CEModeB-ModeB-R4", EmtcCeMode::CE_MODE_B, 2, 4, false, 280, 12},
+            {"CEModeB-ModeB-R8", EmtcCeMode::CE_MODE_B, 2, 8, false, 340, 8},
+            {"CEModeB-ModeA-R4", EmtcCeMode::CE_MODE_B, 2, 4, true, 280, 10},
+            {"CEModeB-ModeA-R8", EmtcCeMode::CE_MODE_B, 2, 8, true, 340, 8},
+        }};
+
+        for (const char* schedType : schedTypes)
+        {
+            for (const auto& mc : modeCases)
+            {
+                ObjectFactory factory;
+                factory.SetTypeId(schedType);
+                BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                h.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        mc.ceMode,
+                        mc.reps,
+                        0,
+                        0.0,
+                        mc.numHarq,
+                        mc.numHarq,
+                        mc.fbEnabled);
+                h.ues[1].dlBufferBytes = 50000;
+                h.ues[1].ulBufferBytes = 50000;
+
+                CellAuditResult res = h.RunAndAudit(0, mc.windowSf);
+                const auto& m = res.perUe.at(1);
+                std::string label = std::string("1b[") + schedType + " FD-FDD " + mc.name + "]";
+                AssertBidirectionalFairness(m,
+                                            res,
+                                            EmtcDuplexMode::FD_FDD,
+                                            mc.minGrants,
+                                            mc.minGrants,
+                                            label);
+                if (!mc.fbEnabled)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(h.ues[1].dlHarq->GetStats().stallSubframes,
+                                          0u,
+                                          label << ": Mode B DL must incur zero HARQ stalls");
+                    NS_TEST_EXPECT_MSG_EQ(h.ues[1].ulHarq->GetStats().stallSubframes,
+                                          0u,
+                                          label << ": Mode B UL must incur zero HARQ stalls");
+                }
+            }
+        }
+
+        // 1c. FD-FDD TN Cat-M2 (4 NBs in CE Mode A, 1 NB in CE Mode B; Mode A and Mode B) on 5 MHz
+        //     (25 PRB) and Cat-M1 on 1.4 MHz (6 PRB / 1 NB).
+        for (const char* schedType : schedTypes)
+        {
+            for (bool fbEnabled : {true, false})
+            {
+                // Cat-M2 CE Mode A (4 NBs on 25-PRB cell), R=1.
+                {
+                    ObjectFactory factory;
+                    factory.SetTypeId(schedType);
+                    BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                    h.AddUe(1,
+                            EmtcUeCategory::CAT_M2,
+                            EmtcDuplexMode::FD_FDD,
+                            EmtcCeMode::CE_MODE_A,
+                            1,
+                            0,
+                            0.0,
+                            8,
+                            8,
+                            fbEnabled);
+                    h.ues[1].dlBufferBytes = 50000;
+                    h.ues[1].ulBufferBytes = 50000;
+
+                    CellAuditResult res = h.RunAndAudit(0, 200);
+                    const auto& m = res.perUe.at(1);
+                    std::string label = std::string("1c[") + schedType + " Cat-M2 ModeA fb=" +
+                                        (fbEnabled ? "1" : "0") + "]";
+                    AssertBidirectionalFairness(m, res, EmtcDuplexMode::FD_FDD, 20, 20, label);
+                }
+
+                // Cat-M2 CE Mode B (1 NB on 25-PRB cell, 2 HARQ procs), R=4.
+                {
+                    ObjectFactory factory;
+                    factory.SetTypeId(schedType);
+                    BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                    h.AddUe(1,
+                            EmtcUeCategory::CAT_M2,
+                            EmtcDuplexMode::FD_FDD,
+                            EmtcCeMode::CE_MODE_B,
+                            4,
+                            0,
+                            0.0,
+                            2,
+                            2,
+                            fbEnabled);
+                    h.ues[1].dlBufferBytes = 50000;
+                    h.ues[1].ulBufferBytes = 50000;
+
+                    CellAuditResult res = h.RunAndAudit(0, 280);
+                    const auto& m = res.perUe.at(1);
+                    std::string label = std::string("1c[") + schedType + " Cat-M2 CEModeB fb=" +
+                                        (fbEnabled ? "1" : "0") + "]";
+                    AssertBidirectionalFairness(m, res, EmtcDuplexMode::FD_FDD, 10, 10, label);
+                }
+            }
+
+            // 1.4 MHz (6 PRB, 1 NB) Cat-M1 FD-FDD Mode A, R=1 and R=4.
+            for (uint16_t reps : {uint16_t{1}, uint16_t{4}})
+            {
+                ObjectFactory factory;
+                factory.SetTypeId(schedType);
+                BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 6);
+                h.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        EmtcCeMode::CE_MODE_A,
+                        reps,
+                        0,
+                        0.0,
+                        8,
+                        8,
+                        true);
+                h.ues[1].dlBufferBytes = 50000;
+                h.ues[1].ulBufferBytes = 50000;
+
+                const uint64_t win = (reps == 1) ? 200 : 280;
+                const uint32_t minG = (reps == 1) ? 20 : 12;
+                CellAuditResult res = h.RunAndAudit(0, win);
+                const auto& m = res.perUe.at(1);
+                std::string label = std::string("1c[") + schedType + " 1.4MHz FD-FDD R=" +
+                                    std::to_string(reps) + "]";
+                AssertBidirectionalFairness(m, res, EmtcDuplexMode::FD_FDD, minG, minG, label);
+            }
+        }
+
+        // 1d. FD-FDD LEO NTN (K_offset=16 ms, oneWayPropDelay=8.0 ms):
+        //     CE Mode A (8 procs, Mode A and Mode B, R=1 and R=4) and CE Mode B (2 procs, Mode B).
+        struct LeoFdCase
+        {
+            const char* name;
+            EmtcCeMode ceMode;
+            uint8_t numHarq;
+            uint16_t reps;
+            bool fbEnabled;
+            uint64_t windowSf;
+            uint32_t minGrants;
+        };
+        const std::array<LeoFdCase, 5> leoCases = {{
+            {"LEO-CEModeA-ModeA-R1", EmtcCeMode::CE_MODE_A, 8, 1, true, 240, 20},
+            {"LEO-CEModeA-ModeA-R4", EmtcCeMode::CE_MODE_A, 8, 4, true, 280, 12},
+            {"LEO-CEModeA-ModeB-R1", EmtcCeMode::CE_MODE_A, 8, 1, false, 240, 20},
+            {"LEO-CEModeA-ModeB-R4", EmtcCeMode::CE_MODE_A, 8, 4, false, 280, 12},
+            {"LEO-CEModeB-ModeB-R4", EmtcCeMode::CE_MODE_B, 2, 4, false, 280, 12},
+        }};
+
+        for (const char* schedType : schedTypes)
+        {
+            for (const auto& lc : leoCases)
+            {
+                ObjectFactory factory;
+                factory.SetTypeId(schedType);
+                BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                h.AddUe(1,
+                        EmtcUeCategory::CAT_M1,
+                        EmtcDuplexMode::FD_FDD,
+                        lc.ceMode,
+                        lc.reps,
+                        16,
+                        8.0,
+                        lc.numHarq,
+                        lc.numHarq,
+                        lc.fbEnabled);
+                h.ues[1].dlBufferBytes = 50000;
+                h.ues[1].ulBufferBytes = 50000;
+
+                CellAuditResult res = h.RunAndAudit(0, lc.windowSf);
+                const auto& m = res.perUe.at(1);
+                std::string label = std::string("1d[") + schedType + " " + lc.name + "]";
+                AssertBidirectionalFairness(m,
+                                            res,
+                                            EmtcDuplexMode::FD_FDD,
+                                            lc.minGrants,
+                                            lc.minGrants,
+                                            label);
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 2: HD-FDD (default eMTC duplex mode) with Rel-17 HARQ feedback disabled
+     *        (Mode B) across TN, LEO NTN, and GEO NTN, plus HD-FDD Mode A multi-rep starvation
+     *        regimes, preserving strict 1-sf TX/RX switching guards and zero Mode B HARQ stalls.
+     */
+    void VerifyHdFddModeBAndModeAStarvationRegimes()
+    {
+        const std::array<const char*, 3> schedTypes = {"ns3::EmtcRrScheduler",
+                                                       "ns3::EmtcPfScheduler",
+                                                       "ns3::EmtcCeAwareScheduler"};
+
+        struct HdCase
+        {
+            const char* name;
+            EmtcUeCategory cat;
+            EmtcCeMode ceMode;
+            uint16_t reps;
+            uint16_t kOffsetMs;
+            double oneWayMs;
+            uint8_t dlHarq;
+            uint8_t ulHarq;
+            bool fbEnabled;
+            uint64_t windowSf;
+            uint32_t minGrants;
+        };
+
+        const std::array<HdCase, 12> hdCases = {{
+            // 2a. TN HD-FDD Rel-17 HARQ Mode B (odd and even DL spans, CE Mode A & B, Cat-M1 & M2)
+            {"TN-ModeB-CatM1-CEModeA-R1",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             1,
+             0,
+             0.0,
+             10,
+             8,
+             false,
+             200,
+             10},
+            {"TN-ModeB-CatM1-CEModeA-R2",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             2,
+             0,
+             0.0,
+             10,
+             8,
+             false,
+             200,
+             8},
+            {"TN-ModeB-CatM1-CEModeA-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             4,
+             0,
+             0.0,
+             10,
+             8,
+             false,
+             280,
+             7},
+            {"TN-ModeB-CatM1-CEModeB-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_B,
+             4,
+             0,
+             0.0,
+             2,
+             2,
+             false,
+             280,
+             7},
+            {"TN-ModeB-CatM2-CEModeA-R1",
+             EmtcUeCategory::CAT_M2,
+             EmtcCeMode::CE_MODE_A,
+             1,
+             0,
+             0.0,
+             10,
+             8,
+             false,
+             200,
+             10},
+            // 2b. LEO NTN HD-FDD Rel-17 HARQ Mode B (K_offset=16 ms, one-way=8.0 ms)
+            {"LEO-ModeB-CEModeA-R1",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             1,
+             16,
+             8.0,
+             10,
+             8,
+             false,
+             200,
+             8},
+            {"LEO-ModeB-CEModeA-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             4,
+             16,
+             8.0,
+             10,
+             8,
+             false,
+             300,
+             8},
+            {"LEO-ModeB-CEModeB-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_B,
+             4,
+             16,
+             8.0,
+             2,
+             2,
+             false,
+             300,
+             8},
+            // 2c. GEO NTN HD-FDD Rel-17 HARQ Mode B (K_offset=500 ms, one-way=244.0 ms)
+            {"GEO-ModeB-CEModeA-R1",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             1,
+             500,
+             244.0,
+             10,
+             8,
+             false,
+             400,
+             15},
+            {"GEO-ModeB-CEModeB-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_B,
+             4,
+             500,
+             244.0,
+             2,
+             2,
+             false,
+             400,
+             8},
+            // 2d. TN HD-FDD HARQ Mode A multi-rep regimes where DL & UL unblock simultaneously
+            {"TN-ModeA-CEModeA-R8",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_A,
+             8,
+             0,
+             0.0,
+             10,
+             8,
+             true,
+             400,
+             6},
+            {"TN-ModeA-CEModeB-R4",
+             EmtcUeCategory::CAT_M1,
+             EmtcCeMode::CE_MODE_B,
+             4,
+             0,
+             0.0,
+             2,
+             2,
+             true,
+             360,
+             7},
+        }};
+
+        for (const char* schedType : schedTypes)
+        {
+            for (const auto& hc : hdCases)
+            {
+                ObjectFactory factory;
+                factory.SetTypeId(schedType);
+                BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 25);
+                h.AddUe(1,
+                        hc.cat,
+                        EmtcDuplexMode::HD_FDD,
+                        hc.ceMode,
+                        hc.reps,
+                        hc.kOffsetMs,
+                        hc.oneWayMs,
+                        hc.dlHarq,
+                        hc.ulHarq,
+                        hc.fbEnabled);
+                h.ues[1].dlBufferBytes = 50000;
+                h.ues[1].ulBufferBytes = 50000;
+
+                CellAuditResult res = h.RunAndAudit(0, hc.windowSf);
+                const auto& m = res.perUe.at(1);
+                std::string label = std::string("2[") + schedType + " HD-FDD " + hc.name + "]";
+                AssertBidirectionalFairness(m,
+                                            res,
+                                            EmtcDuplexMode::HD_FDD,
+                                            hc.minGrants,
+                                            hc.minGrants,
+                                            label);
+                if (!hc.fbEnabled)
+                {
+                    NS_TEST_EXPECT_MSG_EQ(h.ues[1].dlHarq->GetStats().stallSubframes,
+                                          0u,
+                                          label << ": HD-FDD Mode B DL must have zero HARQ stalls");
+                    NS_TEST_EXPECT_MSG_EQ(h.ues[1].ulHarq->GetStats().stallSubframes,
+                                          0u,
+                                          label << ": HD-FDD Mode B UL must have zero HARQ stalls");
+                }
+            }
+        }
+    }
+
+    /**
+     * @brief Sub-test 3: Verify unidirectional cadence regression controls, dynamic phase
+     *        transitions (no reverse DL starvation after unidirectional DL warmup), pending UL
+     *        HARQ retx responsiveness under bidirectional load, multi-UE mixed cells, and
+     *        RemoveUe() state cleanup/reuse.
+     */
+    void VerifyUnidirectionalTransitionsRetxAndMultiUe()
+    {
+        // 3a. Unidirectional regression controls: zero idle waste when only one direction is active.
+        {
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 0;
+            CellAuditResult res = h.RunAndAudit(0, 90);
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(1).dlCount,
+                                  30u,
+                                  "3a: FD-FDD R=1 DL-only must achieve full 30 grants in 90 ms");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(1).ulCount,
+                                  0u,
+                                  "3a: FD-FDD DL-only must emit zero UL grants");
+        }
+        {
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::HD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    1,
+                    0,
+                    0.0,
+                    10,
+                    8,
+                    false);
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 0;
+            CellAuditResult res = h.RunAndAudit(0, 90);
+            NS_TEST_EXPECT_MSG_EQ(
+                res.perUe.at(1).dlCount,
+                30u,
+                "3a: HD-FDD Mode B R=1 DL-only must achieve full 30 grants in 90 ms");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(1).ulCount,
+                                  0u,
+                                  "3a: HD-FDD Mode B DL-only must emit zero UL grants");
+        }
+        {
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::FD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    1,
+                    0,
+                    0.0,
+                    8,
+                    8,
+                    false);
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 50000;
+            CellAuditResult res = h.RunAndAudit(0, 90);
+            NS_TEST_EXPECT_MSG_EQ(
+                res.perUe.at(1).ulCount,
+                90u,
+                "3a: FD-FDD Mode B R=1 UL-only must pipeline all 90 grants in 90 ms");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(1).dlCount,
+                                  0u,
+                                  "3a: FD-FDD Mode B UL-only must emit zero DL grants");
+        }
+        {
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 50000;
+            CellAuditResult res = h.RunAndAudit(0, 90);
+            NS_TEST_EXPECT_MSG_EQ(
+                res.perUe.at(1).ulCount,
+                90u,
+                "3a: FD-FDD Mode A R=1 UL-only (8 HARQ) must schedule all 90 grants in 90 ms");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(1).dlCount,
+                                  0u,
+                                  "3a: FD-FDD Mode A UL-only must emit zero DL grants");
+        }
+
+        // 3b. Dynamic phase transitions: long DL-only warmup must NOT cause reverse DL starvation
+        //     when UL later arrives (catches unbounded lifetime grant-count debt).
+        for (EmtcDuplexMode duplex : {EmtcDuplexMode::FD_FDD, EmtcDuplexMode::HD_FDD})
+        {
+            const bool fbEnabled = (duplex == EmtcDuplexMode::FD_FDD);
+            const std::string tag =
+                (duplex == EmtcDuplexMode::FD_FDD) ? "3b[FD-FDD-ModeA]" : "3b[HD-FDD-ModeB]";
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1,
+                    EmtcUeCategory::CAT_M1,
+                    duplex,
+                    EmtcCeMode::CE_MODE_A,
+                    4,
+                    0,
+                    0.0,
+                    (duplex == EmtcDuplexMode::HD_FDD) ? 10 : 8,
+                    8,
+                    fbEnabled);
+
+            // Phase 1 [0, 280): DL-only warmup (40 consecutive DL grants).
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 0;
+            CellAuditResult p1 = h.RunAndAudit(0, 280);
+            NS_TEST_EXPECT_MSG_EQ(p1.perUe.at(1).dlCount,
+                                  40u,
+                                  tag << ": Phase 1 DL-only schedules 40 DL grants");
+            NS_TEST_EXPECT_MSG_EQ(p1.perUe.at(1).ulCount,
+                                  0u,
+                                  tag << ": Phase 1 DL-only schedules 0 UL grants");
+
+            // Phase 2 [280, 460): Simultaneous DL+UL immediately after 40-grant DL burst.
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 50000;
+            CellAuditResult p2 = h.RunAndAudit(280, 460);
+            const uint32_t minP2 = (duplex == EmtcDuplexMode::FD_FDD) ? 8 : 5;
+            AssertBidirectionalFairness(p2.perUe.at(1),
+                                        p2,
+                                        duplex,
+                                        minP2,
+                                        minP2,
+                                        tag + "-Phase2");
+
+            // Phase 3 [460, 600): UL-only burst.
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 50000;
+            CellAuditResult p3 = h.RunAndAudit(460, 600);
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(p3.perUe.at(1).ulCount,
+                                        12u,
+                                        tag << ": Phase 3 UL-only makes full UL progress");
+            NS_TEST_EXPECT_MSG_EQ(p3.perUe.at(1).dlCount,
+                                  0u,
+                                  tag << ": Phase 3 UL-only schedules 0 DL grants");
+
+            // Phase 4 [600, 780): Simultaneous DL+UL immediately after UL-only burst.
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 50000;
+            CellAuditResult p4 = h.RunAndAudit(600, 780);
+            AssertBidirectionalFairness(p4.perUe.at(1),
+                                        p4,
+                                        duplex,
+                                        minP2,
+                                        minP2,
+                                        tag + "-Phase4");
+        }
+
+        // 3c. Pending UL HARQ retransmission (RETX_REQUIRED) under continuous DL+UL backlog
+        //     must be scheduled promptly without starvation.
+        {
+            BidirectionalSchedHarness h(CreateObject<EmtcRrScheduler>(), 25);
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 4);
+
+            // Seed one UL grant at sf=0 so we can NACK its HARQ process.
+            h.ues[1].dlBufferBytes = 0;
+            h.ues[1].ulBufferBytes = 50000;
+            std::vector<EmtcSchedulingGrant> dlGrants;
+            std::vector<EmtcSchedulingGrant> ulGrants;
+            h.Step(0, dlGrants, ulGrants);
+            NS_TEST_ASSERT_MSG_EQ(ulGrants.size(), 1u, "3c: Initial UL grant scheduled at sf=0");
+            const uint8_t nackedPid = ulGrants[0].harqProcessId;
+            const bool origNdi = h.ues[1].ulHarq->GetTxProcess(nackedPid).ndi;
+
+            // Advance to sf=10 (PUSCH [5, 8] finished), inject NACK -> RETX_REQUIRED.
+            h.ues[1].ulHarq->UpdateSubframe(10);
+            h.ues[1].ulHarq->ReceiveFeedback(nackedPid, false);
+            NS_TEST_ASSERT_MSG_EQ(
+                static_cast<uint32_t>(h.ues[1].ulHarq->GetTxProcess(nackedPid).state),
+                static_cast<uint32_t>(EmtcHarqTxState::RETX_REQUIRED),
+                "3c: NACKed UL HARQ process must be in RETX_REQUIRED state");
+
+            // Now activate continuous simultaneous DL+UL backlog from sf=10..110.
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 50000;
+            std::optional<uint64_t> retxSf;
+            EmtcSchedulingGrant retxGrant;
+            uint32_t dlInWin = 0;
+            uint32_t ulInWin = 0;
+            for (uint64_t sf = 10; sf < 110; ++sf)
+            {
+                h.Step(sf, dlGrants, ulGrants);
+                dlInWin += static_cast<uint32_t>(dlGrants.size());
+                for (const auto& g : ulGrants)
+                {
+                    ++ulInWin;
+                    if (!retxSf.has_value() && g.harqProcessId == nackedPid && g.rv == 1)
+                    {
+                        retxSf = sf;
+                        retxGrant = g;
+                    }
+                }
+            }
+            NS_TEST_EXPECT_MSG_EQ(retxSf.has_value(),
+                                  true,
+                                  "3c: Pending UL HARQ retx must be scheduled under DL+UL backlog");
+            if (retxSf.has_value())
+            {
+                NS_TEST_EXPECT_MSG_LT_OR_EQ(
+                    *retxSf,
+                    25u,
+                    "3c: Pending UL HARQ retx must be dispatched promptly (<= 15 ms)");
+                NS_TEST_EXPECT_MSG_EQ(retxGrant.ndi,
+                                      origNdi,
+                                      "3c: UL HARQ retx must keep the same NDI");
+            }
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dlInWin, 5u, "3c: DL continues making progress");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(ulInWin, 5u, "3c: UL continues making progress");
+        }
+
+        // 3d. Multi-UE mixed cell (50 PRB / 8 NBs, 4 UEs) across all 3 schedulers + RemoveUe().
+        const std::array<const char*, 3> schedTypes = {"ns3::EmtcRrScheduler",
+                                                       "ns3::EmtcPfScheduler",
+                                                       "ns3::EmtcCeAwareScheduler"};
+        for (const char* schedType : schedTypes)
+        {
+            ObjectFactory factory;
+            factory.SetTypeId(schedType);
+            BidirectionalSchedHarness h(factory.Create<EmtcScheduler>(), 50);
+
+            // RNTI 1: FD-FDD Cat-M1 Mode A, continuous DL+UL (R=1)
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 50000;
+
+            // RNTI 2: HD-FDD Cat-M1 Mode B, continuous DL+UL (R=4)
+            h.AddUe(2,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::HD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    4,
+                    0,
+                    0.0,
+                    10,
+                    8,
+                    false);
+            h.ues[2].dlBufferBytes = 50000;
+            h.ues[2].ulBufferBytes = 50000;
+
+            // RNTI 3: FD-FDD Cat-M1 Mode A, DL-only (R=1)
+            h.AddUe(3, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+            h.ues[3].dlBufferBytes = 50000;
+            h.ues[3].ulBufferBytes = 0;
+
+            // RNTI 4: FD-FDD Cat-M1 Mode A, UL-only (R=1)
+            h.AddUe(4, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 1);
+            h.ues[4].dlBufferBytes = 0;
+            h.ues[4].ulBufferBytes = 50000;
+
+            CellAuditResult res = h.RunAndAudit(0, 280);
+            std::string tag = std::string("3d[") + schedType + "]";
+            AssertBidirectionalFairness(res.perUe.at(1),
+                                        res,
+                                        EmtcDuplexMode::FD_FDD,
+                                        25,
+                                        25,
+                                        tag + " RNTI1");
+            AssertBidirectionalFairness(res.perUe.at(2),
+                                        res,
+                                        EmtcDuplexMode::HD_FDD,
+                                        7,
+                                        7,
+                                        tag + " RNTI2");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(res.perUe.at(3).dlCount,
+                                        80u,
+                                        tag << ": DL-only RNTI 3 keeps full DL throughput");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(3).ulCount,
+                                  0u,
+                                  tag << ": DL-only RNTI 3 receives zero UL grants");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(res.perUe.at(4).ulCount,
+                                        200u,
+                                        tag << ": UL-only RNTI 4 keeps full UL throughput");
+            NS_TEST_EXPECT_MSG_EQ(res.perUe.at(4).dlCount,
+                                  0u,
+                                  tag << ": UL-only RNTI 4 receives zero DL grants");
+
+            // Retire RNTIs 1 and 2 via RemoveUe(), re-attach fresh UEs reusing RNTIs 1 and 2,
+            // and verify clean state reset and continued bidirectional fairness.
+            h.ues[1].dlHarq->Dispose();
+            h.ues[1].ulHarq->Dispose();
+            h.ues[2].dlHarq->Dispose();
+            h.ues[2].ulHarq->Dispose();
+            h.ues.erase(1);
+            h.ues.erase(2);
+            h.scheduler->RemoveUe(1);
+            h.scheduler->RemoveUe(2);
+
+            h.AddUe(1, EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD, EmtcCeMode::CE_MODE_A, 2);
+            h.ues[1].dlBufferBytes = 50000;
+            h.ues[1].ulBufferBytes = 50000;
+            h.AddUe(2,
+                    EmtcUeCategory::CAT_M1,
+                    EmtcDuplexMode::HD_FDD,
+                    EmtcCeMode::CE_MODE_A,
+                    2,
+                    0,
+                    0.0,
+                    10,
+                    8,
+                    false);
+            h.ues[2].dlBufferBytes = 50000;
+            h.ues[2].ulBufferBytes = 50000;
+
+            CellAuditResult res2 = h.RunAndAudit(300, 500);
+            AssertBidirectionalFairness(res2.perUe.at(1),
+                                        res2,
+                                        EmtcDuplexMode::FD_FDD,
+                                        15,
+                                        15,
+                                        tag + " Reuse-RNTI1");
+            AssertBidirectionalFairness(res2.perUe.at(2),
+                                        res2,
+                                        EmtcDuplexMode::HD_FDD,
+                                        8,
+                                        8,
+                                        tag + " Reuse-RNTI2");
+        }
+    }
+
+    /**
+     * @brief Sub-test 4: Full-stack end-to-end MAC+PHY+RLC+IPv4 bidirectional UDP and TCP
+     *        delivery proving zero UL starvation and zero TCP deadlock across FD-FDD TN Mode A,
+     *        HD-FDD TN Mode B, LEO-600 NTN FD-FDD Mode A, and GEO NTN HD-FDD Mode B.
+     */
+    void VerifyEndToEndBidirectionalUdpAndTcpNoDeadlock()
+    {
+        // 4a. FD-FDD TN Mode A (Cat-M1, 25 PRB): saturating continuous DL UDP + concurrent UL UDP
+        //     + concurrent UL TCP BulkSend on the same UE -> verifies zero UL starvation and zero
+        //     TCP SYN/data deadlock.
+        {
+            uint32_t dlGrantsInWin = 0;
+            uint32_t ulGrantsInWin = 0;
+            uint32_t dlUdpRx = 0;
+            uint32_t ulUdpRx = 0;
+            uint64_t tcpRxBytes = 0;
+
+            {
+                E2eSimCleanupGuard guard;
+
+                NodeContainer enbNodes;
+                enbNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                Ptr<Node> remoteHost = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNodes);
+                mob.Install(ueNodes);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                helper->SetCarrierConfiguration(1.8e9, 1.71e9, 25);
+                helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+                helper->SetHarqConfiguration(8, 3, true);
+
+                NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(enbDevs, 7100);
+                helper->AssignStreams(ueDevs, 7110);
+
+                Ptr<EmtcEnbNetDevice> enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(MilliSeconds(20)));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                enbDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{15}, uint16_t{1});
+
+                guard.enbDev = enbDev;
+                guard.schedCb = MakeBoundCallback(
+                    +[](uint32_t* dlCnt,
+                        uint32_t* ulCnt,
+                        uint16_t targetRnti,
+                        uint64_t absSf,
+                        uint16_t rxRnti,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (rxRnti != targetRnti || absSf < 100 || absSf >= 1050)
+                        {
+                            return;
+                        }
+                        if (isUl)
+                        {
+                            ++(*ulCnt);
+                        }
+                        else
+                        {
+                            ++(*dlCnt);
+                        }
+                    },
+                    &dlGrantsInWin,
+                    &ulGrantsInWin,
+                    rnti);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", guard.schedCb);
+
+                Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+                Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(enbDev, ueDevs, remoteHost);
+
+                // Continuous saturating DL UDP stream (130 B every 4 ms -> ~42 B/ms > 39 B/ms max
+                // DL-only Cat-M1 drain, total ~44 KB < 65 KB RLC queue capacity).
+                UdpServerHelper dlSrvH(7000);
+                ApplicationContainer dlSrv = dlSrvH.Install(ueNodes.Get(0));
+                dlSrv.Start(Seconds(0.0));
+                dlSrv.Stop(MilliSeconds(1100));
+
+                UdpClientHelper dlCliH(ueIfs.GetAddress(0), 7000);
+                dlCliH.SetAttribute("MaxPackets", UintegerValue(270));
+                dlCliH.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+                dlCliH.SetAttribute("PacketSize", UintegerValue(130));
+                ApplicationContainer dlCli = dlCliH.Install(remoteHost);
+                dlCli.Start(MilliSeconds(50));
+                dlCli.Stop(MilliSeconds(1100));
+
+                // Concurrent UL UDP stream starting AFTER DL is already saturated.
+                UdpServerHelper ulSrvH(7001);
+                ApplicationContainer ulSrv = ulSrvH.Install(remoteHost);
+                ulSrv.Start(Seconds(0.0));
+                ulSrv.Stop(MilliSeconds(1100));
+
+                UdpClientHelper ulCliH(core->GetRemoteHostAddress(), 7001);
+                ulCliH.SetAttribute("MaxPackets", UintegerValue(30));
+                ulCliH.SetAttribute("Interval", TimeValue(MilliSeconds(30)));
+                ulCliH.SetAttribute("PacketSize", UintegerValue(80));
+                ApplicationContainer ulCli = ulCliH.Install(ueNodes.Get(0));
+                ulCli.Start(MilliSeconds(80));
+                ulCli.Stop(MilliSeconds(1050));
+
+                // Concurrent UL TCP BulkSend starting AFTER DL is saturated (tests TCP handshake
+                // + data flow under continuous DL saturation without TCP deadlock).
+                constexpr uint16_t kTcpPort = 7002;
+                PacketSinkHelper tcpSinkH("ns3::TcpSocketFactory",
+                                          InetSocketAddress(Ipv4Address::GetAny(), kTcpPort));
+                ApplicationContainer tcpSink = tcpSinkH.Install(remoteHost);
+                tcpSink.Start(Seconds(0.0));
+                tcpSink.Stop(MilliSeconds(1100));
+
+                BulkSendHelper tcpSrcH("ns3::TcpSocketFactory",
+                                       InetSocketAddress(core->GetRemoteHostAddress(), kTcpPort));
+                tcpSrcH.SetAttribute("MaxBytes", UintegerValue(4096));
+                tcpSrcH.SetAttribute("SendSize", UintegerValue(256));
+                ApplicationContainer tcpSrc = tcpSrcH.Install(ueNodes.Get(0));
+                tcpSrc.Start(MilliSeconds(80));
+                tcpSrc.Stop(MilliSeconds(1050));
+
+                Simulator::Stop(MilliSeconds(1100));
+                Simulator::Run();
+
+                dlUdpRx = DynamicCast<UdpServer>(dlSrv.Get(0))->GetReceived();
+                ulUdpRx = DynamicCast<UdpServer>(ulSrv.Get(0))->GetReceived();
+                tcpRxBytes = DynamicCast<PacketSink>(tcpSink.Get(0))->GetTotalRx();
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlGrantsInWin,
+                80u,
+                "4a[FD-FDD TN Mode A]: DL must stay active during simultaneous backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulGrantsInWin,
+                40u,
+                "4a[FD-FDD TN Mode A]: UL must receive grants during continuous DL saturation");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dlUdpRx,
+                                        80u,
+                                        "4a[FD-FDD TN Mode A]: DL UDP stream must deliver packets");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulUdpRx,
+                15u,
+                "4a[FD-FDD TN Mode A]: UL UDP stream must deliver packets under DL saturation");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                tcpRxBytes,
+                2048u,
+                "4a[FD-FDD TN Mode A]: UL TCP must complete handshake and transfer >= 2048 B "
+                "without deadlock under continuous DL saturation");
+        }
+
+        // 4b. HD-FDD TN Rel-17 HARQ Mode B (fbEnabled=false, Cat-M1, 25 PRB): simultaneous DL+UL
+        //     backlog must deliver both directions with zero HD-FDD conflict drops.
+        {
+            uint32_t dlGrantsInWin = 0;
+            uint32_t ulGrantsInWin = 0;
+            uint32_t dlUdpRx = 0;
+            uint32_t ulUdpRx = 0;
+            uint64_t hdDrops = 999;
+
+            {
+                E2eSimCleanupGuard guard;
+
+                NodeContainer enbNodes;
+                enbNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                Ptr<Node> remoteHost = CreateObject<Node>();
+
+                MobilityHelper mob;
+                Ptr<ListPositionAllocator> pos = CreateObject<ListPositionAllocator>();
+                pos->Add(Vector(0.0, 0.0, 25.0));
+                pos->Add(Vector(100.0, 0.0, 1.5));
+                mob.SetPositionAllocator(pos);
+                mob.SetMobilityModel("ns3::ConstantPositionMobilityModel");
+                mob.Install(enbNodes);
+                mob.Install(ueNodes);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                helper->SetCarrierConfiguration(1.8e9, 1.71e9, 25);
+                helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+                helper->SetHarqConfiguration(10, 3, false);
+
+                NetDeviceContainer enbDevs = helper->InstallEnbDevice(enbNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(enbDevs, 7200);
+                helper->AssignStreams(ueDevs, 7210);
+
+                Ptr<EmtcEnbNetDevice> enbDev = DynamicCast<EmtcEnbNetDevice>(enbDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                enbDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                helper->Attach(ueDevs, enbDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                enbDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{15}, uint16_t{1});
+                // Hold UL grants until the 4-packet UL BSR burst completes at t=57 ms so
+                // unscheduled BSR PUCCHs do not race with initial UL/DL MPDCCH subframes.
+                enbDev->GetMac()->SetUeUlSyncStatus(rnti, false);
+                Simulator::Schedule(MilliSeconds(58), [enbDev, rnti]() {
+                    enbDev->GetMac()->SetUeUlSyncStatus(rnti, true);
+                });
+
+                guard.enbDev = enbDev;
+                guard.schedCb = MakeBoundCallback(
+                    +[](uint32_t* dlCnt,
+                        uint32_t* ulCnt,
+                        uint16_t targetRnti,
+                        uint64_t absSf,
+                        uint16_t rxRnti,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (rxRnti != targetRnti || absSf < 60 || absSf >= 880)
+                        {
+                            return;
+                        }
+                        if (isUl)
+                        {
+                            ++(*ulCnt);
+                        }
+                        else
+                        {
+                            ++(*dlCnt);
+                        }
+                    },
+                    &dlGrantsInWin,
+                    &ulGrantsInWin,
+                    rnti);
+                enbDev->GetMac()->TraceConnectWithoutContext("Scheduling", guard.schedCb);
+
+                Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+                Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(enbDev, ueDevs, remoteHost);
+
+                // Queue 4 x 1000 B UL UDP packets at t=50, 52, 54, 56 ms so BSR #4 reports > 4100 B
+                // UL backlog to eNB at t=57 ms right before continuous DL UDP arrives at t=58 ms.
+                UdpServerHelper ulSrvH(7101);
+                ApplicationContainer ulSrv = ulSrvH.Install(remoteHost);
+                ulSrv.Start(Seconds(0.0));
+                ulSrv.Stop(MilliSeconds(900));
+
+                UdpClientHelper ulCliH(core->GetRemoteHostAddress(), 7101);
+                ulCliH.SetAttribute("MaxPackets", UintegerValue(4));
+                ulCliH.SetAttribute("Interval", TimeValue(MilliSeconds(2)));
+                ulCliH.SetAttribute("PacketSize", UintegerValue(1000));
+                ApplicationContainer ulCli = ulCliH.Install(ueNodes.Get(0));
+                ulCli.Start(MilliSeconds(50));
+                ulCli.Stop(MilliSeconds(900));
+
+                UdpServerHelper dlSrvH(7100);
+                ApplicationContainer dlSrv = dlSrvH.Install(ueNodes.Get(0));
+                dlSrv.Start(Seconds(0.0));
+                dlSrv.Stop(MilliSeconds(900));
+
+                UdpClientHelper dlCliH(ueIfs.GetAddress(0), 7100);
+                dlCliH.SetAttribute("MaxPackets", UintegerValue(210));
+                dlCliH.SetAttribute("Interval", TimeValue(MilliSeconds(4)));
+                dlCliH.SetAttribute("PacketSize", UintegerValue(130));
+                ApplicationContainer dlCli = dlCliH.Install(remoteHost);
+                dlCli.Start(MilliSeconds(56));
+                dlCli.Stop(MilliSeconds(900));
+
+                Simulator::Stop(MilliSeconds(900));
+                Simulator::Run();
+
+                dlUdpRx = DynamicCast<UdpServer>(dlSrv.Get(0))->GetReceived();
+                ulUdpRx = DynamicCast<UdpServer>(ulSrv.Get(0))->GetReceived();
+                hdDrops = ueDev->GetPhy()->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlGrantsInWin,
+                40u,
+                "4b[HD-FDD TN Mode B]: DL must stay active during simultaneous backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulGrantsInWin,
+                25u,
+                "4b[HD-FDD TN Mode B]: UL must not starve under Rel-17 HARQ Mode B DL saturation");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dlUdpRx,
+                                        40u,
+                                        "4b[HD-FDD TN Mode B]: DL UDP packets must deliver");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulUdpRx,
+                3u,
+                "4b[HD-FDD TN Mode B]: Queued UL UDP packets must deliver under DL saturation");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "4b[HD-FDD TN Mode B]: Zero HD-FDD TX/RX conflict drops");
+        }
+
+        // 4c-1. Full-stack LEO-600 Transparent NTN, FD-FDD Mode A (Cat-M1, 25 PRB): simultaneous
+        //       DL+UL UDP streams must both deliver without UL starvation.
+        {
+            uint32_t dlGrantsInWin = 0;
+            uint32_t ulGrantsInWin = 0;
+            uint32_t dlUdpRx = 0;
+            uint32_t ulUdpRx = 0;
+
+            {
+                E2eSimCleanupGuard guard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                Ptr<Node> remoteHost = CreateObject<Node>();
+
+                EmtcNtnHelper::InstallLeoSatelliteMobility(satNodes.Get(0),
+                                                           600.0,
+                                                           53.0,
+                                                           0.0,
+                                                           0.0,
+                                                           false);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                ntnHelper->ConfigureNtnSystem(helper,
+                                              EmtcNtnScenario::NTN_RURAL,
+                                              EmtcNtnOrbitType::LEO_600,
+                                              EmtcNtnPayloadType::TRANSPARENT,
+                                              2.0e9,
+                                              1.98e9,
+                                              25,
+                                              false);
+                helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::FD_FDD);
+                helper->SetHarqConfiguration(8, 3, true);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 7300);
+                helper->AssignStreams(ueDevs, 7310);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_A, EmtcCeLevel::CE_LEVEL_0);
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{5}, uint16_t{1});
+
+                guard.enbDev = satDev;
+                guard.schedCb = MakeBoundCallback(
+                    +[](uint32_t* dlCnt,
+                        uint32_t* ulCnt,
+                        uint16_t targetRnti,
+                        uint64_t absSf,
+                        uint16_t rxRnti,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (rxRnti != targetRnti || absSf < 150 || absSf >= 950)
+                        {
+                            return;
+                        }
+                        if (isUl)
+                        {
+                            ++(*ulCnt);
+                        }
+                        else
+                        {
+                            ++(*dlCnt);
+                        }
+                    },
+                    &dlGrantsInWin,
+                    &ulGrantsInWin,
+                    rnti);
+                satDev->GetMac()->TraceConnectWithoutContext("Scheduling", guard.schedCb);
+
+                Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+                Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(satDev, ueDevs, remoteHost);
+
+                // MCS 5 (64 B TBS, R=1) max DL-only drain = 21.3 B/ms; 100 B every 5 ms = 27.6 B/ms
+                // keeps DL continuously saturated without overflowing 65 KB RLC buffer.
+                UdpServerHelper dlSrvH(7200);
+                ApplicationContainer dlSrv = dlSrvH.Install(ueNodes.Get(0));
+                dlSrv.Start(Seconds(0.0));
+                dlSrv.Stop(MilliSeconds(1000));
+
+                UdpClientHelper dlCliH(ueIfs.GetAddress(0), 7200);
+                dlCliH.SetAttribute("MaxPackets", UintegerValue(190));
+                dlCliH.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+                dlCliH.SetAttribute("PacketSize", UintegerValue(100));
+                ApplicationContainer dlCli = dlCliH.Install(remoteHost);
+                dlCli.Start(MilliSeconds(50));
+                dlCli.Stop(MilliSeconds(1000));
+
+                UdpServerHelper ulSrvH(7201);
+                ApplicationContainer ulSrv = ulSrvH.Install(remoteHost);
+                ulSrv.Start(Seconds(0.0));
+                ulSrv.Stop(MilliSeconds(1000));
+
+                UdpClientHelper ulCliH(core->GetRemoteHostAddress(), 7201);
+                ulCliH.SetAttribute("MaxPackets", UintegerValue(25));
+                ulCliH.SetAttribute("Interval", TimeValue(MilliSeconds(30)));
+                ulCliH.SetAttribute("PacketSize", UintegerValue(64));
+                ApplicationContainer ulCli = ulCliH.Install(ueNodes.Get(0));
+                ulCli.Start(MilliSeconds(100));
+                ulCli.Stop(MilliSeconds(900));
+
+                Simulator::Stop(MilliSeconds(1000));
+                Simulator::Run();
+
+                dlUdpRx = DynamicCast<UdpServer>(dlSrv.Get(0))->GetReceived();
+                ulUdpRx = DynamicCast<UdpServer>(ulSrv.Get(0))->GetReceived();
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlGrantsInWin,
+                40u,
+                "4c-1[LEO-600 FD-FDD Mode A]: DL must stay active during simultaneous backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulGrantsInWin,
+                30u,
+                "4c-1[LEO-600 FD-FDD Mode A]: UL must not starve under LEO NTN DL saturation");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dlUdpRx,
+                                        40u,
+                                        "4c-1[LEO-600 FD-FDD Mode A]: DL UDP packets must deliver");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulUdpRx,
+                10u,
+                "4c-1[LEO-600 FD-FDD Mode A]: UL UDP packets must deliver under DL saturation");
+        }
+
+        // 4c-2. Full-stack GEO Transparent NTN, HD-FDD Mode B (CE Mode B, 2 HARQ procs,
+        //       fbEnabled=false): simultaneous DL+UL UDP must deliver both directions with zero
+        //       HD-FDD conflict drops.
+        {
+            uint32_t dlGrantsInWin = 0;
+            uint32_t ulGrantsInWin = 0;
+            uint32_t dlUdpRx = 0;
+            uint32_t ulUdpRx = 0;
+            uint64_t hdDrops = 999;
+
+            {
+                E2eSimCleanupGuard guard;
+
+                NodeContainer satNodes;
+                satNodes.Create(1);
+                NodeContainer ueNodes;
+                ueNodes.Create(1);
+                Ptr<Node> remoteHost = CreateObject<Node>();
+
+                EmtcNtnHelper::InstallGeoSatelliteMobility(satNodes.Get(0), 0.0, 0.0, 35786.0);
+                EmtcNtnHelper::InstallGroundUeMobility(ueNodes, 0.0, 0.0, 0.0);
+
+                Ptr<EmtcHelper> helper = CreateObject<EmtcHelper>();
+                Ptr<EmtcNtnHelper> ntnHelper = CreateObject<EmtcNtnHelper>();
+                ntnHelper->ConfigureNtnSystem(helper,
+                                              EmtcNtnScenario::NTN_RURAL,
+                                              EmtcNtnOrbitType::GEO,
+                                              EmtcNtnPayloadType::TRANSPARENT,
+                                              2.0e9,
+                                              1.98e9,
+                                              25,
+                                              false);
+                helper->SetSchedulerType("ns3::EmtcRrScheduler");
+                helper->SetUeCapabilities(EmtcUeCategory::CAT_M1, EmtcDuplexMode::HD_FDD);
+                helper->SetHarqConfiguration(2, 3, false);
+
+                NetDeviceContainer satDevs = helper->InstallEnbDevice(satNodes);
+                NetDeviceContainer ueDevs = helper->InstallUeDevice(ueNodes);
+                helper->AssignStreams(satDevs, 7400);
+                helper->AssignStreams(ueDevs, 7410);
+
+                Ptr<EmtcEnbNetDevice> satDev = DynamicCast<EmtcEnbNetDevice>(satDevs.Get(0));
+                Ptr<EmtcUeNetDevice> ueDev = DynamicCast<EmtcUeNetDevice>(ueDevs.Get(0));
+                satDev->GetPhy()->SetSibBroadcastInterval(Seconds(10.0));
+                ueDev->GetMac()->SetAttribute("BsrReportPeriod", TimeValue(Seconds(10.0)));
+                helper->Attach(ueDevs, satDev, EmtcCeMode::CE_MODE_B, EmtcCeLevel::CE_LEVEL_2);
+
+                const uint16_t rnti = ueDev->GetRrc()->GetRnti();
+                satDev->GetMac()->SetUeLinkAdaptationOverride(rnti, uint8_t{0}, uint16_t{4});
+                satDev->GetMac()->SetUeUlSyncStatus(rnti, false);
+                Simulator::Schedule(MilliSeconds(330), [satDev, rnti]() {
+                    satDev->GetMac()->SetUeUlSyncStatus(rnti, true);
+                });
+
+                guard.enbDev = satDev;
+                guard.schedCb = MakeBoundCallback(
+                    +[](uint32_t* dlCnt,
+                        uint32_t* ulCnt,
+                        uint16_t targetRnti,
+                        uint64_t absSf,
+                        uint16_t rxRnti,
+                        bool isUl,
+                        uint8_t /*mcs*/,
+                        uint16_t /*tbsBytes*/,
+                        uint16_t /*reps*/,
+                        uint8_t /*harqId*/) {
+                        if (rxRnti != targetRnti || absSf < 330 || absSf >= 1800)
+                        {
+                            return;
+                        }
+                        if (isUl)
+                        {
+                            ++(*ulCnt);
+                        }
+                        else
+                        {
+                            ++(*dlCnt);
+                        }
+                    },
+                    &dlGrantsInWin,
+                    &ulGrantsInWin,
+                    rnti);
+                satDev->GetMac()->TraceConnectWithoutContext("Scheduling", guard.schedCb);
+
+                Ptr<EmtcCoreGateway> core = CreateObject<EmtcCoreGateway>();
+                Ipv4InterfaceContainer ueIfs = core->SetupIpConnectivity(satDev, ueDevs, remoteHost);
+
+                // Queue 6 x 32 B UL UDP packets at 5 ms spacing (4-rep CE Mode B BSR PUCCH) so
+                // final BSR arrives at GEO eNB ~323 ms reporting ~420 B UL backlog just as DL
+                // saturation begins at t=330 ms.
+                UdpServerHelper ulSrvH(7301);
+                ApplicationContainer ulSrv = ulSrvH.Install(remoteHost);
+                ulSrv.Start(Seconds(0.0));
+                ulSrv.Stop(MilliSeconds(2100));
+
+                UdpClientHelper ulCliH(core->GetRemoteHostAddress(), 7301);
+                ulCliH.SetAttribute("MaxPackets", UintegerValue(6));
+                ulCliH.SetAttribute("Interval", TimeValue(MilliSeconds(5)));
+                ulCliH.SetAttribute("PacketSize", UintegerValue(32));
+                ApplicationContainer ulCli = ulCliH.Install(ueNodes.Get(0));
+                ulCli.Start(MilliSeconds(50));
+                ulCli.Stop(MilliSeconds(2050));
+
+                // MCS 0 (19 B TBS, R=4) max DL-only drain = 2.71 B/ms; 48 B every 25 ms = 3.44 B/ms
+                // keeps DL saturated from t=330 ms through simStop=2100 ms.
+                UdpServerHelper dlSrvH(7300);
+                ApplicationContainer dlSrv = dlSrvH.Install(ueNodes.Get(0));
+                dlSrv.Start(Seconds(0.0));
+                dlSrv.Stop(MilliSeconds(2100));
+
+                UdpClientHelper dlCliH(ueIfs.GetAddress(0), 7300);
+                dlCliH.SetAttribute("MaxPackets", UintegerValue(72));
+                dlCliH.SetAttribute("Interval", TimeValue(MilliSeconds(25)));
+                dlCliH.SetAttribute("PacketSize", UintegerValue(48));
+                ApplicationContainer dlCli = dlCliH.Install(remoteHost);
+                dlCli.Start(MilliSeconds(328));
+                dlCli.Stop(MilliSeconds(2100));
+
+                Simulator::Stop(MilliSeconds(2100));
+                Simulator::Run();
+
+                dlUdpRx = DynamicCast<UdpServer>(dlSrv.Get(0))->GetReceived();
+                ulUdpRx = DynamicCast<UdpServer>(ulSrv.Get(0))->GetReceived();
+                hdDrops = ueDev->GetPhy()->GetHdFddConflictDropCount();
+            }
+
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                dlGrantsInWin,
+                20u,
+                "4c-2[GEO HD-FDD Mode B]: DL must stay active during simultaneous backlog");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulGrantsInWin,
+                15u,
+                "4c-2[GEO HD-FDD Mode B]: UL must not starve under GEO Mode B DL saturation");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(dlUdpRx,
+                                        5u,
+                                        "4c-2[GEO HD-FDD Mode B]: DL UDP packets must deliver");
+            NS_TEST_EXPECT_MSG_GT_OR_EQ(
+                ulUdpRx,
+                2u,
+                "4c-2[GEO HD-FDD Mode B]: UL UDP packets must deliver under GEO DL saturation");
+            NS_TEST_EXPECT_MSG_EQ(hdDrops,
+                                  0u,
+                                  "4c-2[GEO HD-FDD Mode B]: Zero HD-FDD TX/RX conflict drops");
+        }
+    }
+
+    void DoRun() override
+    {
+        VerifyFdFddSimultaneousBacklogMatrix();
+        VerifyHdFddModeBAndModeAStarvationRegimes();
+        VerifyUnidirectionalTransitionsRetxAndMultiUe();
+        VerifyEndToEndBidirectionalUdpAndTcpNoDeadlock();
+    }
+};
+
+/**
+ * @ingroup emtc-tests
  * @brief Main test suite for terrestrial (e)MTC functionality.
  */
 class EmtcTestSuite : public TestSuite
@@ -22807,6 +24800,8 @@ class EmtcTestSuite : public TestSuite
         AddTestCase(new EmtcUnscheduledPucchDlPdschAndUlOverlapTestCase(),
                     TestCase::Duration::QUICK);
         AddTestCase(new EmtcConnectedAndWaitMsg4RarIsolationTestCase(), TestCase::Duration::QUICK);
+        AddTestCase(new EmtcBidirectionalDlUlFairnessNoStarvationTestCase(),
+                    TestCase::Duration::QUICK);
     }
 };
 

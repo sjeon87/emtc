@@ -457,6 +457,58 @@ EmtcScheduler::RemoveUe(uint16_t rnti)
 {
     m_ueLocalDlBusySf.erase(rnti);
     m_ueLocalUlBusySf.erase(rnti);
+    m_ueNextDir.erase(rnti);
+}
+
+EmtcDirection
+EmtcScheduler::GetOppositeDirection(EmtcDirection dir)
+{
+    return (dir == EmtcDirection::DOWNLINK) ? EmtcDirection::UPLINK : EmtcDirection::DOWNLINK;
+}
+
+bool
+EmtcScheduler::HasSchedulableDemand(const EmtcSchedulerUeInfo& ue, EmtcDirection dir)
+{
+    if (dir == EmtcDirection::DOWNLINK)
+    {
+        if (!ue.isReachableForDl || !ue.dlHarq)
+        {
+            return false;
+        }
+        if (ue.dlHarq->GetPendingRetxProcess().has_value())
+        {
+            return true;
+        }
+        return (ue.dlBufferBytes > 0) && ue.dlHarq->PeekIdleProcess().has_value();
+    }
+
+    if (!ue.isUlSynced || !ue.ulHarq)
+    {
+        return false;
+    }
+    if (ue.ulHarq->GetPendingRetxProcess().has_value())
+    {
+        return true;
+    }
+    return (ue.ulBufferBytes > 0) && ue.ulHarq->PeekIdleProcess().has_value();
+}
+
+EmtcDirection
+EmtcScheduler::GetPreferredDirectionForUe(const EmtcSchedulerUeInfo& ue) const
+{
+    const bool dlRetx = ue.dlHarq && ue.dlHarq->GetPendingRetxProcess().has_value();
+    const bool ulRetx = ue.ulHarq && ue.ulHarq->GetPendingRetxProcess().has_value();
+    if (dlRetx != ulRetx)
+    {
+        return dlRetx ? EmtcDirection::DOWNLINK : EmtcDirection::UPLINK;
+    }
+
+    auto it = m_ueNextDir.find(ue.rnti);
+    if (it != m_ueNextDir.end())
+    {
+        return it->second;
+    }
+    return EmtcDirection::DOWNLINK;
 }
 
 bool
@@ -510,52 +562,134 @@ EmtcScheduler::ScheduleSubframe(uint64_t currentAbsSf,
 {
     PruneOldReservations(currentAbsSf);
 
-    // 1. Schedule Downlink (MPDCCH + PDSCH).
-    std::vector<uint16_t> dlOrder = RankUes(EmtcDirection::DOWNLINK, ues);
-    for (uint16_t rnti : dlOrder)
+    // Rank UEs once per direction so RR cursors and PF/CE-Aware metrics advance consistently
+    // regardless of which direction runs first on this subframe.
+    const std::vector<uint16_t> dlOrder = RankUes(EmtcDirection::DOWNLINK, ues);
+    const std::vector<uint16_t> ulOrder = RankUes(EmtcDirection::UPLINK, ues);
+
+    // Both DL assignments and UL grants require UE DL MPDCCH availability (3GPP TS 36.213
+    // Sec. 7.1, 8.0, 9.1.5; TS 36.321 Sec. 5.4). For UEs with simultaneous schedulable DL+UL
+    // demand, alternate turn preference per UE and hold the opposite direction when the preferred
+    // direction is waiting on a transient UE-local timeline conflict (preventing phase-lock or
+    // HD-FDD timeline fragmentation starvation).
+    std::map<uint16_t, EmtcDirection> contendingPrefDir;
+    for (const auto& kv : ues)
     {
-        auto it = ues.find(rnti);
-        if (it == ues.end())
+        const uint16_t rnti = kv.first;
+        const auto& ue = kv.second;
+        if (HasSchedulableDemand(ue, EmtcDirection::DOWNLINK) &&
+            HasSchedulableDemand(ue, EmtcDirection::UPLINK))
         {
-            continue;
-        }
-        auto grant = TryScheduleDlUe(currentAbsSf, it->second);
-        if (grant.has_value())
-        {
-            outDlGrants.push_back(*grant);
+            contendingPrefDir[rnti] = GetPreferredDirectionForUe(ue);
         }
     }
 
-    // 2. Schedule Uplink (MPDCCH UL grant -> PUSCH at n + 4 + K_offset).
-    std::vector<uint16_t> ulOrder = RankUes(EmtcDirection::UPLINK, ues);
-    for (uint16_t rnti : ulOrder)
+    std::set<uint16_t> dlFallbackRntis;
+    std::set<uint16_t> ulFallbackRntis;
+
+    auto runPrimaryPass = [&](EmtcDirection dir) -> bool {
+        const auto& order = (dir == EmtcDirection::DOWNLINK) ? dlOrder : ulOrder;
+        auto& outGrants = (dir == EmtcDirection::DOWNLINK) ? outDlGrants : outUlGrants;
+        auto& oppFallback = (dir == EmtcDirection::DOWNLINK) ? ulFallbackRntis : dlFallbackRntis;
+        bool scheduledAny = false;
+
+        for (uint16_t rnti : order)
+        {
+            auto it = ues.find(rnti);
+            if (it == ues.end())
+            {
+                continue;
+            }
+            auto prefIt = contendingPrefDir.find(rnti);
+            if (prefIt != contendingPrefDir.end() && prefIt->second != dir)
+            {
+                continue;
+            }
+
+            SchedAttempt attempt = (dir == EmtcDirection::DOWNLINK)
+                                       ? TryScheduleDlUe(currentAbsSf, it->second)
+                                       : TryScheduleUlUe(currentAbsSf, it->second);
+            if (attempt.grant.has_value())
+            {
+                outGrants.push_back(*attempt.grant);
+                m_ueNextDir[rnti] = GetOppositeDirection(dir);
+                scheduledAny = true;
+            }
+            else if (prefIt != contendingPrefDir.end() &&
+                     attempt.result != SchedAttemptResult::UE_TIMELINE_BLOCKED)
+            {
+                oppFallback.insert(rnti);
+            }
+        }
+        return scheduledAny;
+    };
+
+    auto runFallbackPass = [&](EmtcDirection dir) -> bool {
+        const auto& fallbackRntis =
+            (dir == EmtcDirection::DOWNLINK) ? dlFallbackRntis : ulFallbackRntis;
+        if (fallbackRntis.empty())
+        {
+            return false;
+        }
+        const auto& order = (dir == EmtcDirection::DOWNLINK) ? dlOrder : ulOrder;
+        auto& outGrants = (dir == EmtcDirection::DOWNLINK) ? outDlGrants : outUlGrants;
+        bool scheduledAny = false;
+
+        for (uint16_t rnti : order)
+        {
+            if (fallbackRntis.count(rnti) == 0)
+            {
+                continue;
+            }
+            auto it = ues.find(rnti);
+            if (it == ues.end())
+            {
+                continue;
+            }
+
+            SchedAttempt attempt = (dir == EmtcDirection::DOWNLINK)
+                                       ? TryScheduleDlUe(currentAbsSf, it->second)
+                                       : TryScheduleUlUe(currentAbsSf, it->second);
+            if (attempt.grant.has_value())
+            {
+                outGrants.push_back(*attempt.grant);
+                // Keep m_ueNextDir[rnti] pointing at the deferred preferred direction
+                // (Opposite(dir)) so it retains priority once narrowband congestion clears.
+                m_ueNextDir[rnti] = GetOppositeDirection(dir);
+                scheduledAny = true;
+            }
+        }
+        return scheduledAny;
+    };
+
+    const EmtcDirection firstDir = m_cellNextDir;
+    const EmtcDirection secondDir = GetOppositeDirection(firstDir);
+
+    bool firstScheduled = runPrimaryPass(firstDir);
+    runPrimaryPass(secondDir);
+
+    firstScheduled = runFallbackPass(firstDir) || firstScheduled;
+    runFallbackPass(secondDir);
+
+    if (firstScheduled)
     {
-        auto it = ues.find(rnti);
-        if (it == ues.end())
-        {
-            continue;
-        }
-        auto grant = TryScheduleUlUe(currentAbsSf, it->second);
-        if (grant.has_value())
-        {
-            outUlGrants.push_back(*grant);
-        }
+        m_cellNextDir = secondDir;
     }
 }
 
-std::optional<EmtcSchedulingGrant>
+EmtcScheduler::SchedAttempt
 EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
 {
     if (!ue.isReachableForDl || !ue.dlHarq)
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NO_DEMAND};
     }
 
     auto retxProc = ue.dlHarq->GetPendingRetxProcess();
     bool isRetx = retxProc.has_value();
     if (!isRetx && ue.dlBufferBytes == 0)
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NO_DEMAND};
     }
 
     uint8_t mcs = 0;
@@ -629,7 +763,7 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
                            ueMpdcchStart,
                            uePdschEnd))
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
     }
 
     // Find a free narrowband for MPDCCH and PDSCH before claiming an idle HARQ process.
@@ -663,14 +797,14 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
 
     if (!chosenNb.has_value())
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NARROWBAND_BLOCKED};
     }
 
     std::optional<uint8_t> harqId = isRetx ? retxProc : ue.dlHarq->PeekIdleProcess();
     if (!harqId.has_value())
     {
         ue.dlHarq->RecordStallSubframe();
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::HARQ_STALLED};
     }
 
     bool fbEnabled = ue.dlHarq->IsProcessFeedbackEnabled(*harqId);
@@ -688,14 +822,14 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     {
         if (isRetx)
         {
-            return std::nullopt;
+            return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
         }
         // Mixed DL Mode A/B fallback: when the UL PUCCH window is blocked (e.g., by pipelined
         // UL Mode B PUSCHs), fall back to an idle feedback-disabled DL process requiring no PUCCH.
         auto fallbackId = ue.dlHarq->PeekIdleProcessWithFeedbackDisabled();
         if (!fallbackId.has_value())
         {
-            return std::nullopt;
+            return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
         }
         harqId = fallbackId;
         fbEnabled = false;
@@ -703,7 +837,7 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
 
     if (!isRetx && !ue.dlHarq->AllocateSpecificIdleProcess(*harqId))
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::HARQ_STALLED};
     }
 
     // Reserve DL narrowbands and UE busy window.
@@ -762,22 +896,22 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     double instBps =
         (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(dataReps) * 1e-3);
     ue.avgDlThroughputBps = 0.9 * ue.avgDlThroughputBps + 0.1 * instBps;
-    return grant;
+    return {grant, SchedAttemptResult::SCHEDULED};
 }
 
-std::optional<EmtcSchedulingGrant>
+EmtcScheduler::SchedAttempt
 EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
 {
     if (!ue.isUlSynced || !ue.ulHarq)
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NO_DEMAND};
     }
 
     auto retxProc = ue.ulHarq->GetPendingRetxProcess();
     bool isRetx = retxProc.has_value();
     if (!isRetx && ue.ulBufferBytes == 0)
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NO_DEMAND};
     }
 
     uint8_t mcs = 0;
@@ -863,7 +997,7 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
                            uePuschStart,
                            uePuschEnd))
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
     }
 
     bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
@@ -885,7 +1019,7 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     if (!chosenDlNb.has_value())
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NARROWBAND_BLOCKED};
     }
 
     std::optional<uint8_t> chosenUlNb;
@@ -907,14 +1041,14 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
     if (!chosenUlNb.has_value())
     {
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::NARROWBAND_BLOCKED};
     }
 
     std::optional<uint8_t> harqId = isRetx ? retxProc : ue.ulHarq->AllocateIdleProcess();
     if (!harqId.has_value())
     {
         ue.ulHarq->RecordStallSubframe();
-        return std::nullopt;
+        return {std::nullopt, SchedAttemptResult::HARQ_STALLED};
     }
 
     MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
@@ -969,7 +1103,7 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     double instBps =
         (static_cast<double>(tbsBytes) * 8.0) / (static_cast<double>(dataReps) * 1e-3);
     ue.avgUlThroughputBps = 0.9 * ue.avgUlThroughputBps + 0.1 * instBps;
-    return grant;
+    return {grant, SchedAttemptResult::SCHEDULED};
 }
 
 // =========================================================================
