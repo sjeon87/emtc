@@ -892,7 +892,6 @@ EmtcUePhy::HasActiveInFlightDlRx() const
             continue;
         }
 
-        const bool isBroadcast = (params->signalType == EmtcSignalType::DL_BROADCAST);
         if (!IsDlSignalForUe(*params, m_rnti))
         {
             continue;
@@ -924,9 +923,8 @@ EmtcUePhy::HasActiveInFlightDlRx() const
             }
         }
 
-        // Skip non-broadcast DL receptions already doomed by the HD-FDD UL->DL guard at rxStart.
-        if (!isBroadcast && m_duplexMode == EmtcDuplexMode::HD_FDD &&
-            m_txBusyUntil.IsStrictlyPositive() &&
+        // Skip DL receptions already doomed by the HD-FDD UL->DL guard at rxStart.
+        if (m_duplexMode == EmtcDuplexMode::HD_FDD && m_txBusyUntil.IsStrictlyPositive() &&
             info.startTime < m_txBusyUntil + m_hdFddSwitchGuard)
         {
             continue;
@@ -1519,6 +1517,46 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
         }
     }
 
+    // HD-FDD Type B half-duplex exclusion for DL_BROADCAST (TS 36.211 / TS 36.213 Sec. 4.3):
+    // Silently ignore broadcast subframes overlapping active/scheduled UL TX or its switching
+    // guard without incrementing m_hdFddConflictDrops, updating m_rxBusyUntil, or accumulating.
+    if (isBroadcast && m_duplexMode == EmtcDuplexMode::HD_FDD)
+    {
+        bool ulConflict =
+            (m_txBusyUntil.IsStrictlyPositive() && rxStart < m_txBusyUntil + m_hdFddSwitchGuard);
+        if (!ulConflict)
+        {
+            PruneExpiredUlTxWindows(now);
+            for (const auto& w : m_ulTxWindows)
+            {
+                if (rxStart < w.end + m_hdFddSwitchGuard && now + m_hdFddSwitchGuard > w.start)
+                {
+                    ulConflict = true;
+                    break;
+                }
+            }
+        }
+        if (ulConflict)
+        {
+            if (params->repetitionIndex + 1 >= params->totalRepetitions)
+            {
+                m_dlAccumulators.erase(DlAccKey{static_cast<uint8_t>(params->signalType),
+                                                0,
+                                                0,
+                                                params->logicalSubframe,
+                                                false,
+                                                0});
+            }
+            NS_LOG_LOGIC("UE RNTI=" << m_rnti
+                                    << " HD-FDD silently ignoring DL_BROADCAST during UL TX/guard "
+                                       "at rxStart="
+                                    << rxStart.GetMilliSeconds()
+                                    << " ms (txBusyUntil=" << m_txBusyUntil.GetMilliSeconds()
+                                    << " ms)");
+            return;
+        }
+    }
+
     // HD-FDD Type B UL->DL guard check (TS 36.211 / TS 36.213 Sec. 4.3):
     // Non-broadcast DL reception (unicast, RA-RNTI RAR, Paging) must start at least
     // m_hdFddSwitchGuard after UL TX completion.
@@ -1596,13 +1634,28 @@ EmtcUePhy::HandleDlSpectrumRxEnd(Ptr<const EmtcSpectrumSignalParameters> params,
     }
 
     // Detect narrowband retuning between consecutive RX subframes.
+    // Track DL_BROADCAST (NB 0) independently from scheduled/unicast DL (MPDCCH/PDSCH/DL_CONTROL)
+    // so concurrent same-subframe broadcast and unicast signals on different narrowbands do not
+    // alternate m_lastRxNarrowband and inject spurious retuning loss on every subframe.
     bool retuned = params->isHopSubframe;
-    if (m_hasLastRxNb && m_lastRxNarrowband != params->narrowbandIndex)
+    if (isBroadcast)
     {
-        retuned = true;
+        if (m_hasLastBroadcastRxNb && m_lastBroadcastRxNarrowband != params->narrowbandIndex)
+        {
+            retuned = true;
+        }
+        m_lastBroadcastRxNarrowband = params->narrowbandIndex;
+        m_hasLastBroadcastRxNb = true;
     }
-    m_lastRxNarrowband = params->narrowbandIndex;
-    m_hasLastRxNb = true;
+    else
+    {
+        if (m_hasLastRxNb && m_lastRxNarrowband != params->narrowbandIndex)
+        {
+            retuned = true;
+        }
+        m_lastRxNarrowband = params->narrowbandIndex;
+        m_hasLastRxNb = true;
+    }
 
     double effSinrLinear =
         m_errorModel->ComputeSubframeEffectiveSinr(rawSinrLinear,

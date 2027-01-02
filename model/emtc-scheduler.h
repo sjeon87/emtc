@@ -139,6 +139,19 @@ class EmtcScheduler : public Object
                             uint64_t endSf);
 
     /**
+     * @brief Configure periodic DL_BROADCAST (SIB1-BR / SIB31) NB 0 lookahead reservations.
+     *
+     * Passing @p repetitions == 0 disables periodic SIB NB 0 lookahead reservations.
+     *
+     * @param nextStartAbsSf Next periodic DL_BROADCAST start subframe (inclusive).
+     * @param intervalSubframes Effective broadcast periodicity in subframes (1 ms TTI).
+     * @param repetitions Number of consecutive 1 ms broadcast subframes per period on NB 0.
+     */
+    void ConfigureSibBroadcast(uint64_t nextStartAbsSf,
+                               uint64_t intervalSubframes,
+                               uint16_t repetitions);
+
+    /**
      * @brief Find and atomically reserve the earliest conflict-free contiguous narrowband window
      *        on @p dir starting at or after @p earliestStartSf.
      * @param dir Downlink or Uplink.
@@ -223,7 +236,20 @@ class EmtcScheduler : public Object
                             uint64_t endSf,
                             bool hoppingEnabled,
                             uint16_t hopInterval,
-                            uint8_t hopOffset) const;
+                            uint8_t hopOffset,
+                            bool ignorePeriodicSib = false) const;
+    /**
+     * @brief Check whether subframe @p sf falls inside a future periodic DL_BROADCAST window
+     *        occupying DL narrowband 0.
+     * @param sf Absolute subframe index (1 ms TTI).
+     * @return True if DL NB 0 is reserved by a periodic SIB broadcast at @p sf.
+     */
+    bool IsPeriodicDlSibBusy(uint64_t sf) const;
+    /**
+     * @brief Get maximum contiguous DL NB 0 free gap (subframes) between periodic SIB windows.
+     * @return Contiguous free subframes on DL NB 0 per period, or UINT64_MAX when disabled.
+     */
+    uint64_t GetPeriodicSibFreeGapSubframes() const;
     void MarkNarrowbandsBusy(EmtcDirection dir,
                              uint8_t startNb,
                              uint8_t numNbs,
@@ -324,6 +350,10 @@ class EmtcScheduler : public Object
 
     std::map<uint64_t, uint32_t> m_dlNbBitmap; ///< absSf -> occupied DL narrowband bitmask
     std::map<uint64_t, uint32_t> m_ulNbBitmap; ///< absSf -> occupied UL narrowband bitmask
+    bool m_sibPeriodicEnabled{false};          ///< True when periodic DL NB 0 SIB lookahead is active
+    uint64_t m_nextPeriodicSibSf{0};           ///< Next periodic DL_BROADCAST start subframe
+    uint64_t m_sibIntervalSf{80};              ///< Effective DL_BROADCAST period (subframes)
+    uint16_t m_sibReps{0};                     ///< DL_BROADCAST repetitions per period on NB 0
     std::map<uint16_t, std::set<uint64_t>>
         m_ueLocalDlBusySf; ///< RNTI -> UE local DL RX busy subframes
     std::map<uint16_t, std::set<uint64_t>>

@@ -92,6 +92,10 @@ void
 EmtcEnbMac::DoDispose()
 {
     NS_LOG_FUNCTION(this);
+    if (m_phy)
+    {
+        m_phy->SetSibBroadcastCallback(MakeNullCallback<void, uint64_t, uint16_t>());
+    }
     m_phy = nullptr;
     m_scheduler = nullptr;
     m_ueSchedMap.clear();
@@ -110,12 +114,17 @@ EmtcEnbMac::DoDispose()
 void
 EmtcEnbMac::SetPhy(Ptr<EmtcEnbPhy> phy)
 {
+    if (m_phy)
+    {
+        m_phy->SetSibBroadcastCallback(MakeNullCallback<void, uint64_t, uint16_t>());
+    }
     m_phy = phy;
     if (m_phy)
     {
         m_phy->SetSubframeIndicationCallback(MakeCallback(&EmtcEnbMac::OnSubframeIndication, this));
         m_phy->SetUlDataRxWithSubframeCallback(MakeCallback(&EmtcEnbMac::OnUlDataRx, this));
         m_phy->SetUlCtrlRxCallback(MakeCallback(&EmtcEnbMac::OnUlCtrlRx, this));
+        m_phy->SetSibBroadcastCallback(MakeCallback(&EmtcEnbMac::OnSibBroadcast, this));
         m_phy->SetRachCeConfigs(m_rachCeConfigs);
         if (m_scheduler)
         {
@@ -123,6 +132,7 @@ EmtcEnbMac::SetPhy(Ptr<EmtcEnbPhy> phy)
             m_scheduler->ConfigureCell(m_phy->GetSystemPrbs(),
                                        sib31.maxUlContTxDurationMs,
                                        sib31.ulResyncGapMs);
+            SyncSibBroadcastReservations();
         }
     }
 }
@@ -143,6 +153,7 @@ EmtcEnbMac::SetScheduler(Ptr<EmtcScheduler> scheduler)
         m_scheduler->ConfigureCell(m_phy->GetSystemPrbs(),
                                    sib31.maxUlContTxDurationMs,
                                    sib31.ulResyncGapMs);
+        SyncSibBroadcastReservations();
     }
 }
 
@@ -493,12 +504,56 @@ EmtcEnbMac::GetRachSuccessCount() const
 }
 
 void
+EmtcEnbMac::OnSibBroadcast(uint64_t startAbsSf, uint16_t repetitions)
+{
+    if (m_scheduler && repetitions > 0)
+    {
+        m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK,
+                                        0,
+                                        1,
+                                        startAbsSf,
+                                        startAbsSf + repetitions - 1);
+    }
+}
+
+void
+EmtcEnbMac::SyncSibBroadcastReservations()
+{
+    if (!m_phy || !m_scheduler)
+    {
+        return;
+    }
+    for (const auto& w : m_phy->GetActiveSibBroadcastWindows())
+    {
+        if (w.second >= w.first)
+        {
+            m_scheduler->ReserveNarrowbands(EmtcDirection::DOWNLINK, 0, 1, w.first, w.second);
+        }
+    }
+    if (m_phy->IsRunning())
+    {
+        m_scheduler->ConfigureSibBroadcast(m_phy->GetNextPeriodicSibBroadcastSubframe(),
+                                           m_phy->GetEffectiveSibBroadcastIntervalSubframes(),
+                                           m_phy->GetSibBroadcastRepetitions());
+    }
+    else
+    {
+        m_scheduler->ConfigureSibBroadcast(0, 0, 0);
+    }
+}
+
+void
 EmtcEnbMac::OnSubframeIndication(uint64_t absSf)
 {
     if (!m_phy)
     {
         return;
     }
+
+    // Coordinate active and lookahead periodic DL_BROADCAST NB 0 occupancy with the scheduler
+    // before RACH RAR/Msg4 and connected-UE scheduling so DL PRB self-collisions and eNB rated
+    // TX power violations cannot occur on NB 0.
+    SyncSibBroadcastReservations();
 
     const auto& sib31 = m_phy->GetSib31Config();
     std::vector<std::pair<uint64_t, uint16_t>> openWindowPagings;

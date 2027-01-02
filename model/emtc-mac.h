@@ -252,6 +252,16 @@ class EmtcEnbMac : public Object
     };
 
     void OnSubframeIndication(uint64_t absSf);
+    /**
+     * @brief Reserve an active DL_BROADCAST (SIB1-BR / SIB31) NB 0 window in the scheduler.
+     * @param startAbsSf Broadcast bundle start subframe (inclusive).
+     * @param repetitions Number of consecutive 1 ms broadcast subframes on NB 0.
+     */
+    void OnSibBroadcast(uint64_t startAbsSf, uint16_t repetitions);
+    /**
+     * @brief Synchronize active and periodic DL_BROADCAST NB 0 occupancy from PHY to scheduler.
+     */
+    void SyncSibBroadcastReservations();
     void OnUlDataRx(uint16_t rnti,
                     uint8_t harqProcId,
                     bool decodedOk,

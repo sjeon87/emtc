@@ -10,8 +10,10 @@
 
 #include "ns3/log.h"
 #include "ns3/simulator.h"
+#include "ns3/uinteger.h"
 
 #include <algorithm>
+#include <array>
 #include <set>
 
 namespace ns3
@@ -23,6 +25,27 @@ NS_OBJECT_ENSURE_REGISTERED(EmtcEnbPhy);
 
 namespace
 {
+
+/**
+ * @brief Quantize a requested SIB1-BR / Rel-17 SIB31-NTN repetition count to the
+ *        3GPP TS 36.213 Sec. 7.1.7.2.7 valid set {4, 8, 16}.
+ *
+ * @param requested Desired broadcast repetition count.
+ * @return Valid SIB1-BR repetition count in {4, 8, 16}.
+ */
+uint16_t
+QuantizeSib1BrRepetitions(uint16_t requested)
+{
+    constexpr std::array<uint16_t, 3> kValidReps = {4, 8, 16};
+    for (uint16_t r : kValidReps)
+    {
+        if (r >= requested)
+        {
+            return r;
+        }
+    }
+    return 16;
+}
 
 /**
  * @brief Resolve the UE category tag for a downlink scheduling grant.
@@ -63,8 +86,16 @@ EmtcEnbPhy::GetTypeId()
             .AddAttribute("SibBroadcastInterval",
                           "Periodicity of SIB1-BR and SIB31 NTN system information broadcast",
                           TimeValue(MilliSeconds(80)),
-                          MakeTimeAccessor(&EmtcEnbPhy::m_sibBroadcastInterval),
+                          MakeTimeAccessor(&EmtcEnbPhy::SetSibBroadcastInterval,
+                                           &EmtcEnbPhy::GetSibBroadcastInterval),
                           MakeTimeChecker(MilliSeconds(10)))
+            .AddAttribute("SibBroadcastRepetitions",
+                          "Number of repetitions per SIB1-BR and SIB31 NTN broadcast bundle "
+                          "(quantized to 3GPP TS 36.213 Sec. 7.1.7.2.7 valid set: {4, 8, 16})",
+                          UintegerValue(16),
+                          MakeUintegerAccessor(&EmtcEnbPhy::SetSibBroadcastRepetitions,
+                                               &EmtcEnbPhy::GetSibBroadcastRepetitions),
+                          MakeUintegerChecker<uint16_t>())
             .AddTraceSource(
                 "UlPhyRx",
                 "UL PUSCH decoding result (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)",
@@ -112,10 +143,12 @@ EmtcEnbPhy::DoDispose()
     m_prachOccasions.clear();
     m_ulAccumulators.clear();
     m_ueUlHarqMap.clear();
+    m_activeSibWindows.clear();
     m_subframeCb.Nullify();
     m_ulDataRxCb.Nullify();
     m_ulDataRxWithSfCb.Nullify();
     m_ulCtrlRxCb.Nullify();
+    m_sibBroadcastCb.Nullify();
     EmtcPhy::DoDispose();
 }
 
@@ -136,6 +169,12 @@ EmtcEnbPhy::Stop()
 {
     m_running = false;
     m_subframeEvent.Cancel();
+}
+
+bool
+EmtcEnbPhy::IsRunning() const
+{
+    return m_running;
 }
 
 uint64_t
@@ -168,6 +207,50 @@ EmtcEnbPhy::SetSibBroadcastInterval(Time interval)
     m_sibBroadcastInterval = interval;
 }
 
+Time
+EmtcEnbPhy::GetSibBroadcastInterval() const
+{
+    return m_sibBroadcastInterval;
+}
+
+uint64_t
+EmtcEnbPhy::GetEffectiveSibBroadcastIntervalSubframes() const
+{
+    const uint64_t reps = static_cast<uint64_t>(QuantizeSib1BrRepetitions(m_sibBroadcastRepetitions));
+    const int64_t configuredMs = m_sibBroadcastInterval.GetMilliSeconds();
+    const uint64_t configuredSf = (configuredMs > 0) ? static_cast<uint64_t>(configuredMs) : 0;
+    return std::max<uint64_t>({10, reps, configuredSf});
+}
+
+uint64_t
+EmtcEnbPhy::GetNextPeriodicSibBroadcastSubframe() const
+{
+    const uint64_t sibIntervalSf = GetEffectiveSibBroadcastIntervalSubframes();
+    if (!m_hasPeriodicSibBroadcast)
+    {
+        return (m_currentAbsSf == 0) ? 0 : sibIntervalSf;
+    }
+    return std::max(m_lastSibBroadcastSf + sibIntervalSf, m_lastSibBroadcastEndSf + 1);
+}
+
+const std::vector<std::pair<uint64_t, uint64_t>>&
+EmtcEnbPhy::GetActiveSibBroadcastWindows() const
+{
+    return m_activeSibWindows;
+}
+
+void
+EmtcEnbPhy::SetSibBroadcastRepetitions(uint16_t repetitions)
+{
+    m_sibBroadcastRepetitions = QuantizeSib1BrRepetitions(repetitions);
+}
+
+uint16_t
+EmtcEnbPhy::GetSibBroadcastRepetitions() const
+{
+    return m_sibBroadcastRepetitions;
+}
+
 void
 EmtcEnbPhy::SubframeTick()
 {
@@ -177,14 +260,27 @@ EmtcEnbPhy::SubframeTick()
     }
 
     m_currentAbsSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
+    m_activeSibWindows.erase(
+        std::remove_if(m_activeSibWindows.begin(),
+                       m_activeSibWindows.end(),
+                       [this](const std::pair<uint64_t, uint64_t>& w) {
+                           return w.second < m_currentAbsSf;
+                       }),
+        m_activeSibWindows.end());
 
     // Periodic SIB1-BR and SIB31 (NTN) broadcast.
-    uint64_t sibIntervalSf =
-        std::max<uint64_t>(10, static_cast<uint64_t>(m_sibBroadcastInterval.GetMilliSeconds()));
-    if (m_currentAbsSf == 0 || (m_currentAbsSf >= m_lastSibBroadcastSf + sibIntervalSf))
+    // Enforce interval >= max(10, reps) and wait past the prior periodic bundle's end subframe
+    // so periodic DL_BROADCAST bundles never self-overlap on NB 0.
+    const uint64_t nextPeriodicSf = GetNextPeriodicSibBroadcastSubframe();
+    if ((!m_hasPeriodicSibBroadcast && m_currentAbsSf == 0) ||
+        (m_currentAbsSf >= nextPeriodicSf &&
+         (!m_hasPeriodicSibBroadcast || m_currentAbsSf > m_lastSibBroadcastEndSf)))
     {
+        const uint16_t reps = QuantizeSib1BrRepetitions(m_sibBroadcastRepetitions);
         BroadcastSystemInfo();
         m_lastSibBroadcastSf = m_currentAbsSf;
+        m_lastSibBroadcastEndSf = m_currentAbsSf + reps - 1;
+        m_hasPeriodicSibBroadcast = true;
     }
 
     if (!m_subframeCb.IsNull())
@@ -259,39 +355,68 @@ EmtcEnbPhy::BroadcastSystemInfo()
     sib31Msg->cellId = m_cellId;
     sib31Msg->ntnInfo = m_sib31;
 
-    // Broadcast on center narrowband 0 (6 PRBs).
-    std::vector<uint16_t> prbs =
-        EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
-
-    auto sig = Create<EmtcSpectrumSignalParameters>();
-    sig->signalType = EmtcSignalType::DL_BROADCAST;
-    sig->cellId = m_cellId;
-    sig->rnti = 0;
-    sig->narrowbandIndex = 0;
-    sig->activePrbs = prbs;
-    sig->mcs = 0;
-    sig->tbsBytes = EmtcCommon::GetTbsBytes(0,
-                                            EMTC_PRBS_PER_NARROWBAND,
-                                            EmtcUeCategory::CAT_M1,
-                                            EmtcCeMode::CE_MODE_A,
-                                            EmtcDirection::DOWNLINK);
-    sig->duration = MilliSeconds(EMTC_TTI_MS);
-    sig->logicalSubframe = m_currentAbsSf;
-    sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
-                                                                       m_systemPrbs,
-                                                                       m_txPowerDbm,
-                                                                       prbs);
-    sig->ctrlMsgList.push_back(sib1);
-    sig->ctrlMsgList.push_back(sib31Msg);
-
-    Time feederDelay = GetEffectiveFeederLinkDelay();
-    if (feederDelay.IsStrictlyPositive())
+    // Broadcast on center narrowband 0 (6 PRBs) using 3GPP TS 36.213 Sec. 7.1.7.2.7
+    // SIB1-BR / Rel-17 SIB31-NTN repetitions ({4, 8, 16}) so CE Mode B UEs can soft-combine.
+    const uint16_t reps = QuantizeSib1BrRepetitions(m_sibBroadcastRepetitions);
+    const uint64_t logicalSf = static_cast<uint64_t>(Simulator::Now().GetMilliSeconds());
+    const uint64_t endSf = logicalSf + reps - 1;
+    m_activeSibWindows.erase(
+        std::remove_if(m_activeSibWindows.begin(),
+                       m_activeSibWindows.end(),
+                       [logicalSf](const std::pair<uint64_t, uint64_t>& w) {
+                           return w.second < logicalSf;
+                       }),
+        m_activeSibWindows.end());
+    m_activeSibWindows.emplace_back(logicalSf, endSf);
+    if (!m_sibBroadcastCb.IsNull())
     {
-        Simulator::Schedule(feederDelay, &EmtcEnbPhy::TransmitOnDlChannel, this, sig);
+        m_sibBroadcastCb(logicalSf, reps);
     }
-    else
+    const uint16_t tbsBytes = EmtcCommon::GetTbsBytes(0,
+                                                      EMTC_PRBS_PER_NARROWBAND,
+                                                      EmtcUeCategory::CAT_M1,
+                                                      EmtcCeMode::CE_MODE_A,
+                                                      EmtcDirection::DOWNLINK);
+    const std::vector<uint16_t> prbs =
+        EmtcCommon::GetAllocatedPrbs(0, 1, EMTC_PRBS_PER_NARROWBAND, m_systemPrbs);
+    const Time feederDelay = GetEffectiveFeederLinkDelay();
+
+    for (uint16_t r = 0; r < reps; ++r)
     {
-        TransmitOnDlChannel(sig);
+        auto sig = Create<EmtcSpectrumSignalParameters>();
+        sig->signalType = EmtcSignalType::DL_BROADCAST;
+        sig->cellId = m_cellId;
+        sig->rnti = 0;
+        sig->narrowbandIndex = 0;
+        sig->activePrbs = prbs;
+        sig->mcs = 0;
+        sig->tbsBytes = tbsBytes;
+        sig->repetitionIndex = r;
+        sig->totalRepetitions = reps;
+        sig->isHopSubframe = false;
+        sig->ceMode = EmtcCeMode::CE_MODE_A;
+        sig->ueCategory = EmtcUeCategory::CAT_M1;
+        sig->logicalSubframe = logicalSf;
+        sig->duration = MilliSeconds(EMTC_TTI_MS);
+        sig->psd = EmtcSpectrumValueHelper::CreateDlTxPowerSpectralDensity(m_dlCarrierFreqHz,
+                                                                           m_systemPrbs,
+                                                                           m_txPowerDbm,
+                                                                           prbs);
+        if (r == reps - 1)
+        {
+            sig->ctrlMsgList.push_back(sib1);
+            sig->ctrlMsgList.push_back(sib31Msg);
+        }
+
+        const Time txTimeOffset = MilliSeconds(r) + feederDelay;
+        if (txTimeOffset.IsStrictlyPositive())
+        {
+            Simulator::Schedule(txTimeOffset, &EmtcEnbPhy::TransmitOnDlChannel, this, sig);
+        }
+        else
+        {
+            TransmitOnDlChannel(sig);
+        }
     }
 }
 
@@ -536,6 +661,12 @@ void
 EmtcEnbPhy::SetUlCtrlRxCallback(UlCtrlRxCallback cb)
 {
     m_ulCtrlRxCb = cb;
+}
+
+void
+EmtcEnbPhy::SetSibBroadcastCallback(SibBroadcastCallback cb)
+{
+    m_sibBroadcastCb = cb;
 }
 
 uint64_t
