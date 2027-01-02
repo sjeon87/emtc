@@ -111,6 +111,22 @@ class EmtcEnbPhy : public EmtcPhy
     void SetSibBroadcastInterval(Time interval);
 
     /**
+     * @brief Set SIB1-BR / Rel-17 SIB31-NTN repetition count per broadcast bundle.
+     *
+     * Quantized to the 3GPP TS 36.213 Sec. 7.1.7.2.7 valid SIB1-BR repetition set {4, 8, 16}
+     * (default 16 for CE Mode B / 164 dB MCL coverage).
+     *
+     * @param repetitions Desired broadcast repetition count.
+     */
+    void SetSibBroadcastRepetitions(uint16_t repetitions);
+
+    /**
+     * @brief Get configured SIB1-BR / Rel-17 SIB31-NTN repetition count per broadcast bundle.
+     * @return Broadcast repetition count in {4, 8, 16}.
+     */
+    uint16_t GetSibBroadcastRepetitions() const;
+
+    /**
      * @brief Trigger an immediate SIB1-BR + SIB31 broadcast (useful on startup / ephemeris update).
      */
     void BroadcastSystemInfo();
@@ -213,7 +229,8 @@ class EmtcEnbPhy : public EmtcPhy
     bool m_running{false};                   ///< Clock active flag
     EventId m_subframeEvent;                 ///< Next 1 ms tick event
     Time m_sibBroadcastInterval{MilliSeconds(80)}; ///< SIB1-BR / SIB31 periodicity
-    uint64_t m_lastSibBroadcastSf{0};        ///< Last SIB broadcast subframe
+    uint16_t m_sibBroadcastRepetitions{16};        ///< TS 36.213 Sec. 7.1.7.2.7 SIB repetitions ({4, 8, 16})
+    uint64_t m_lastSibBroadcastSf{0};              ///< Last SIB broadcast subframe
 
     std::vector<EmtcRachCeLevelConfig> m_rachCeConfigs; ///< Cell RACH CE0..CE3 config
     EmtcNtnSib31Config m_sib31;                         ///< Active Rel-17 SIB31 NTN config

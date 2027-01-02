@@ -943,11 +943,24 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         }
     }
 
+    uint16_t mpdcchBasisReps = dataReps;
+    if (!ue.fixedReps.has_value())
+    {
+        uint8_t dlMcsTmp = 0;
+        uint16_t dlRepsTmp = 1;
+        EmtcCommon::SelectMcsAndRepetitions(ue.dlSinrDb,
+                                            ue.ueCategory,
+                                            ue.ceMode,
+                                            dlMcsTmp,
+                                            dlRepsTmp,
+                                            EmtcDirection::DOWNLINK);
+        mpdcchBasisReps = std::max(mpdcchBasisReps, dlRepsTmp);
+    }
     uint16_t mpdcchReps =
-        std::clamp<uint16_t>(static_cast<uint16_t>(std::max<uint16_t>(1, dataReps / 2)),
+        std::clamp<uint16_t>(static_cast<uint16_t>(std::max<uint16_t>(1, mpdcchBasisReps / 2)),
                              1,
                              (ue.ceMode == EmtcCeMode::CE_MODE_B) ? 64 : 8);
-    if (dataReps == 1)
+    if (mpdcchBasisReps == 1)
     {
         mpdcchReps = 1;
     }
