@@ -102,6 +102,46 @@ EmtcScheduler::PruneOldReservations(uint64_t currentAbsSf)
     }
 }
 
+void
+EmtcScheduler::ConfigureSibBroadcast(uint64_t nextStartAbsSf,
+                                     uint64_t intervalSubframes,
+                                     uint16_t repetitions)
+{
+    if (repetitions == 0 || intervalSubframes == 0)
+    {
+        m_sibPeriodicEnabled = false;
+        m_nextPeriodicSibSf = 0;
+        m_sibIntervalSf = 0;
+        m_sibReps = 0;
+        return;
+    }
+    m_sibPeriodicEnabled = true;
+    m_nextPeriodicSibSf = nextStartAbsSf;
+    m_sibIntervalSf = std::max<uint64_t>(intervalSubframes, repetitions);
+    m_sibReps = repetitions;
+}
+
+bool
+EmtcScheduler::IsPeriodicDlSibBusy(uint64_t sf) const
+{
+    if (!m_sibPeriodicEnabled || m_sibReps == 0 || m_sibIntervalSf == 0 || sf < m_nextPeriodicSibSf)
+    {
+        return false;
+    }
+    const uint64_t offsetInPeriod = (sf - m_nextPeriodicSibSf) % m_sibIntervalSf;
+    return offsetInPeriod < m_sibReps;
+}
+
+uint64_t
+EmtcScheduler::GetPeriodicSibFreeGapSubframes() const
+{
+    if (!m_sibPeriodicEnabled || m_sibReps == 0 || m_sibIntervalSf == 0)
+    {
+        return std::numeric_limits<uint64_t>::max();
+    }
+    return (m_sibIntervalSf > m_sibReps) ? (m_sibIntervalSf - m_sibReps) : 0;
+}
+
 bool
 EmtcScheduler::AreNarrowbandsFree(EmtcDirection dir,
                                   uint8_t startNb,
@@ -110,13 +150,23 @@ EmtcScheduler::AreNarrowbandsFree(EmtcDirection dir,
                                   uint64_t endSf,
                                   bool hoppingEnabled,
                                   uint16_t hopInterval,
-                                  uint8_t hopOffset) const
+                                  uint8_t hopOffset,
+                                  bool ignorePeriodicSib) const
 {
     const auto& bitmap = (dir == EmtcDirection::DOWNLINK) ? m_dlNbBitmap : m_ulNbBitmap;
     for (uint64_t sf = startSf; sf <= endSf; ++sf)
     {
+        uint32_t busyMask = 0;
         auto it = bitmap.find(sf);
-        if (it == bitmap.end())
+        if (it != bitmap.end())
+        {
+            busyMask = it->second;
+        }
+        if (dir == EmtcDirection::DOWNLINK && !ignorePeriodicSib && IsPeriodicDlSibBusy(sf))
+        {
+            busyMask |= 1U;
+        }
+        if (busyMask == 0)
         {
             continue;
         }
@@ -132,7 +182,7 @@ EmtcScheduler::AreNarrowbandsFree(EmtcDirection dir,
         for (uint8_t k = 0; k < numNbs; ++k)
         {
             uint32_t mask = 1U << (clampedStart + k);
-            if ((it->second & mask) != 0)
+            if ((busyMask & mask) != 0)
             {
                 return false;
             }
@@ -195,6 +245,9 @@ EmtcScheduler::AllocateAndReserveNarrowbands(EmtcDirection dir,
 
     const uint16_t dur = std::max<uint16_t>(1, durationSf);
     const uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - numNbs);
+    const uint64_t sibFreeGap = GetPeriodicSibFreeGapSubframes();
+    const bool ignorePeriodicSib =
+        (dir == EmtcDirection::DOWNLINK && numNbs == m_numNarrowbands && dur > sibFreeGap);
 
     for (uint32_t offset = 0; offset <= maxSearchSf; ++offset)
     {
@@ -202,7 +255,7 @@ EmtcScheduler::AllocateAndReserveNarrowbands(EmtcDirection dir,
         const uint64_t endSf = startSf + dur - 1;
         for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
         {
-            if (AreNarrowbandsFree(dir, nb, numNbs, startSf, endSf, false, 1, 1))
+            if (AreNarrowbandsFree(dir, nb, numNbs, startSf, endSf, false, 1, 1, ignorePeriodicSib))
             {
                 MarkNarrowbandsBusy(dir, nb, numNbs, startSf, endSf, false, 1, 1);
                 return EmtcNarrowbandWindowAllocation{nb, startSf, endSf};
@@ -228,6 +281,9 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
     const uint16_t mReps = std::max<uint16_t>(1, mpdcchReps);
     const uint16_t dReps = std::max<uint16_t>(1, dataReps);
     const uint16_t gap = std::max<uint16_t>(2, minGapSubframes);
+    const uint64_t sibFreeGap = GetPeriodicSibFreeGapSubframes();
+    const bool ignoreSibForMpdcch = (m_numNarrowbands == 1 && mReps > sibFreeGap);
+    const bool ignoreSibForData = (m_numNarrowbands == 1 && dReps > sibFreeGap);
 
     // Primary pass: keep tight cross-subframe delay (dataStart = mpdcchEnd + gap), preferring
     // the same narrowband for MPDCCH and PDSCH to avoid RF retuning loss.
@@ -247,8 +303,17 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                    mpdcchEnd,
                                    false,
                                    1,
-                                   1) &&
-                AreNarrowbandsFree(EmtcDirection::DOWNLINK, nb, 1, dataStart, dataEnd, false, 1, 1))
+                                   1,
+                                   ignoreSibForMpdcch) &&
+                AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   nb,
+                                   1,
+                                   dataStart,
+                                   dataEnd,
+                                   false,
+                                   1,
+                                   1,
+                                   ignoreSibForData))
             {
                 MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
                                     nb,
@@ -283,7 +348,8 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                                            mpdcchEnd,
                                                            false,
                                                            1,
-                                                           1))
+                                                           1,
+                                                           ignoreSibForMpdcch))
                 {
                     mNb = nb;
                 }
@@ -294,7 +360,8 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                                            dataEnd,
                                                            false,
                                                            1,
-                                                           1))
+                                                           1,
+                                                           ignoreSibForData))
                 {
                     dNb = nb;
                 }
@@ -347,7 +414,8 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                    mpdcchEnd,
                                    false,
                                    1,
-                                   1))
+                                   1,
+                                   ignoreSibForMpdcch))
             {
                 mNb = nb;
                 break;
@@ -370,7 +438,8 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                    dataEnd,
                                    false,
                                    1,
-                                   1))
+                                   1,
+                                   ignoreSibForData))
             {
                 MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
                                     *mNb,
@@ -408,7 +477,8 @@ EmtcScheduler::AllocateAndReservePairedDl(uint64_t earliestMpdcchStartSf,
                                        dataEnd,
                                        false,
                                        1,
-                                       1))
+                                       1,
+                                       ignoreSibForData))
                 {
                     MarkNarrowbandsBusy(EmtcDirection::DOWNLINK,
                                         *mNb,
@@ -767,31 +837,102 @@ EmtcScheduler::TryScheduleDlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
     }
 
     // Find a free narrowband for MPDCCH and PDSCH before claiming an idle HARQ process.
+    const uint64_t sibFreeGap = GetPeriodicSibFreeGapSubframes();
+    const bool fullCarrierAlloc = (allocNbs == m_numNarrowbands);
+    const bool ignoreSibForMpdcch = fullCarrierAlloc && (mpdcchReps > sibFreeGap);
+    const bool ignoreSibForPdsch = fullCarrierAlloc && (dataReps > sibFreeGap);
+
     bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
     std::optional<uint8_t> chosenNb;
     uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
-    for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
-    {
-        bool mpdcchOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
-                                           nb,
-                                           1,
-                                           mpdcchStart,
-                                           mpdcchEnd,
-                                           hopping,
-                                           ue.hopIntervalSubframes,
-                                           ue.hopOffsetNbs);
-        bool pdschOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
-                                          nb,
-                                          allocNbs,
-                                          pdschStart,
-                                          pdschEnd,
-                                          hopping,
-                                          ue.hopIntervalSubframes,
-                                          ue.hopOffsetNbs);
-        if (mpdcchOk && pdschOk)
+    auto findFreeDlNb = [&](bool useHopping,
+                            uint64_t candPdschStart,
+                            uint64_t candPdschEnd) -> std::optional<uint8_t> {
+        for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
         {
-            chosenNb = nb;
-            break;
+            bool mpdcchOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                               nb,
+                                               1,
+                                               mpdcchStart,
+                                               mpdcchEnd,
+                                               useHopping,
+                                               ue.hopIntervalSubframes,
+                                               ue.hopOffsetNbs,
+                                               ignoreSibForMpdcch);
+            bool pdschOk = AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                              nb,
+                                              allocNbs,
+                                              candPdschStart,
+                                              candPdschEnd,
+                                              useHopping,
+                                              ue.hopIntervalSubframes,
+                                              ue.hopOffsetNbs,
+                                              ignoreSibForPdsch);
+            if (mpdcchOk && pdschOk)
+            {
+                return nb;
+            }
+        }
+        return std::nullopt;
+    };
+
+    chosenNb = findFreeDlNb(hopping, pdschStart, pdschEnd);
+    if (!chosenNb.has_value() && hopping)
+    {
+        // On narrow multi-NB cells (e.g., 15-PRB / 2-NB), 2-NB frequency hopping on long bundles
+        // can hit periodic SIB NB 0 from any starting NB; fall back to non-hopping on a free NB.
+        chosenNb = findFreeDlNb(false, pdschStart, pdschEnd);
+        if (chosenNb.has_value())
+        {
+            hopping = false;
+        }
+    }
+
+    if (!chosenNb.has_value() && fullCarrierAlloc && !ignoreSibForMpdcch && !ignoreSibForPdsch &&
+        (static_cast<uint64_t>(mpdcchReps) + 1 + dataReps > sibFreeGap) && m_sibIntervalSf > 0 &&
+        AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                           0,
+                           1,
+                           mpdcchStart,
+                           mpdcchEnd,
+                           false,
+                           ue.hopIntervalSubframes,
+                           ue.hopOffsetNbs,
+                           false))
+    {
+        // DCI 6-1B extended MPDCCH-to-PDSCH scheduling delay (TS 36.213 Sec. 7.1) for full-carrier
+        // allocations (e.g., 64-rep CE3 on 1-NB cell) whose MPDCCH and PDSCH each fit in a SIB gap.
+        for (uint64_t shift = 1; shift <= m_sibIntervalSf; ++shift)
+        {
+            const uint64_t candStart = pdschStart + shift;
+            const uint64_t candEnd = candStart + dataReps - 1;
+            if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   0,
+                                   allocNbs,
+                                   candStart,
+                                   candEnd,
+                                   false,
+                                   ue.hopIntervalSubframes,
+                                   ue.hopOffsetNbs,
+                                   false))
+            {
+                const uint64_t candUePdschEnd = candEnd + halfRttCeil;
+                if (!IsUeFreeForWindow(ue.rnti,
+                                       EmtcDirection::DOWNLINK,
+                                       ue.duplexMode,
+                                       ueMpdcchStart,
+                                       candUePdschEnd))
+                {
+                    return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
+                }
+                pdschStart = candStart;
+                pdschEnd = candEnd;
+                harqFbSf = pdschEnd + 4 + ue.kOffsetMs;
+                uePdschEnd = candUePdschEnd;
+                chosenNb = 0;
+                hopping = false;
+                break;
+            }
         }
     }
 
@@ -1013,46 +1154,66 @@ EmtcScheduler::TryScheduleUlUe(uint64_t currentAbsSf, EmtcSchedulerUeInfo& ue)
         return {std::nullopt, SchedAttemptResult::UE_TIMELINE_BLOCKED};
     }
 
-    bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
-    std::optional<uint8_t> chosenDlNb;
-    for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
-    {
-        if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
-                               nb,
-                               1,
-                               mpdcchStart,
-                               mpdcchEnd,
-                               hopping,
-                               ue.hopIntervalSubframes,
-                               ue.hopOffsetNbs))
-        {
-            chosenDlNb = nb;
-            break;
-        }
-    }
-    if (!chosenDlNb.has_value())
-    {
-        return {std::nullopt, SchedAttemptResult::NARROWBAND_BLOCKED};
-    }
+    const uint64_t sibFreeGap = GetPeriodicSibFreeGapSubframes();
+    const bool ignoreSibForMpdcch = (m_numNarrowbands == 1 && mpdcchReps > sibFreeGap);
 
-    std::optional<uint8_t> chosenUlNb;
-    uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
-    for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
-    {
-        if (AreNarrowbandsFree(EmtcDirection::UPLINK,
-                               nb,
-                               allocNbs,
-                               puschStart,
-                               puschEnd,
-                               hopping,
-                               ue.hopIntervalSubframes,
-                               ue.hopOffsetNbs))
+    bool hopping = ue.freqHoppingEnabled && (m_numNarrowbands > allocNbs) && (dataReps > 1);
+    auto findFreeUlGrantNbs =
+        [&](bool useHopping) -> std::pair<std::optional<uint8_t>, std::optional<uint8_t>> {
+        std::optional<uint8_t> dlNb;
+        for (uint8_t nb = 0; nb < m_numNarrowbands; ++nb)
         {
-            chosenUlNb = nb;
-            break;
+            if (AreNarrowbandsFree(EmtcDirection::DOWNLINK,
+                                   nb,
+                                   1,
+                                   mpdcchStart,
+                                   mpdcchEnd,
+                                   useHopping,
+                                   ue.hopIntervalSubframes,
+                                   ue.hopOffsetNbs,
+                                   ignoreSibForMpdcch))
+            {
+                dlNb = nb;
+                break;
+            }
+        }
+        if (!dlNb.has_value())
+        {
+            return {std::nullopt, std::nullopt};
+        }
+
+        std::optional<uint8_t> ulNb;
+        uint8_t maxStartNb = static_cast<uint8_t>(m_numNarrowbands - allocNbs);
+        for (uint8_t nb = 0; nb <= maxStartNb; ++nb)
+        {
+            if (AreNarrowbandsFree(EmtcDirection::UPLINK,
+                                   nb,
+                                   allocNbs,
+                                   puschStart,
+                                   puschEnd,
+                                   useHopping,
+                                   ue.hopIntervalSubframes,
+                                   ue.hopOffsetNbs))
+            {
+                ulNb = nb;
+                break;
+            }
+        }
+        return {dlNb, ulNb};
+    };
+
+    auto [chosenDlNb, chosenUlNb] = findFreeUlGrantNbs(hopping);
+    if ((!chosenDlNb.has_value() || !chosenUlNb.has_value()) && hopping)
+    {
+        auto [fallbackDlNb, fallbackUlNb] = findFreeUlGrantNbs(false);
+        if (fallbackDlNb.has_value() && fallbackUlNb.has_value())
+        {
+            chosenDlNb = fallbackDlNb;
+            chosenUlNb = fallbackUlNb;
+            hopping = false;
         }
     }
-    if (!chosenUlNb.has_value())
+    if (!chosenDlNb.has_value() || !chosenUlNb.has_value())
     {
         return {std::nullopt, SchedAttemptResult::NARROWBAND_BLOCKED};
     }

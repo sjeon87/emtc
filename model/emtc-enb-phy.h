@@ -20,6 +20,7 @@
 #include <list>
 #include <map>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace ns3
@@ -57,6 +58,9 @@ class EmtcEnbPhy : public EmtcPhy
                                                   uint64_t>;
     /// Callback invoked when UL control message (PRACH, HARQ-ACK, BSR, CQI, Msg3) is decoded
     using UlCtrlRxCallback = Callback<void, Ptr<EmtcControlMessage>, double>;
+    /// Callback invoked when DL_BROADCAST (SIB1-BR / SIB31) transmits a repetition bundle:
+    /// (startAbsSf, repetitions)
+    using SibBroadcastCallback = Callback<void, uint64_t, uint16_t>;
 
     /**
      * @brief Get the TypeId.
@@ -79,6 +83,12 @@ class EmtcEnbPhy : public EmtcPhy
      * @brief Stop the 1 ms subframe clock.
      */
     void Stop();
+
+    /**
+     * @brief Check whether the 1 ms subframe clock is currently running.
+     * @return True if periodic subframe ticking is active.
+     */
+    bool IsRunning() const;
 
     /**
      * @brief Get current absolute subframe index (1 ms TTI).
@@ -109,6 +119,31 @@ class EmtcEnbPhy : public EmtcPhy
      * @param interval Broadcast interval.
      */
     void SetSibBroadcastInterval(Time interval);
+
+    /**
+     * @brief Get configured periodic SIB broadcast interval.
+     * @return Configured broadcast interval.
+     */
+    Time GetSibBroadcastInterval() const;
+
+    /**
+     * @brief Get effective periodic SIB broadcast interval in subframes (1 ms TTI),
+     *        clamped to at least max(10, SibBroadcastRepetitions) to prevent self-overlap.
+     * @return Effective broadcast interval in subframes.
+     */
+    uint64_t GetEffectiveSibBroadcastIntervalSubframes() const;
+
+    /**
+     * @brief Get the next scheduled periodic SIB broadcast start subframe (inclusive).
+     * @return Next periodic broadcast start subframe.
+     */
+    uint64_t GetNextPeriodicSibBroadcastSubframe() const;
+
+    /**
+     * @brief Get currently active DL_BROADCAST windows [startAbsSf, endAbsSf] on NB 0.
+     * @return Const reference to active broadcast windows.
+     */
+    const std::vector<std::pair<uint64_t, uint64_t>>& GetActiveSibBroadcastWindows() const;
 
     /**
      * @brief Set SIB1-BR / Rel-17 SIB31-NTN repetition count per broadcast bundle.
@@ -177,6 +212,11 @@ class EmtcEnbPhy : public EmtcPhy
      */
     void SetUlDataRxWithSubframeCallback(UlDataRxWithSubframeCallback cb);
     void SetUlCtrlRxCallback(UlCtrlRxCallback cb);
+    /**
+     * @brief Register callback notified whenever BroadcastSystemInfo() transmits on DL NB 0.
+     * @param cb Callback receiving (startAbsSf, repetitions).
+     */
+    void SetSibBroadcastCallback(SibBroadcastCallback cb);
 
     /**
      * @brief Get total detected PRACH preamble collisions at this eNB.
@@ -230,7 +270,11 @@ class EmtcEnbPhy : public EmtcPhy
     EventId m_subframeEvent;                 ///< Next 1 ms tick event
     Time m_sibBroadcastInterval{MilliSeconds(80)}; ///< SIB1-BR / SIB31 periodicity
     uint16_t m_sibBroadcastRepetitions{16};        ///< TS 36.213 Sec. 7.1.7.2.7 SIB repetitions ({4, 8, 16})
-    uint64_t m_lastSibBroadcastSf{0};              ///< Last SIB broadcast subframe
+    uint64_t m_lastSibBroadcastSf{0};              ///< Last periodic SIB broadcast start subframe
+    uint64_t m_lastSibBroadcastEndSf{0};           ///< Last periodic SIB broadcast end subframe
+    bool m_hasPeriodicSibBroadcast{false};         ///< True after first periodic SIB broadcast
+    std::vector<std::pair<uint64_t, uint64_t>>
+        m_activeSibWindows;                        ///< Active DL_BROADCAST [startSf, endSf] windows on NB 0
 
     std::vector<EmtcRachCeLevelConfig> m_rachCeConfigs; ///< Cell RACH CE0..CE3 config
     EmtcNtnSib31Config m_sib31;                         ///< Active Rel-17 SIB31 NTN config
@@ -251,6 +295,7 @@ class EmtcEnbPhy : public EmtcPhy
     UlDataRxCallback m_ulDataRxCb;
     UlDataRxWithSubframeCallback m_ulDataRxWithSfCb;
     UlCtrlRxCallback m_ulCtrlRxCb;
+    SibBroadcastCallback m_sibBroadcastCb;
 
     /// Trace fired on every UL TB decode: (cellId, rnti, mcs, reps, combinedSinrDb, bler, ok)
     TracedCallback<uint16_t, uint16_t, uint8_t, uint16_t, double, double, bool> m_ulPhyRxTrace;

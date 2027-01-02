@@ -410,6 +410,8 @@ class EmtcUePhy : public EmtcPhy
     Time m_rxBusyUntil{Seconds(0.0)};
     uint8_t m_lastRxNarrowband{0};
     bool m_hasLastRxNb{false};
+    uint8_t m_lastBroadcastRxNarrowband{0}; ///< Last DL_BROADCAST narrowband (isolated from unicast)
+    bool m_hasLastBroadcastRxNb{false};     ///< True after receiving a DL_BROADCAST subframe
 
     // Measurements
     double m_lastRsrpDbm{-100.0};
